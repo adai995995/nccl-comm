@@ -51,7 +51,7 @@ print("exit codes:", codes)
 print("comms bound to a shared fabric (all ranks):", bound)
 for line in results:
     print(line)
-vals = [dict(re.findall(r"(\w+) ([\d.]+)", l)) for l in results if l.startswith("RESULT")]
+vals = [dict(re.findall(r"(\w+) ([-+\d.]+)", l)) for l in results if l.startswith("RESULT")]
 if vals:
     avg = lambda k: sum(float(v[k]) for v in vals) / len(vals)
     print("AVG soloA %.3f soloB %.3f same %.3f opposite %.3f ms overlap %.2f"

@@ -236,7 +236,7 @@ ncclResult_t ncclGroupCompilerTrySynthesizeAllGather3(struct ncclComm* comm,
   if (comm->MNNVL || comm->isGrow || comm->topo == nullptr) return ncclSuccess;
   const struct ncclFabricAtlas* atlas = comm->fabricAtlas;
   if (atlas == nullptr || comm->atlasWorldRanks == nullptr) return ncclSuccess;
-  if (!atlas->homogeneousNodes || !atlas->allTopoCacheV2 || !atlas->allDistinctPids) return ncclSuccess;
+  if (!atlas->allTopoCacheV2 || !atlas->allDistinctPids) return ncclSuccess;
 
   // Group comm ranks by physical node in comm rank discovery order, recording
   // each rank's physical nodeLocalSlot sequence.
@@ -270,6 +270,7 @@ ncclResult_t ncclGroupCompilerTrySynthesizeAllGather3(struct ncclComm* comm,
   }
 
   if (mySubNode < 0) return ncclSuccess;
+  if (activePhysNodes.size() > 1 && !atlas->homogeneousNodes) return ncclSuccess;
   const auto& myCommRanks = nodeCommRanks[mySubNode];
   const auto& mySlots = nodePhysSlots[mySubNode];
   int nLocal = static_cast<int>(myCommRanks.size());

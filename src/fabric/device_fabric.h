@@ -66,7 +66,9 @@ int ncclDeviceFabricMaxNvlsChannels(struct ncclComm* comm);
 void ncclDeviceFabricRetireOnAbort(struct ncclComm* comm);
 
 // Check whether a surviving communicator's shared fabric was tainted by a
-// sibling's ncclCommAbort, and rebuild standalone channels + proxy if needed.
+// sibling's ncclCommAbort or requires standalone detachment due to concurrent
+// multi-stream execution, and rebuild standalone channels + proxy if needed.
+void ncclDeviceFabricOnCommPrep(struct ncclComm* comm);
 bool ncclDeviceFabricNeedsRebuild(const struct ncclComm* comm);
 ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm);
 

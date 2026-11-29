@@ -826,6 +826,7 @@ struct ncclComm {
   bool shareResources;
   bool fabricTicketHeld;
   bool fabricBound;
+  bool rebuildRequested;
   bool topoSystemMemoHit;
   struct ncclDeviceFabric* reservedFabric;
   struct ncclDeviceFabric* boundFabric;

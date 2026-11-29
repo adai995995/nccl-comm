@@ -307,8 +307,11 @@ static ncclResult_t ncclTaskPrepareJobFunc(struct ncclAsyncJob* job_) {
   struct ncclComm* comm = job->comm;
   CUDACHECK(cudaSetDevice(comm->cudaDev));
   if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
-  if (!job->simInfo && ncclDeviceFabricNeedsRebuild(comm)) {
-    NCCLCHECK(ncclDeviceFabricRebuildComm(comm));
+  if (!job->simInfo) {
+    ncclDeviceFabricOnCommPrep(comm);
+    if (ncclDeviceFabricNeedsRebuild(comm)) {
+      NCCLCHECK(ncclDeviceFabricRebuildComm(comm));
+    }
   }
   NCCLCHECK(ncclTaskPrepare(comm, job->simInfo));
   return ncclSuccess;
@@ -787,6 +790,7 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
 
   if (!simInfo) {
     auto enqueueRebuildIfNeeded = [&](struct ncclComm* comm) -> ncclResult_t {
+      ncclDeviceFabricOnCommPrep(comm);
       if (!ncclDeviceFabricNeedsRebuild(comm)) return ncclSuccess;
       for (struct ncclAsyncJob* it = ncclIntruQueueHead(&asyncRebuildJobs); it != nullptr; it = it->next) {
         if (((struct ncclPreconnectJob*)it)->comm == comm) return ncclSuccess;

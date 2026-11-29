@@ -364,11 +364,11 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
 
   if (!ncclNvlsTransportEnabled(comm) || comm->nvlsResources->inited) return ncclSuccess;
   // initialize after checking ncclNvlsTransportEnabled(comm)
-  nHeads = comm->channels[0].nvls.nHeads;
-  headRank = comm->channels[0].nvls.headRank;
   resources = comm->nvlsResources;
-  nChannels = comm->nvlsChannels;
-  nvlsStepSize = comm->nvlsChunkSize;
+  nHeads = resources->nHeads;
+  headRank = comm->channels[0].nvls.headRank;
+  nChannels = resources->nChannels;
+  nvlsStepSize = resources->chunkSize;
   buffSize = nvlsStepSize * NCCL_STEPS;
   nvlsPerRankSize = nChannels * 2 * buffSize;
   nvlsTotalSize = nvlsPerRankSize * nHeads;
@@ -397,8 +397,12 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
   for (int h = 0; h < nHeads; h++) {
     int nvlsPeer = comm->nRanks + 1 + h;
     for (int c = 0; c < nChannels; c++) {
-      struct ncclChannel* channel = comm->channels + c;
-      struct ncclChannelPeer* peer = channel->peers[nvlsPeer];
+      struct ncclChannelPeer* peer = (resources->nvlsPeersSlab != NULL)
+                                       ? &resources->nvlsPeersSlab[(size_t)c * comm->localRanks + h]
+                                       : comm->channels[c].peers[nvlsPeer];
+      struct ncclDevChannelPeer* devPeer = (resources->nvlsDevPeersSlab != NULL)
+                                             ? &resources->nvlsDevPeersSlab[(size_t)c * comm->localRanks + h]
+                                             : comm->channels[c].devPeersHostPtr[nvlsPeer];
 
       // Byte offset of the first slot of stream (h, dir) on channel c. Slot k of the stream
       // then lives at offset + k * conn.stepSize (see ncclNvlsSetup for stepSize).
@@ -413,16 +417,16 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
       peer->recv[1].conn.buffs[NCCL_PROTO_SIMPLE] = (char*)resources->dataUc.ptr + downOff;
       peer->send[0].conn.buffs[NCCL_PROTO_SIMPLE] = (char*)resources->dataPartition.ptr + downOff;
 
-      CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[nvlsPeer]->send[0], &peer->send[0].conn,
+      CUDACHECKGOTO(cudaMemcpyAsync(&devPeer->send[0], &peer->send[0].conn,
                                     sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice, hostStream),
                     res, fail);
-      CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[nvlsPeer]->recv[0], &peer->recv[0].conn,
+      CUDACHECKGOTO(cudaMemcpyAsync(&devPeer->recv[0], &peer->recv[0].conn,
                                     sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice, hostStream),
                     res, fail);
-      CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[nvlsPeer]->send[1], &peer->send[1].conn,
+      CUDACHECKGOTO(cudaMemcpyAsync(&devPeer->send[1], &peer->send[1].conn,
                                     sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice, hostStream),
                     res, fail);
-      CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[nvlsPeer]->recv[1], &peer->recv[1].conn,
+      CUDACHECKGOTO(cudaMemcpyAsync(&devPeer->recv[1], &peer->recv[1].conn,
                                     sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice, hostStream),
                     res, fail);
     }
@@ -456,20 +460,23 @@ fail:
 // allocate its own resources.
 static ncclResult_t nvlsMapSharedSlots(struct ncclComm* comm, struct ncclComm* parent, int* parentSlots, bool* share) {
   int nHeads = comm->channels[0].nvls.nHeads;
+  int parentNHeads = parent->channels[0].nvls.nHeads;
   bool remapped = false;
 
-  if (parent->channels[0].nvls.nHeads != nHeads) {
+  if (parent->nvlsResources == NULL || parentNHeads < nHeads ||
+      (parentNHeads != nHeads && parent->nvlsResources->fifoLayout != 0)) {
     INFO(NCCL_INIT | NCCL_NVLS, "NVLS: comm %p has %d heads, parent %p has %d; not sharing NVLS resources", comm,
-         nHeads, parent, parent->channels[0].nvls.nHeads);
+         nHeads, parent, parentNHeads);
     *share = false;
     return ncclSuccess;
   }
 
+  std::vector<bool> used(comm->localRanks, false);
   for (int h = 0; h < nHeads; h++) {
     int gpu = comm->topParentRanks[comm->nvlsHeads[h]];
     int s = 0;
-    while (s < nHeads && parent->topParentRanks[parent->nvlsHeads[s]] != gpu) s++;
-    if (s == nHeads) {
+    while (s < parentNHeads && parent->topParentRanks[parent->nvlsHeads[s]] != gpu) s++;
+    if (s == parentNHeads || s >= comm->localRanks || used[s]) {
       INFO(NCCL_INIT | NCCL_NVLS,
            "NVLS: comm %p head %d (rank %d) is not a head of parent %p; not sharing NVLS resources", comm, h,
            comm->nvlsHeads[h], parent);
@@ -477,10 +484,16 @@ static ncclResult_t nvlsMapSharedSlots(struct ncclComm* comm, struct ncclComm* p
       return ncclSuccess;
     }
     parentSlots[h] = s;
+    used[s] = true;
     remapped |= (s != h);
   }
-  for (int r = nHeads; r < comm->localRanks; r++) parentSlots[r] = r;
-  if (remapped) {
+  int nextFree = 0;
+  for (int r = nHeads; r < comm->localRanks; r++) {
+    while (nextFree < comm->localRanks && used[nextFree]) nextFree++;
+    parentSlots[r] = nextFree;
+    if (nextFree < comm->localRanks) used[nextFree] = true;
+  }
+  if (remapped || parentNHeads != nHeads) {
     INFO(NCCL_INIT | NCCL_NVLS, "NVLS: comm %p shares parent %p NVLS resources with head slots remapped", comm, parent);
   }
   return ncclSuccess;
@@ -524,6 +537,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     }
 
     comm->nvlsResources = parent->nvlsResources;
+    comm->devrState.nvlsMcPartition = parent->nvlsResources->devrMcPartition;
     ncclAtomicRefCountIncrement(&parent->nvlsResources->refCount);
   } else if (fabricShare) {
     comm->nvlsChannels = std::min(comm->nvlsChannels, fabricNvls->nChannels);
@@ -535,6 +549,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
                     res, fail);
     }
     comm->nvlsResources = fabricNvls;
+    comm->devrState.nvlsMcPartition = fabricNvls->devrMcPartition;
     ncclAtomicRefCountIncrement(&fabricNvls->refCount);
   } else {
     struct ncclNvlsSharedRes* resources = NULL;
@@ -579,7 +594,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),
                                           &comm->sharedRes->deviceStream, /*concurrent=*/false, &deviceStream),
                   res, fail);
-    if (comm->devMetaSlab != nullptr && nChannels > 0 && comm->localRanks > 0) {
+    if (nChannels > 0 && comm->localRanks > 0) {
       size_t totalNvlsPeers = (size_t)nChannels * (size_t)comm->localRanks;
       NCCLCHECKGOTO(ncclCalloc(&resources->nvlsPeersSlab, totalNvlsPeers), res, fail_streams);
       NCCLCHECKGOTO(ncclCudaCallocAsync(&resources->nvlsDevPeersSlab, totalNvlsPeers, deviceStream, comm->memManager),
@@ -609,6 +624,7 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
       NCCLCHECKGOTO(ncclMcGroupBuildPartitions(comm, &ranks, requests, 4, &resources->mcGroup, partitions), res, fail);
       resources->creditPartition = partitions[0];
       resources->dataPartition = partitions[1];
+      resources->devrMcPartition = partitions[3];
       comm->devrState.nvlsMcPartition = partitions[3];
       if (ubSize) {
         resources->ubPartition = partitions[2];
@@ -722,6 +738,7 @@ setup_shm:
     comm->nvlsResources->nvlsShmem.round = 0;
     comm->nvlsResources->nvlsShmem.maxTypeSize = typeSize;
   }
+  ncclDeviceFabricRegisterNvlsClique(comm, comm->nvlsResources);
 
 exit:
   free(parentSlots);
@@ -911,16 +928,17 @@ ncclResult_t ncclNvlsGraphRegisterBuffer(
 
 ncclResult_t ncclNvlsRegResourcesQuery(struct ncclComm* comm, ncclFunc_t func, int* recChannels) {
   int factor;
+  int nHeads = std::max(1, comm->channels[0].nvls.nHeads);
   ncclResult_t ret = ncclSuccess;
   if (comm->nNodes == 1) {
     if (func == ncclFuncReduceScatter) {
       factor = (comm->compCap >= 100 ? 6 : 5) * 8;
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else if (func == ncclFuncAllGather) {
       factor = 4 * 8;
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else if (func == ncclFuncAllReduce) {
       if (comm->compCap >= 100) {
         factor = 8 * 8;
@@ -928,7 +946,7 @@ ncclResult_t ncclNvlsRegResourcesQuery(struct ncclComm* comm, ncclFunc_t func, i
         factor = 4 * 8;
       }
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else {
       goto fail;
     }
@@ -940,11 +958,11 @@ ncclResult_t ncclNvlsRegResourcesQuery(struct ncclComm* comm, ncclFunc_t func, i
                                                                                                                  6) *
         8;
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else if (func == ncclFuncAllGather) {
       factor = 6 * 8;
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else if (func == ncclFuncAllReduce) {
       if (comm->compCap >= 100 && comm->minNetBw >= 96.0f) {
         factor = 10 * 8;
@@ -960,7 +978,7 @@ ncclResult_t ncclNvlsRegResourcesQuery(struct ncclComm* comm, ncclFunc_t func, i
         factor = 6 * 8;
       }
       *recChannels =
-        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, comm->nvlsResources->nHeads)));
+        std::max(comm->config.minCTAs, std::min(comm->config.maxCTAs, DIVUP(factor, nHeads)));
     } else {
       goto fail;
     }

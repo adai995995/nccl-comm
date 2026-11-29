@@ -117,6 +117,10 @@ struct ncclDeviceFabric {
 
   std::mutex nvlsMutex;
   std::vector<FabricNvlsCliqueEntry> nvlsCliques;
+
+  std::mutex launchMutex;
+  struct ncclComm* lastLaunchComm = nullptr;
+  cudaStream_t lastLaunchStream = nullptr;
 };
 
 static struct ncclDeviceFabric* retainFabric(struct ncclDeviceFabric* fabric) {
@@ -258,7 +262,7 @@ uint64_t ncclDeviceFabricTryReserveTicket(struct ncclComm* comm) {
   {
     std::lock_guard<std::mutex> nvlsLock(fabric->nvlsMutex);
     for (const auto& entry : fabric->nvlsCliques) {
-      if (entry.nvlsRes != nullptr && entry.nvlsRes->inited && tryIncrementNonZero(&entry.nvlsRes->refCount)) {
+      if (entry.nvlsRes != nullptr && tryIncrementNonZero(&entry.nvlsRes->refCount)) {
         PinnedNvlsLease nl{};
         nl.nvlsRes = entry.nvlsRes;
         nl.nChannels = entry.nChannels;
@@ -596,22 +600,58 @@ ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+void ncclDeviceFabricOnCommPrep(struct ncclComm* comm) {
+  if (comm == nullptr || comm->boundFabric == nullptr || comm->sharedRes == nullptr) return;
+  if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) return;
+  if (comm->planner.streams == nullptr) return;
+
+  struct ncclDeviceFabric* fabric = comm->boundFabric;
+  if (fabric->sharedRes != comm->sharedRes) return;
+  cudaStream_t userStream = comm->planner.streams->stream;
+
+  std::lock_guard<std::mutex> lock(fabric->launchMutex);
+  if (comm->fabricBound && !comm->rebuildRequested &&
+      !ncclCudaGraphValid(comm->planner.capturingGraph) &&
+      fabric->lastLaunchComm != nullptr && fabric->lastLaunchComm != comm &&
+      fabric->lastLaunchStream != userStream &&
+      comm->sharedRes->deviceStream.liveStream != nullptr) {
+    cudaError_t q = CUDACLEARERROR(cudaStreamQuery(comm->sharedRes->deviceStream.liveStream));
+    if (q == cudaErrorNotReady) {
+      comm->rebuildRequested = true;
+      return;
+    }
+  }
+  if (!comm->rebuildRequested && !fabric->tainted.load(std::memory_order_acquire)) {
+    fabric->lastLaunchComm = comm;
+    fabric->lastLaunchStream = userStream;
+  }
+}
+
 bool ncclDeviceFabricNeedsRebuild(const struct ncclComm* comm) {
   if (comm == nullptr || comm->boundFabric == nullptr) return false;
   if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) return false;
-  return comm->boundFabric->tainted.load(std::memory_order_acquire);
+  return comm->rebuildRequested || comm->boundFabric->tainted.load(std::memory_order_acquire);
 }
 
 ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   if (!ncclDeviceFabricNeedsRebuild(comm)) return ncclSuccess;
 
-  INFO(NCCL_INIT, "DeviceFabric: rebuilding standalone channels for comm %p rank %d after sibling abort",
-       comm, comm->rank);
+  INFO(NCCL_INIT, "DeviceFabric: rebuilding standalone channels for comm %p rank %d (tainted=%d concurrent=%d)",
+       comm, comm->rank, comm->boundFabric->tainted.load(std::memory_order_acquire) ? 1 : 0,
+       comm->rebuildRequested ? 1 : 0);
   CUDACHECK(cudaSetDevice(comm->cudaDev));
 
   if (comm->sharedRes != nullptr) {
     (void)ncclStrongStreamSynchronize(&comm->sharedRes->hostStream);
     (void)ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream);
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(comm->boundFabric->launchMutex);
+    if (comm->boundFabric->lastLaunchComm == comm) {
+      comm->boundFabric->lastLaunchComm = nullptr;
+      comm->boundFabric->lastLaunchStream = nullptr;
+    }
   }
 
   bool chanWasInited[MAXCHANNELS] = {};
@@ -668,6 +708,8 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   if (oldShell->sharedRes != nullptr) {
     oldSharedRef = ncclAtomicRefCountDecrement(&oldShell->sharedRes->refCount);
     if (oldSharedRef == 0) {
+      (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->hostStream);
+      (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->deviceStream);
       (void)ncclGinFinalize(oldShell);
       for (int c = 0; c < MAXCHANNELS; c++) {
         if (oldShell->sharedRes->peers[c]) free(oldShell->sharedRes->peers[c]);
@@ -695,6 +737,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
 
   ncclDeviceFabricReleaseBound(comm);
   comm->fabricBound = false;
+  comm->rebuildRequested = false;
   comm->shareResources = false;
   comm->sharedRes = nullptr;
   comm->proxyState = nullptr;
@@ -876,11 +919,13 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
   {
     std::lock_guard<std::mutex> nvlsLock(fabric->nvlsMutex);
     for (const auto& entry : fabric->nvlsCliques) {
-      if (entry.nvlsRes == nullptr || !entry.nvlsRes->inited) continue;
-      if (entry.localRanks != comm->localRanks || entry.nHeads != nHeads) continue;
+      if (entry.nvlsRes == nullptr) continue;
+      if (entry.localRanks != comm->localRanks || entry.nHeads < nHeads) continue;
+      if (entry.nHeads != nHeads && entry.fifoLayout != 0) continue;
       if (entry.sortedLocalSlots != sortedLocal) continue;
 
       outSlotMap->assign(comm->localRanks, 0);
+      std::vector<bool> used(comm->localRanks, false);
       bool headsMatch = true;
       for (int h = 0; h < nHeads; h++) {
         int headSlot = comm->topParentRanks[comm->nvlsHeads[h]];
@@ -889,10 +934,21 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
           headsMatch = false;
           break;
         }
-        (*outSlotMap)[h] = static_cast<int>(it - entry.headSlots.begin());
+        int s = static_cast<int>(it - entry.headSlots.begin());
+        if (s < 0 || s >= comm->localRanks || used[s]) {
+          headsMatch = false;
+          break;
+        }
+        (*outSlotMap)[h] = s;
+        used[s] = true;
       }
       if (!headsMatch) continue;
-      for (int r = nHeads; r < comm->localRanks; r++) (*outSlotMap)[r] = r;
+      int nextFree = 0;
+      for (int r = nHeads; r < comm->localRanks; r++) {
+        while (nextFree < comm->localRanks && used[nextFree]) nextFree++;
+        (*outSlotMap)[r] = nextFree;
+        if (nextFree < comm->localRanks) used[nextFree] = true;
+      }
 
       *outRes = entry.nvlsRes;
       for (int c = 0; c < entry.nChannels && c < 64; c++) {

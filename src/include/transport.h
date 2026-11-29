@@ -109,6 +109,7 @@ struct ncclNvlsSharedRes {
   struct ncclMcGroup* mcGroup;
   struct ncclMcPartition creditPartition;
   struct ncclMcPartition dataPartition;
+  struct ncclMcPartition devrMcPartition;
   struct ncclNvlsUcSegment creditUc;
   struct ncclNvlsUcSegment dataUc;       // unset until ncclNvlsBufferSetup
   struct ncclMcPartition ubPartition;    // user buffer slice within the group
