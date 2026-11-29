@@ -190,7 +190,28 @@ int main() {
     commA->topo->nodes[GPU].nodes[0].gpu.rank = 0;
     commA->topo->nodes[GPU].nodes[1].type = GPU;
     commA->topo->nodes[GPU].nodes[1].gpu.rank = 1;
-
+    // NVLink pair with precomputed GPU->GPU paths, to check the sparse clone relocates
+    // link and path pointers into the clone and never aliases the source.
+    {
+      ncclTopoNode* g0 = &commA->topo->nodes[GPU].nodes[0];
+      ncclTopoNode* g1 = &commA->topo->nodes[GPU].nodes[1];
+      g0->id = 0x100; g1->id = 0x200;
+      g0->nlinks = g1->nlinks = 1;
+      g0->links[0] = {LINK_NVL, 20.5f, g1};
+      g1->links[0] = {LINK_NVL, 20.5f, g0};
+      for (ncclTopoNode* n : {g0, g1}) {
+        CHECK(ncclCalloc(&n->paths[GPU], 2) == ncclSuccess);
+        for (int p = 0; p < 2; p++) {
+          CHECK(ncclCalloc(&n->paths[GPU][p].list, 1) == ncclSuccess);
+          n->paths[GPU][p].capacity = 1;
+        }
+        int peer = n == g0 ? 1 : 0;
+        n->paths[GPU][peer].list[0] = &n->links[0];
+        n->paths[GPU][peer].count = 1;
+        n->paths[GPU][peer].bw = 20.5f;
+        n->paths[GPU][peer].type = PATH_NVL;
+      }
+    }
     g[0].nChannels = 2;
     g[0].intra[0] = 1;
     g[0].intra[1] = 0;
@@ -215,6 +236,18 @@ int main() {
     CHECK(ncclSlotRouteMemoTryGetSystem(commB, savedDigest, {8, 9}, &sysHit) == ncclSuccess && sysHit);
     CHECK(commB->topo != nullptr && commB->topo->nodes[GPU].nodes[0].gpu.rank == 8 &&
           commB->topo->nodes[GPU].nodes[1].gpu.rank == 9);
+    {
+      ncclTopoSystem* c = commB->topo;
+      ncclTopoNode* c0 = &c->nodes[GPU].nodes[0];
+      ncclTopoNode* c1 = &c->nodes[GPU].nodes[1];
+      CHECK(c != commA->topo && c->nHosts == 1 && c->hostHashes[0] == getHostHash());
+      CHECK(c0->id == 0x100 && c1->id == 0x200 && c0->nlinks == 1 && c1->nlinks == 1);
+      CHECK(c0->links[0].remNode == c1 && c1->links[0].remNode == c0 && c0->links[0].type == LINK_NVL);
+      CHECK(c0->paths[GPU] != nullptr && c0->paths[GPU] != commA->topo->nodes[GPU].nodes[0].paths[GPU]);
+      CHECK(c0->paths[GPU][1].count == 1 && c0->paths[GPU][1].list[0] == &c0->links[0] &&
+            c0->paths[GPU][1].type == PATH_NVL && c1->paths[GPU][0].list[0] == &c1->links[0]);
+      CHECK(c0->paths[GPU][0].count == 0 && c->nodes[CPU].count == 0 && c0->used == 0);
+    }
     CHECK(ncclSlotRouteMemoTryGetGraphs(commB, savedDigest, {8, 9}, outGp, &graphsHit) == ncclSuccess && graphsHit);
     CHECK(outG[0].nChannels == 2 && outG[0].intra[0] == 9 && outG[0].intra[1] == 8 &&
           outG[0].intra[2] == 8 && outG[0].intra[3] == 9);

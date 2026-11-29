@@ -18,6 +18,8 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
+#include <cstddef>
 
 NCCL_PARAM(TopoRouteMemo, "TOPO_ROUTE_MEMO", 1);
 NCCL_PARAM(TopoRouteMemoMaxEntries, "TOPO_ROUTE_MEMO_MAX_ENTRIES", 64);
@@ -80,23 +82,40 @@ uint64_t computeGraphEnvHash() {
   return digestHash(h);
 }
 
+// ncclTopoSystem is ~58 MiB of fixed-capacity arrays of which a real node uses
+// well under 1%. Allocate it with calloc (fresh zero pages, never touched) and
+// copy only the populated nodes and links, so a clone costs tens of KiB of RSS
+// instead of faulting in the whole structure.
 ncclResult_t cloneTopoSystem(const struct ncclTopoSystem* src, const int* rankMap, int rankMapLen,
                              uint64_t overrideHostHash, struct ncclTopoSystem** out) {
   *out = nullptr;
-  struct ncclTopoSystem* dst = nullptr;
-  NCCLCHECK(ncclCalloc(&dst, 1));
-  memcpy(dst, src, sizeof(*dst));
+  struct ncclTopoSystem* dst = static_cast<struct ncclTopoSystem*>(calloc(1, sizeof(struct ncclTopoSystem)));
+  if (dst == nullptr) {
+    WARN("Failed to allocate %zu bytes for topology clone", sizeof(struct ncclTopoSystem));
+    return ncclSystemError;
+  }
+  dst->systemId = src->systemId;
+  dst->nHosts = src->nHosts;
+  if (src->nHosts > 0) memcpy(dst->hostHashes, src->hostHashes, sizeof(src->hostHashes[0]) * src->nHosts);
+  dst->maxBw = src->maxBw;
+  dst->totalBw = src->totalBw;
+  dst->inter = src->inter;
+  dst->cuMemGdrSupport = src->cuMemGdrSupport;
+  dst->minDriverVersion = src->minDriverVersion;
   dst->selectNetsCache = nullptr;
   if (overrideHostHash != 0 && dst->nHosts > 0) {
     dst->hostHashes[dst->systemId] = overrideHostHash;
   }
 
-  // Clear path pointers first so partial failure can safely call ncclTopoFree(dst).
+  // Copy node headers (type/id/union/nlinks) and the populated links only.
+  // paths[] stay null (calloc) until filled below, so partial failure can safely call ncclTopoFree(dst).
   for (int t1 = 0; t1 < NCCL_TOPO_NODE_TYPES; t1++) {
-    for (int n = 0; n < dst->nodes[t1].count; n++) {
-      for (int t2 = 0; t2 < NCCL_TOPO_NODE_TYPES; t2++) {
-        dst->nodes[t1].nodes[n].paths[t2] = nullptr;
-      }
+    dst->nodes[t1].count = src->nodes[t1].count;
+    for (int n = 0; n < src->nodes[t1].count; n++) {
+      struct ncclTopoNode* dnode = &dst->nodes[t1].nodes[n];
+      const struct ncclTopoNode* snode = &src->nodes[t1].nodes[n];
+      memcpy(dnode, snode, offsetof(struct ncclTopoNode, links));
+      memcpy(dnode->links, snode->links, sizeof(snode->links[0]) * snode->nlinks);
     }
   }
 
@@ -161,7 +180,8 @@ struct CachedSlotEntry {
   SlotMemoKey key;
   struct ncclTopoSystem* canonicalSystem = nullptr;
   bool graphsReady = false;
-  struct ncclTopoGraph graphs[5] = {};
+  // Only graph entries allocate graphs (5 x ~161 KiB); system entries leave it empty.
+  std::vector<struct ncclTopoGraph> graphs;
 
   ~CachedSlotEntry() {
     if (canonicalSystem != nullptr) ncclTopoFree(canonicalSystem);
@@ -386,13 +406,24 @@ ncclResult_t ncclSlotRouteMemoStore(struct ncclComm* comm, const uint64_t nodeDi
   int64_t limit = ncclParamTopoRouteMemoMaxEntries();
   if (limit <= 0) return ncclSuccess;
 
+  // The system entry owns the canonical topology; the graph entry only needs
+  // graphs[] (TryGetGraphs never reads canonicalSystem). Skip the clone when the
+  // key is already cached.
   auto insertEntry = [&](const SlotMemoKey& key, bool storeGraphs) -> ncclResult_t {
+    MemoCache& mc = memoCache();
+    {
+      std::lock_guard<std::mutex> lock(mc.mutex);
+      auto it = mc.index.find(key);
+      if (it != mc.index.end() && (!storeGraphs || (*it->second)->graphsReady)) return ncclSuccess;
+    }
     auto entry = std::make_shared<CachedSlotEntry>();
     entry->key = key;
-    NCCLCHECK(cloneTopoSystem(comm->topo, rankToSlot.data(), static_cast<int>(rankToSlot.size()),
-                              /*overrideHostHash=*/0, &entry->canonicalSystem));
-    if (storeGraphs) {
+    if (!storeGraphs) {
+      NCCLCHECK(cloneTopoSystem(comm->topo, rankToSlot.data(), static_cast<int>(rankToSlot.size()),
+                                /*overrideHostHash=*/0, &entry->canonicalSystem));
+    } else {
       entry->graphsReady = true;
+      entry->graphs.resize(5);
       for (int g = 0; g < 5; g++) {
         entry->graphs[g] = *graphs[g];
         int count = entry->graphs[g].nChannels * nLocal;
@@ -404,12 +435,11 @@ ncclResult_t ncclSlotRouteMemoStore(struct ncclComm* comm, const uint64_t nodeDi
         }
       }
     }
-    MemoCache& mc = memoCache();
     std::lock_guard<std::mutex> lock(mc.mutex);
     auto it = mc.index.find(key);
     if (it != mc.index.end()) {
       if (storeGraphs && !(*it->second)->graphsReady) {
-        for (int g = 0; g < 5; g++) (*it->second)->graphs[g] = entry->graphs[g];
+        (*it->second)->graphs = std::move(entry->graphs);
         (*it->second)->graphsReady = true;
       }
       return ncclSuccess;
