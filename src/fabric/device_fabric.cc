@@ -671,6 +671,14 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   NCCLCHECK(ncclGinHostFinalize(comm));
   NCCLCHECK(ncclRmaProxyFinalize(comm));
 
+  bool wasConcurrentRebuild = comm->rebuildRequested;
+  if (wasConcurrentRebuild && comm->boundFabric != nullptr) {
+    std::lock_guard<std::mutex> nvlsLock(comm->boundFabric->nvlsMutex);
+    for (auto& entry : comm->boundFabric->nvlsCliques) {
+      if (entry.nvlsRes != nullptr) entry.nvlsRes->ubEnabled = false;
+    }
+  }
+
   for (int c = 0; c < MAXCHANNELS; c++) {
     NCCLCHECK(freeChannel(comm->channels + c, comm->nRanks, 1, comm->localRanks, comm));
     comm->channels[c].peers = nullptr;
@@ -875,6 +883,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn));
     NCCLCHECK(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
                                     nullptr, 0));
+  }
+  if (wasConcurrentRebuild && comm->nvlsResources != nullptr) {
+    comm->nvlsResources->ubEnabled = false;
   }
   if (needP2pConnect) {
     NCCLCHECK(ncclTransportP2pSetup(comm, nullptr, 1));
