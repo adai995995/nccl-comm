@@ -10,6 +10,7 @@
 #include "comm.h"
 #include "checks.h"
 #include "device.h"
+#include "enqueue.h"
 #include "nccl_device/core.h"
 #include "transport.h"
 #include "tuning.h"
@@ -151,6 +152,9 @@ ncclSymkKernelMask ncclSymkNonGenkKernelMask() {
 
 int ncclSymkKernelMaxWarps(struct ncclComm* comm, ncclSymkKernelId kernelId, int red, ncclDataType_t ty) {
   int kernelIndex = ncclSymkGetKernelIndex(kernelId, red, ty);
+  if (kernelIndex >= 0) {
+    (void)ncclEnsureSymOrGenKernelConfigured(comm->context, /*isGenk=*/false, kernelIndex, /*includeProfile=*/false);
+  }
   int maxThreads = kernelIndex < 0 ? 0 : comm->context->kernels.symMaxThreads[kernelIndex];
   if (maxThreads <= 0) maxThreads = ncclSymkMaxThreads;
   return std::max(1, maxThreads / WARP_SIZE);
@@ -165,6 +169,7 @@ static ncclResult_t ncclSymkKernelMaxResidentCtas(struct ncclComm* comm, ncclSym
 #if !defined(NCCL_OS_WINDOWS)
   int kernelIndex = ncclSymkGetKernelIndex(kernelId, red, ty);
   if (kernelIndex < 0 || ncclSymkKernelList[kernelIndex] == nullptr) return ncclSuccess;
+  NCCLCHECK(ncclEnsureSymOrGenKernelConfigured(comm->context, /*isGenk=*/false, kernelIndex, /*includeProfile=*/true));
 
   int threads = comm->context->kernels.symMaxThreads[kernelIndex];
   if (threads <= 0) threads = ncclSymkMaxThreads;
@@ -634,6 +639,7 @@ int ncclSymkMaxChunkElts(struct ncclComm* comm, ncclSymkKernelId kernelId, int /
   bool isGenk = 1 & (kernelMask_Genk >> (int)kernelId);
   int kernelIndex = isGenk ? ncclGenkGetKernelIndex(kernelId, red, ty) : ncclSymkGetKernelIndex(kernelId, red, ty);
   if (kernelIndex < 0) return 0;
+  (void)ncclEnsureSymOrGenKernelConfigured(comm->context, isGenk, kernelIndex, /*includeProfile=*/false);
   int maxDynamicSmem = isGenk ? comm->context->kernels.genMaxDynamicSmem[kernelIndex] :
                                 comm->context->kernels.symMaxDynamicSmem[kernelIndex];
   return maxDynamicSmem / (eltSize * accMult);

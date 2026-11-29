@@ -16,6 +16,7 @@
 #include "transport.h"
 #include "register_inline.h"
 #include "dev_runtime.h"
+#include "fabric/channel_slab.h"
 #include <stdint.h>
 
 #if CUDART_VERSION >= 12010
@@ -597,7 +598,9 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     if (nChannels > 0 && comm->localRanks > 0) {
       size_t totalNvlsPeers = (size_t)nChannels * (size_t)comm->localRanks;
       NCCLCHECKGOTO(ncclCalloc(&resources->nvlsPeersSlab, totalNvlsPeers), res, fail_streams);
-      NCCLCHECKGOTO(ncclCudaCallocAsync(&resources->nvlsDevPeersSlab, totalNvlsPeers, deviceStream, comm->memManager),
+      NCCLCHECKGOTO(ncclControlSlabAllocDev(comm->context, (void**)&resources->nvlsDevPeersSlab,
+                                            totalNvlsPeers * sizeof(struct ncclDevChannelPeer),
+                                            deviceStream, comm->memManager),
                     res, fail_streams);
     }
     for (int c = 0; c < nChannels; c++) {
@@ -770,7 +773,9 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
     if (resources->ubEnabled) ncclMcArenaDestroy(&resources->ubArena);
     NCCLCHECKIGNORE(ncclMcGroupDestroy(&resources->mcGroup), ret);
     free(resources->nvlsPeersSlab);
-    if (resources->nvlsDevPeersSlab) ncclCudaFree(resources->nvlsDevPeersSlab, comm->memManager);
+    if (resources->nvlsDevPeersSlab) {
+      ncclControlSlabFreeDev(comm->context, resources->nvlsDevPeersSlab, comm->memManager);
+    }
 
     free(resources);
     comm->nvlsResources = NULL;

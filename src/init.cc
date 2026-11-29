@@ -371,7 +371,9 @@ static ncclResult_t commFree(ncclComm_t comm) {
           ncclCudaFree(comm->sharedRes->devPeers[c], comm->memManager);
         }
       }
-      if (comm->sharedRes->devPeersSlab) ncclCudaFree(comm->sharedRes->devPeersSlab, comm->memManager);
+      if (comm->sharedRes->devPeersSlab) {
+        ncclControlSlabFreeDev(comm->context, comm->sharedRes->devPeersSlab, comm->memManager);
+      }
       free(comm->sharedRes->tpRankToLocalRank);
       NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->hostStream));
       NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->deviceStream));

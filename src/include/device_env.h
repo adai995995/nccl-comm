@@ -40,6 +40,10 @@ struct ncclKernelInfo {
   int* symMaxDynamicSmem;
   int* symMaxThreads;
   int* genMaxDynamicSmem;
+  uint8_t* symConfigured;
+  uint8_t* genConfigured;
+  void* configuredFns[512];
+  int configuredFnCount;
 };
 
 #endif

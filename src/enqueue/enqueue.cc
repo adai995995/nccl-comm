@@ -41,6 +41,7 @@ int64_t ncclParamMinCTAs();
 int64_t ncclParamMaxCTAs();
 int64_t ncclParamNvlsChannels();
 int64_t ncclParamCGAClusterSize();
+int64_t ncclParamSetStackSize();
 
 // Higher CE threshold for AllGather since TMA kernels continue to perform better till higher message sizes.
 static int64_t symCeAllGatherThreshold(struct ncclComm* comm) {
@@ -53,6 +54,18 @@ static int64_t symCeAllGatherThreshold(struct ncclComm* comm) {
   return threshold;
 }
 
+static void recordConfiguredFnLocked(struct ncclKernelInfo* info, void* fn) {
+  if (info == nullptr || fn == nullptr) return;
+  int count = COMPILER_ATOMIC_LOAD(&info->configuredFnCount, std::memory_order_relaxed);
+  for (int i = 0; i < count; i++) {
+    if (info->configuredFns[i] == fn) return;
+  }
+  if (count < (int)(sizeof(info->configuredFns) / sizeof(info->configuredFns[0]))) {
+    info->configuredFns[count] = fn;
+    COMPILER_ATOMIC_STORE(&info->configuredFnCount, count + 1, std::memory_order_release);
+  }
+}
+
 // Configure the current context and save device-dependent results in ContextEnv.
 ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelInfo* info) {
   ncclResult_t result = ncclSuccess;
@@ -63,6 +76,9 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
   NCCLCHECK(ncclCalloc(&info->symMaxDynamicSmem, std::max(1, ncclSymkKernelCount)));
   NCCLCHECK(ncclCalloc(&info->symMaxThreads, std::max(1, ncclSymkKernelCount)));
   NCCLCHECK(ncclCalloc(&info->genMaxDynamicSmem, std::max(1, ncclGenkKernelCount)));
+  NCCLCHECK(ncclCalloc(&info->symConfigured, std::max(1, ncclSymkKernelCount)));
+  NCCLCHECK(ncclCalloc(&info->genConfigured, std::max(1, ncclGenkKernelCount)));
+  info->configuredFnCount = 0;
   int carveout = ncclParamL1SharedMemoryCarveout();
   int maxDynamicSmem = 1 << 30;
   int driverVersion = facts->driverVersion;
@@ -98,6 +114,18 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
       }
     }
   });
+
+  // Unless NCCL_SET_STACK_SIZE=1 explicitly requests scanning all kernels upfront for maxStackBytes,
+  // defer per-kernel cudaFuncGetAttributes / cudaFuncSetAttribute until the kernel is first used.
+  // This avoids loading ~200+ MiB of unused fatbin modules and saves ~350-450 ms during first comm init.
+  if (ncclParamSetStackSize() != 1) {
+    if (ncclShmemDynamicSize(cudaArch) > maxSharedMem) {
+      WARN("cudaArch %d dynamic smem %d exceeds device maxSharedMem %d", cudaArch, ncclShmemDynamicSize(cudaArch),
+           maxSharedMem);
+      return ncclSystemError;
+    }
+    return ncclSuccess;
+  }
 
   for (int set = 0; set < kernelSetCount; set++) {
     int kcount = kcounts[set];
@@ -139,9 +167,12 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
           }
           CUDACHECKGOTO(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmem), result,
                         next_variant);
+          recordConfiguredFnLocked(info, fn);
         }
       next_variant:;
       }
+      if (set == kernelSetSymk) info->symConfigured[k] = 0x3;
+      if (set == kernelSetGenk) info->genConfigured[k] = 0x3;
     }
   }
 
@@ -151,6 +182,98 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
     return ncclSystemError;
   }
   return result;
+}
+
+ncclResult_t ncclEnsureKernelConfigured(struct ncclCudaContext* ctx, void* fn) {
+  if (ctx == nullptr || fn == nullptr || ctx->facts == nullptr) return ncclSuccess;
+  struct ncclKernelInfo* info = &ctx->kernels;
+  int count = COMPILER_ATOMIC_LOAD(&info->configuredFnCount, std::memory_order_acquire);
+  for (int i = 0; i < count; i++) {
+    if (info->configuredFns[i] == fn) return ncclSuccess;
+  }
+
+  std::lock_guard<std::mutex> lock(ctx->kernelMutex);
+  count = COMPILER_ATOMIC_LOAD(&info->configuredFnCount, std::memory_order_relaxed);
+  for (int i = 0; i < count; i++) {
+    if (info->configuredFns[i] == fn) return ncclSuccess;
+  }
+
+  ncclResult_t result = ncclSuccess;
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+  {
+    cudaFuncAttributes attr = {0};
+    if (CUDASUCCESS(cudaFuncGetAttributes(&attr, fn))) {
+      if (attr.localSizeBytes > info->maxStackBytes) info->maxStackBytes = attr.localSizeBytes;
+      int carveout = ncclParamL1SharedMemoryCarveout();
+      if (carveout) {
+        (void)CUDACLEARERROR(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+      }
+      int dynSmem = ctx->facts->maxSharedMemOptin - attr.sharedSizeBytes;
+      CUDACHECKGOTO(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmem), result, done_cfg);
+    }
+  done_cfg:;
+  }
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+  if (result == ncclSuccess) {
+    recordConfiguredFnLocked(info, fn);
+  }
+  return result;
+}
+
+ncclResult_t ncclEnsureSymOrGenKernelConfigured(struct ncclCudaContext* ctx, bool isGenk, int kernelIndex,
+                                                bool includeProfile) {
+  if (ctx == nullptr || ctx->facts == nullptr || kernelIndex < 0) return ncclSuccess;
+  int kcount = isGenk ? ncclGenkKernelCount : ncclSymkKernelCount;
+  if (kernelIndex >= kcount) return ncclSuccess;
+
+  struct ncclKernelInfo* info = &ctx->kernels;
+  uint8_t* configuredArr = isGenk ? info->genConfigured : info->symConfigured;
+  if (configuredArr == nullptr) return ncclSuccess;
+
+  uint8_t neededMask = includeProfile ? 0x3 : 0x1;
+  uint8_t state = COMPILER_ATOMIC_LOAD(&configuredArr[kernelIndex], std::memory_order_acquire);
+  if ((state & neededMask) == neededMask) return ncclSuccess;
+
+  std::lock_guard<std::mutex> lock(ctx->kernelMutex);
+  state = COMPILER_ATOMIC_LOAD(&configuredArr[kernelIndex], std::memory_order_relaxed);
+  if ((state & neededMask) == neededMask) return ncclSuccess;
+
+  void** kptrs = isGenk ? ncclGenkKernelList : ncclSymkKernelList;
+  void** kptrsProfile = isGenk ? ncclGenkKernelListProfile : ncclSymkKernelListProfile;
+  int* kmaxDynamicSmem = isGenk ? info->genMaxDynamicSmem : info->symMaxDynamicSmem;
+  void* variants[2] = {kptrs[kernelIndex], kptrsProfile != nullptr ? kptrsProfile[kernelIndex] : nullptr};
+  int maxSharedMem = ctx->facts->maxSharedMemOptin;
+  int carveout = ncclParamL1SharedMemoryCarveout();
+
+  cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+  for (int v = 0; v < 2; v++) {
+    uint8_t bit = (uint8_t)(1u << v);
+    if ((neededMask & bit) == 0 || (state & bit) != 0) continue;
+    void* fn = variants[v];
+    if (fn != nullptr) {
+      cudaFuncAttributes attr = {0};
+      if (CUDASUCCESS(cudaFuncGetAttributes(&attr, fn))) {
+        if (!isGenk && v == 0) {
+          info->symMaxThreads[kernelIndex] = attr.maxThreadsPerBlock;
+        }
+        if (attr.localSizeBytes > info->maxStackBytes) info->maxStackBytes = attr.localSizeBytes;
+        if (carveout) {
+          (void)CUDACLEARERROR(cudaFuncSetAttribute(fn, cudaFuncAttributePreferredSharedMemoryCarveout, carveout));
+        }
+        int dynSmem = maxSharedMem - attr.sharedSizeBytes;
+        if (v == 0) kmaxDynamicSmem[kernelIndex] = dynSmem;
+        if (CUDASUCCESS(CUDACLEARERROR(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, dynSmem)))) {
+          recordConfiguredFnLocked(info, fn);
+        }
+      }
+    }
+    state |= bit;
+  }
+  CUDACHECK(cudaThreadExchangeStreamCaptureMode(&mode));
+  COMPILER_ATOMIC_STORE(&configuredArr[kernelIndex], state, std::memory_order_release);
+  return ncclSuccess;
 }
 
 /*****************************************************************************/
@@ -1827,6 +1950,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
 
         finishPlan(comm, plan);
         if (plan->workBytes != 0) {
+          if (plan->kernelFn != nullptr) {
+            NCCLCHECKGOTO(ncclEnsureKernelConfigured(comm->context, plan->kernelFn), result, failure);
+          }
           ncclIntruQueueEnqueue(&planner->planQueue, plan);
           nPlans += 1;
         }
@@ -1976,6 +2102,8 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
 
   int driverVersion;
   NCCLCHECKGOTO(ncclCudaDriverVersion(&driverVersion), ret, do_return);
+
+  NCCLCHECKGOTO(ncclEnsureKernelConfigured(comm->context, sym), ret, do_return);
 
   CUfunction fn;
   CUDACHECKGOTO(cudaGetFuncBySymbol(&fn, sym), ret, do_return);

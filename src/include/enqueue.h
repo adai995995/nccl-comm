@@ -39,6 +39,9 @@ ncclResult_t ncclTaskPreTuning(struct ncclComm* comm, struct ncclRawTaskQueue* r
 ncclResult_t ncclTaskPrepare(struct ncclComm* comm, ncclSimInfo_t* simInfo);
 
 ncclResult_t ncclInitKernelsForDevice(const struct ncclDeviceFacts* facts, struct ncclKernelInfo* info);
+ncclResult_t ncclEnsureKernelConfigured(struct ncclCudaContext* ctx, void* fn);
+ncclResult_t ncclEnsureSymOrGenKernelConfigured(struct ncclCudaContext* ctx, bool isGenk, int kernelIndex,
+                                                bool includeProfile);
 ncclResult_t ncclEnqueueCheck(struct ncclInfo* info);
 ncclResult_t ncclPlannerSetCapturingGraph(struct ncclComm* comm, struct ncclInfo* info);
 ncclResult_t ncclLaunchPrepare(struct ncclComm* comm);

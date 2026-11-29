@@ -122,6 +122,8 @@ bool ncclGdrInternalDmaBufRequired(void);
 extern gdr_t ncclGdrCopy;
 
 #include "alloc.h"
+#include "fabric/channel_slab.h"
+#include "strongstream.h"
 
 typedef struct gdr_mem_desc {
   void *gdrDevMem;
@@ -129,6 +131,11 @@ typedef struct gdr_mem_desc {
   size_t gdrOffset;
   size_t gdrMapSize;
   gdr_mh_t gdrMh;
+  struct ncclCudaContext* slabCtx;
+  uint32_t slabPinFlags;
+  int slabPageIdx;
+  int slabSlotIdx;
+  int slabSlotCount;
 } gdr_mem_desc_t;
 
 static gdr_t ncclGdrInit() {
@@ -226,12 +233,24 @@ static ncclResult_t ncclGdrCudaMapPointer(void* data, size_t size, gdr_mh_t* mh,
 template <typename T>
 static ncclResult_t ncclGdrCudaCalloc(T** ptr, T** devPtr, size_t nelem, void** gdrHandle, struct ncclMemManager* manager, uint32_t pinFlags = 0) {
   ncclGdrInfo_t info = {};
-  size_t mapSize;
+  size_t reqBytes = ncclSizeOfT<T>() * nelem;
+  size_t mapSize = reqBytes;
   gdr_mh_t mh;
   char *devMem;
   void *gdrMap;
 
-  mapSize = ncclSizeOfT<T>()*nelem;
+  if (reqBytes > 0 && reqBytes <= 4096) {
+    struct ncclCudaContext* ctx = ncclCudaContextCurrent();
+    if (ctx != nullptr) {
+      void* hostSub = nullptr;
+      void* devSub = nullptr;
+      if (ncclControlSlabAllocGdr(ctx, &hostSub, &devSub, reqBytes, gdrHandle, manager, pinFlags) == ncclSuccess) {
+        *ptr = (T*)hostSub;
+        if (devPtr) *devPtr = (T*)devSub;
+        return ncclSuccess;
+      }
+    }
+  }
 
   // GDRCOPY Pinned buffer has to be a minimum of a GPU_PAGE_SIZE
   ALIGN_SIZE(mapSize, GPU_PAGE_SIZE);
@@ -277,6 +296,10 @@ static ncclResult_t ncclGdrCudaRead(void* gdrHandle, void* dst, const void* src,
 
 static ncclResult_t ncclGdrCudaFree(void* gdrHandle, struct ncclMemManager* manager) {
   gdr_mem_desc_t *md = (gdr_mem_desc_t*)gdrHandle;
+  if (md == nullptr) return ncclSuccess;
+  if (md->slabCtx != nullptr) {
+    return ncclControlSlabFreeGdr(gdrHandle, manager);
+  }
   NCCLCHECK(ncclGdrCudaUnmapPointer(md->gdrMh, md->gdrMap, md->gdrMapSize));
   NCCLCHECK(ncclCudaFree(md->gdrDevMem, manager));
   free(md);

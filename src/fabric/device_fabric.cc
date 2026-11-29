@@ -725,7 +725,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
           (void)ncclCudaFree(oldShell->sharedRes->devPeers[c], oldShell->memManager);
         }
       }
-      if (oldShell->sharedRes->devPeersSlab) (void)ncclCudaFree(oldShell->sharedRes->devPeersSlab, oldShell->memManager);
+      if (oldShell->sharedRes->devPeersSlab) {
+        (void)ncclControlSlabFreeDev(oldShell->context, oldShell->sharedRes->devPeersSlab, oldShell->memManager);
+      }
       free(oldShell->sharedRes->tpRankToLocalRank);
       (void)ncclStrongStreamDestruct(&oldShell->sharedRes->hostStream);
       (void)ncclStrongStreamDestruct(&oldShell->sharedRes->deviceStream);
@@ -797,8 +799,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &newShared->deviceStream,
                                       /*concurrent=*/false, &deviceStream));
     size_t totalSharedPeers = (size_t)MAXCHANNELS * comm->nRanks;
-    NCCLCHECK(ncclCudaCallocAsync(&newShared->devPeersSlab, totalSharedPeers, deviceStream, comm->memManager,
-                                  ncclMemOffload));
+    NCCLCHECK(ncclControlSlabAllocDev(comm->context, (void**)&newShared->devPeersSlab,
+                                      totalSharedPeers * sizeof(struct ncclDevChannelPeer),
+                                      deviceStream, comm->memManager));
     for (int c = 0; c < MAXCHANNELS; c++) {
       newShared->devPeers[c] = newShared->devPeersSlab + (size_t)c * comm->nRanks;
     }

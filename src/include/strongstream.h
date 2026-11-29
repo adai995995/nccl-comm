@@ -21,10 +21,13 @@
 // ncclCudaContext: wraps a CUDA context with per-context state.
 struct ncclCudaContext;
 struct ncclDeviceFabric;
+struct ncclControlSlabPool;
 
 // Get a ncclCudaContext to track the currently active CUDA context.
 ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderImplicit, uint64_t commHash,
                                   const struct ncclDeviceFacts* facts);
+// Lookup the tracked ncclCudaContext for the calling thread's current CUcontext (or nullptr if none).
+struct ncclCudaContext* ncclCudaContextCurrent();
 // Drop reference.
 void ncclCudaContextDrop(struct ncclCudaContext* cxt);
 
@@ -143,8 +146,10 @@ struct ncclCudaContext {
   std::mutex initMutex;
   std::condition_variable initCond;
   struct ncclKernelInfo kernels;
+  std::mutex kernelMutex;
   std::mutex fabricMutex;
   struct ncclDeviceFabric* fabric;
+  struct ncclControlSlabPool* controlSlabPool;
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;
   struct ncclStrongStream launchOrder;

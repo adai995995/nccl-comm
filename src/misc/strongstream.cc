@@ -10,6 +10,7 @@
 #include "checks.h"
 #include "param.h"
 #include "enqueue.h"
+#include "fabric/channel_slab.h"
 #include <mutex>
 #include <memory>
 
@@ -121,6 +122,26 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
   return ncclSuccess;
 }
 
+struct ncclCudaContext* ncclCudaContextCurrent() {
+  CUcontext hcontext = nullptr;
+  (void)cuCtxGetCurrent(&hcontext);
+  int cudaDev = -1;
+  if (hcontext == nullptr) {
+    (void)cudaGetDevice(&cudaDev);
+  }
+  std::lock_guard<std::mutex> lock(cxtListMutex);
+  for (struct ncclCudaContext* p = cxtListHead; p != nullptr; p = p->next) {
+    if (hcontext != nullptr && p->hcontext == hcontext) return p;
+  }
+  if (cudaDev < 0) (void)cudaGetDevice(&cudaDev);
+  if (cudaDev >= 0) {
+    for (struct ncclCudaContext* p = cxtListHead; p != nullptr; p = p->next) {
+      if (p->facts != nullptr && p->facts->cudaDev == cudaDev) return p;
+    }
+  }
+  return nullptr;
+}
+
 void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
   std::unique_lock<std::mutex> lock(cxtListMutex);
   if (0 == --cxt->refCount) {
@@ -129,6 +150,7 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     *pp = cxt->next; // remove from list
     lock.unlock();
     // Destroy resources held in cxt
+    ncclControlSlabPoolDestroy(cxt);
     if (cxt->initState == ncclCudaContext::Ready) {
       ncclStrongStreamDestruct(&cxt->launchOrder);
     } else {
@@ -141,6 +163,8 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     free(cxt->kernels.symMaxDynamicSmem);
     free(cxt->kernels.symMaxThreads);
     free(cxt->kernels.genMaxDynamicSmem);
+    free(cxt->kernels.symConfigured);
+    free(cxt->kernels.genConfigured);
     INFO(NCCL_INIT, "ContextEnv: released context %p cudaDev %d", cxt->hcontext, cxt->facts->cudaDev);
     delete cxt;
   }

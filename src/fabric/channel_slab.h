@@ -11,8 +11,11 @@
 #include "nccl.h"
 #include <cuda_runtime.h>
 #include <stddef.h>
+#include <stdint.h>
 
 struct ncclComm;
+struct ncclCudaContext;
+struct ncclMemManager;
 struct ncclKernelCommAndChannels;
 
 // Consolidates per-communicator read-only device metadata tables
@@ -30,6 +33,19 @@ struct ncclCommDevMetaSlab {
   size_t offChanDevPeers[64 /*MAXCHANNELS*/];
   size_t offChanRingUserRanks[64 /*MAXCHANNELS*/];
 };
+
+// Per-context sub-allocator that packs small per-communicator device metadata slabs
+// (devMetaSlab, sharedRes->devPeersSlab, nvlsDevPeersSlab) and 64B GDR sync counters
+// into shared 2 MiB VMM pages instead of burning a separate 2 MiB page per allocation.
+ncclResult_t ncclControlSlabAllocDev(struct ncclCudaContext* ctx, void** outPtr, size_t bytes,
+                                     cudaStream_t stream, struct ncclMemManager* manager = nullptr);
+ncclResult_t ncclControlSlabFreeDev(struct ncclCudaContext* ctx, void* ptr,
+                                    struct ncclMemManager* manager = nullptr);
+ncclResult_t ncclControlSlabAllocGdr(struct ncclCudaContext* ctx, void** outHostPtr, void** outDevPtr,
+                                     size_t bytes, void** outGdrHandle, struct ncclMemManager* manager,
+                                     uint32_t pinFlags);
+ncclResult_t ncclControlSlabFreeGdr(void* gdrHandle, struct ncclMemManager* manager);
+void ncclControlSlabPoolDestroy(struct ncclCudaContext* ctx);
 
 ncclResult_t ncclChannelSlabAlloc(struct ncclComm* comm);
 ncclResult_t ncclChannelSlabFlushToDevice(struct ncclComm* comm,

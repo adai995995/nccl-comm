@@ -336,6 +336,7 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   // cuLaunchKernel, so the mirrored counter can't advance across graph replays. Under
   // capture we launch the clean kernel and keep only host-side group/coll events.
   bool profilerEnabled = profilingRequested && !plan->persistent;
+  NCCLCHECK(ncclEnsureSymOrGenKernelConfigured(comm->context, Genk, kernelIndex, profilerEnabled));
   plan->kernelFn = (profilerEnabled && kernelListProfile[kernelIndex] != nullptr) ? kernelListProfile[kernelIndex] :
                                                                                     kernelList[kernelIndex];
   int maxDynamicSmem = kernelMaxDynamicSmem[kernelIndex];
