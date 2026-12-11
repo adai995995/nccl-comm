@@ -101,12 +101,13 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
     while (netHandle) {
       if (ncclNetDeregBuffer(comm, netHandle->proxyConn, netHandle->handle) != ncclSuccess) {
         ATTN("rank %d deregister NET buffer handle %p proxy rank %d failed", comm->rank, netHandle->handle,
-             netHandle->proxyConn->rank);
+             netHandle->proxyConn ? netHandle->proxyConn->rank : -1);
       }
       netHandlePrev = netHandle;
       netHandle = netHandle->next;
       free(netHandlePrev);
     }
+    reg->netHandleHead = NULL;
   }
   if (reg->state & NVLS_REG_COMPLETE) {
     NCCLCHECK(ncclNvlsUbDeregister(comm, reg));
@@ -114,8 +115,10 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
   if (reg->state & COLLNET_REG_COMPLETE) {
     if (ncclCollnetDeregBuffer(comm, reg->collnetProxyconn, reg->collnetHandle) != ncclSuccess) {
       ATTN("rank %d deregister COLLNET buffer handle %p proxy rank %d failed", comm->rank, reg->collnetHandle,
-           reg->collnetProxyconn->rank);
+           reg->collnetProxyconn ? reg->collnetProxyconn->rank : -1);
     }
+    reg->collnetHandle = NULL;
+    reg->collnetProxyconn = NULL;
   }
   if (reg->state & IPC_REG_COMPLETE) {
     if (reg->ipcInfos) {
@@ -128,9 +131,32 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
           free(reg->ipcInfos[i]);
         }
       free(reg->ipcInfos);
+      reg->ipcInfos = NULL;
     }
-    if (reg->regIpcAddrs.hostPeerRmtAddrs) free(reg->regIpcAddrs.hostPeerRmtAddrs);
-    if (reg->regIpcAddrs.devPeerRmtAddrs) NCCLCHECK(ncclCudaFree(reg->regIpcAddrs.devPeerRmtAddrs, comm->memManager));
+    reg->ipcInfosSize = 0;
+    if (reg->regIpcAddrs.hostPeerRmtAddrs) {
+      free(reg->regIpcAddrs.hostPeerRmtAddrs);
+      reg->regIpcAddrs.hostPeerRmtAddrs = NULL;
+    }
+    if (reg->regIpcAddrs.devPeerRmtAddrs) {
+      NCCLCHECK(ncclCudaFree(reg->regIpcAddrs.devPeerRmtAddrs, comm->memManager));
+      reg->regIpcAddrs.devPeerRmtAddrs = NULL;
+    }
+  }
+  reg->state = 0;
+  return ncclSuccess;
+}
+
+ncclResult_t ncclRegInvalidateTransport(struct ncclComm* comm) {
+  if (comm == NULL) return ncclSuccess;
+  struct ncclRegCache* cache = &comm->regCache;
+  for (int i = 0; i < cache->population; i++) {
+    struct ncclReg* reg = cache->slots[i];
+    if (reg != NULL && reg->state != 0) {
+      INFO(NCCL_REG, "Invalidate transport bindings for comm %p buffer %p pages %lx", comm, (void*)reg->begAddr,
+           (reg->endAddr - reg->begAddr) / cache->pageSize);
+      NCCLCHECK(regCleanup(comm, reg));
+    }
   }
   return ncclSuccess;
 }

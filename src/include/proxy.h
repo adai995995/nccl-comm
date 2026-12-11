@@ -117,7 +117,7 @@ struct ncclProxyOp {
   ncclPid_t pid;
   void* profilerContext;
   uint64_t workCounter;
-  volatile uint32_t* commAbortFlag;
+  uint64_t commHash;
 
   struct ncclProxyOp* enqNext;
 };
@@ -208,7 +208,7 @@ struct ncclProxyArgs {
   struct ncclProxyArgs* next;
   struct ncclProxyArgs* nextPeer;
   struct ncclProxyArgs** proxyAppendPtr;
-  volatile uint32_t* commAbortFlag;
+  uint64_t commHash;
 
   union ncclProxyOpSpecifics specifics;
 };
@@ -220,11 +220,15 @@ struct ncclProxyArgs {
 // p2p work contains a send and recv proxy op hence the 2x before it.
 #define MAX_OPS_PER_PEER (2 * MAXCHANNELS * 2 * NCCL_MAX_DEV_WORK_P2P_PER_BATCH)
 
+#define NCCL_PROXY_ABORT_SLOTS 256
+
 struct ncclProxyOpsPool {
   struct ncclProxyOp ops[MAX_OPS_PER_PEER * NCCL_MAX_LOCAL_RANKS];
   volatile int nextOps;
   volatile int nextOpsEnd;
   volatile int freeOps[NCCL_MAX_LOCAL_RANKS];
+  uint64_t abortedCommHashes[NCCL_PROXY_ABORT_SLOTS];
+  uint32_t abortedCommCount;
   int syncObjectsInitialized;
   std::mutex mutex;
   std::condition_variable cond;

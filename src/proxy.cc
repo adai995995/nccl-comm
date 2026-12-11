@@ -365,6 +365,40 @@ ncclResult_t dumpProxyState(struct ncclProxyProgressState* state) {
   return ncclSuccess;
 }
 
+static inline bool isProxyCommAborted(const struct ncclProxyOpsPool* pool, uint64_t commHash) {
+  if (pool == NULL || commHash == 0) return false;
+  uint32_t cnt = COMPILER_ATOMIC_LOAD(&pool->abortedCommCount, std::memory_order_acquire);
+  if (cnt == 0) return false;
+  uint32_t limit = cnt < NCCL_PROXY_ABORT_SLOTS ? cnt : NCCL_PROXY_ABORT_SLOTS;
+  for (uint32_t i = 0; i < limit; i++) {
+    uint64_t h = COMPILER_ATOMIC_LOAD(&pool->abortedCommHashes[i], std::memory_order_relaxed);
+    if (h == commHash) return true;
+  }
+  return false;
+}
+
+static void markProxyPoolCommAborted(struct ncclProxyOpsPool* pool, uint64_t commHash) {
+  if (pool == NULL || commHash == 0) return;
+  std::lock_guard<std::mutex> lock(pool->mutex);
+  uint32_t cnt = COMPILER_ATOMIC_LOAD(&pool->abortedCommCount, std::memory_order_relaxed);
+  uint32_t limit = cnt < NCCL_PROXY_ABORT_SLOTS ? cnt : NCCL_PROXY_ABORT_SLOTS;
+  for (uint32_t i = 0; i < limit; i++) {
+    if (pool->abortedCommHashes[i] == commHash) return;
+  }
+  COMPILER_ATOMIC_STORE(&pool->abortedCommHashes[cnt % NCCL_PROXY_ABORT_SLOTS], commHash, std::memory_order_relaxed);
+  COMPILER_ATOMIC_STORE(&pool->abortedCommCount, cnt + 1, std::memory_order_release);
+}
+
+static void recordAbortedCommInProxyPools(struct ncclProxyState* sharedProxyState, uint64_t commHash) {
+  if (sharedProxyState == NULL || commHash == 0) return;
+  markProxyPoolCommAborted(sharedProxyState->progressState.opsPool, commHash);
+  if (sharedProxyState->proxyOps != NULL) {
+    for (int i = 0; i < sharedProxyState->peerArraySize; i++) {
+      markProxyPoolCommAborted(sharedProxyState->proxyOps[i].pool, commHash);
+    }
+  }
+}
+
 static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyArgs* args, int subIndex,
                                       void* localProfilerContext) {
   struct ncclProxySubArgs* sub = args->subs + subIndex;
@@ -433,7 +467,7 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   args->state = ncclProxyOpReady;
   args->progress = op->connection->tcomm->proxyProgress;
   args->proxyAppendPtr = op->connection->proxyAppendPtr;
-  args->commAbortFlag = op->commAbortFlag;
+  args->commHash = op->commHash;
 exit:
   ncclProfilerStartProxyOpEvent(subIndex, args);
   return ncclSuccess;
@@ -446,7 +480,7 @@ static ncclResult_t ProxyAppend(struct ncclProxyState* proxyState, struct ncclPr
   struct ncclProxyArgs* args = *connection->proxyAppendPtr;
 
   if (args) {
-    if (shared && args->opCount == op->opCount && args->commAbortFlag == op->commAbortFlag) {
+    if (shared && args->opCount == op->opCount && args->commHash == op->commHash) {
       NCCLCHECK(ncclProxyOpToArgs(op, args, args->nsubs, proxyState->profilerContext));
       DEBUG_PROXY_PRINT("Insert (%d/%5ld/%5ld) as group with %5ld\n", shared, args->opCount, op->opCount,
                         OP_INDEX(args));
@@ -522,7 +556,7 @@ static ncclResult_t ncclLocalOpAppend(struct ncclComm* comm, struct ncclProxyCon
   if (proxyOp->ringAlgo) proxyOp->ringAlgo->incRefCount();
   op->next = -1;
   op->connection = proxyConn->connection;
-  op->commAbortFlag = comm->abortFlag;
+  op->commHash = comm->commHash != 0 ? comm->commHash : 1ULL;
   if (proxyOps->nextOps == -1) {
     proxyOps->nextOps = proxyOps->nextOpsEnd = opIndex;
   } else {
@@ -807,7 +841,7 @@ static ncclResult_t progressOps(struct ncclProxyState* proxyState, struct ncclPr
   ncclResult_t status = ncclSuccess;
   while (op) {
     if (op->state == ncclProxyOpNone) return ncclInternalError;
-    if (op->commAbortFlag != nullptr && COMPILER_ATOMIC_LOAD(op->commAbortFlag, std::memory_order_acquire) != 0) {
+    if (isProxyCommAborted(state->opsPool, op->commHash)) {
       for (int s = 0; s < op->nsubs; s++) {
         if (op->subs[s].ringAlgo && op->subs[s].ringAlgo->decRefCount() == 0) delete op->subs[s].ringAlgo;
         op->subs[s].ringAlgo = NULL;
@@ -892,8 +926,7 @@ process_nextops:
     lastPeer = peer;
     if (peerOp->connection == NULL) return ncclInternalError;
     if (peerOp->next != -1) COMPILER_PREFETCH(pool->ops + peerOp->next);
-    if (peerOp->commAbortFlag != nullptr &&
-        COMPILER_ATOMIC_LOAD(peerOp->commAbortFlag, std::memory_order_acquire) != 0) {
+    if (isProxyCommAborted(pool, peerOp->commHash)) {
       if (peerOp->ringAlgo && peerOp->ringAlgo->decRefCount() == 0) delete peerOp->ringAlgo;
       peerOp->ringAlgo = NULL;
     } else {
@@ -2188,6 +2221,9 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
 ncclResult_t ncclProxyStop(struct ncclComm* comm) {
   if (comm->proxyState) {
     struct ncclProxyState* sharedProxyState = comm->proxyState;
+    if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) {
+      recordAbortedCommInProxyPools(sharedProxyState, comm->commHash != 0 ? comm->commHash : 1ULL);
+    }
 
     if ((comm->proxyRefCountOld = ncclAtomicRefCountDecrement(&sharedProxyState->refCount)) == 0) {
       if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) {

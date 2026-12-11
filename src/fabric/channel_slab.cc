@@ -33,6 +33,7 @@ struct ControlSlabDevPage {
   bool used[kControlSlabChunksPerPage] = {};
   bool dirty[kControlSlabChunksPerPage] = {};
   uint16_t allocChunks[kControlSlabChunksPerPage] = {};
+  struct ncclMemManager* ownerManager[kControlSlabChunksPerPage] = {};
   int totalUsedChunks = 0;
 };
 
@@ -44,6 +45,7 @@ struct ControlSlabGdrPage {
   gdr_mh_t mh = {};
   uint32_t pinFlags = 0;
   bool used[kGdrSlotsPerPage] = {};
+  struct ncclMemManager* ownerManager[kGdrSlotsPerPage] = {};
   int totalUsedSlots = 0;
 };
 } // namespace
@@ -130,6 +132,7 @@ static ncclResult_t allocDevLocked(struct ncclControlSlabPool* pool, void** outP
     }
   }
   chosenPage->allocChunks[chosenStart] = (uint16_t)nChunks;
+  chosenPage->ownerManager[chosenStart] = manager;
   chosenPage->totalUsedChunks += nChunks;
 
   char* ptr = chosenPage->devBase + (size_t)chosenStart * kControlSlabChunkBytes;
@@ -170,14 +173,16 @@ static bool freeDevLocked(struct ncclControlSlabPool* pool, void* ptr, struct nc
       int start = (int)(diff / kControlSlabChunkBytes);
       int nChunks = page->allocChunks[start];
       if (nChunks <= 0) return true;
+      struct ncclMemManager* trackedMgr = page->ownerManager[start] ? page->ownerManager[start] : manager;
       page->allocChunks[start] = 0;
+      page->ownerManager[start] = nullptr;
       for (int i = 0; i < nChunks; i++) {
         page->used[start + i] = false;
         page->dirty[start + i] = true;
       }
       page->totalUsedChunks -= nChunks;
-      if (manager != nullptr) {
-        (void)ncclMemUntrackPersist(manager, ptr, (size_t)nChunks * kControlSlabChunkBytes);
+      if (trackedMgr != nullptr) {
+        (void)ncclMemUntrackPersist(trackedMgr, ptr, (size_t)nChunks * kControlSlabChunkBytes);
       }
       if (page->totalUsedChunks <= 0) {
         (void)ncclCudaFree(page->devBase, nullptr);
@@ -302,6 +307,7 @@ ncclResult_t ncclControlSlabAllocGdr(struct ncclCudaContext* ctx, void** outHost
 
   ControlSlabGdrPage* gpage = pool->gdrPages[chosenPageIdx];
   for (int i = 0; i < nSlots; i++) gpage->used[chosenSlot + i] = true;
+  gpage->ownerManager[chosenSlot] = manager;
   gpage->totalUsedSlots += nSlots;
 
   size_t slotOffset = (size_t)chosenSlot * kGdrSlotBytes;
@@ -345,12 +351,15 @@ ncclResult_t ncclControlSlabFreeGdr(void* gdrHandle, struct ncclMemManager* mana
     if (md->slabPageIdx >= 0 && (size_t)md->slabPageIdx < pool->gdrPages.size()) {
       ControlSlabGdrPage* gpage = pool->gdrPages[md->slabPageIdx];
       if (gpage != nullptr) {
+        struct ncclMemManager* trackedMgr =
+          gpage->ownerManager[md->slabSlotIdx] ? gpage->ownerManager[md->slabSlotIdx] : manager;
+        gpage->ownerManager[md->slabSlotIdx] = nullptr;
         for (int i = 0; i < md->slabSlotCount; i++) {
           gpage->used[md->slabSlotIdx + i] = false;
         }
         gpage->totalUsedSlots -= md->slabSlotCount;
-        if (manager != nullptr) {
-          (void)ncclMemUntrackPersist(manager, md->gdrDevMem, (size_t)md->slabSlotCount * kGdrSlotBytes);
+        if (trackedMgr != nullptr) {
+          (void)ncclMemUntrackPersist(trackedMgr, md->gdrDevMem, (size_t)md->slabSlotCount * kGdrSlotBytes);
         }
         if (gpage->totalUsedSlots <= 0) {
           (void)ncclGdrCudaUnmapPointer(gpage->mh, gpage->hostMap, gpage->mapSize);

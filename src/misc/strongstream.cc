@@ -124,7 +124,7 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
 
 struct ncclCudaContext* ncclCudaContextCurrent() {
   CUcontext hcontext = nullptr;
-  (void)cuCtxGetCurrent(&hcontext);
+  if (CUPFN(cuCtxGetCurrent) != nullptr) (void)CUPFN(cuCtxGetCurrent)(&hcontext);
   int cudaDev = -1;
   if (hcontext == nullptr) {
     (void)cudaGetDevice(&cudaDev);

@@ -23,9 +23,22 @@ g++ -std=c++17 -DNCCL_OS_LINUX \
 g++ -std=c++17 -Ibuild/include -I/usr/local/cuda/include tests/device_context/multi_comm.cc \
   -Lbuild/lib -Wl,-rpath,"$PWD/build/lib" -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 \
   -lnccl -lcudart -lpthread -o build/test/device_context/multi_comm
+g++ -std=c++17 -Ibuild/include -I/usr/local/cuda/include tests/device_context/fabric_concurrency.cc \
+  -Lbuild/lib -Wl,-rpath,"$PWD/build/lib" -L/usr/local/cuda/lib64 -Wl,-rpath,/usr/local/cuda/lib64 \
+  -lnccl -lcudart -lpthread -o build/test/device_context/fabric_concurrency
+g++ -std=c++17 -DNCCL_OS_LINUX \
+  -Ibuild/include -Isrc -Isrc/include -Isrc/include/plugin \
+  -I/usr/local/cuda/include -I/usr/local/cuda/include/cccl \
+  tests/device_context/fabric_correctness.cc build/lib/libnccl_static.a \
+  -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs \
+  -lcuda -lcudart_static -ldl -lpthread -lrt -o build/test/device_context/fabric_correctness
 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/env_lifecycle
 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/context_lazy
 python3 tests/device_context/run_multi.py build/test/device_context/multi_comm 8
+python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 4k
+python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 64
+python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 all
+python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 subfirst
 ```
 
 The internal tests above use the Makefile's default `CUDARTLIB=cudart_static`.

@@ -538,7 +538,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     }
 
     comm->nvlsResources = parent->nvlsResources;
-    comm->devrState.nvlsMcPartition = parent->nvlsResources->devrMcPartition;
     ncclAtomicRefCountIncrement(&parent->nvlsResources->refCount);
   } else if (fabricShare) {
     comm->nvlsChannels = std::min(comm->nvlsChannels, fabricNvls->nChannels);
@@ -550,13 +549,13 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
                     res, fail);
     }
     comm->nvlsResources = fabricNvls;
-    comm->devrState.nvlsMcPartition = fabricNvls->devrMcPartition;
     ncclAtomicRefCountIncrement(&fabricNvls->refCount);
   } else {
     struct ncclNvlsSharedRes* resources = NULL;
     int nHeads = comm->channels[0].nvls.nHeads;
     size_t memSize = 64;
     cudaStream_t hostStream, deviceStream;
+    int fabricMaxChannels = 0, fabricChunkSize = 0, fabricTreeMaxChunkSize = 0;
 
     if (parent != nullptr && ncclNvlsTransportEnabled(parent) && parent->shareResources) {
       /* ranks on other nodes might share the NVLS resources, we need to cap nvlsChannels
@@ -564,6 +563,12 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
       comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsResources->nChannels);
       comm->nvlsChunkSize = parent->nvlsResources->chunkSize;
       comm->nvlsTreeMaxChunkSize = parent->nvlsResources->treeMaxChunkSize;
+    } else if (ncclDeviceFabricGetNvlsTuning(comm, &fabricMaxChannels, &fabricChunkSize, &fabricTreeMaxChunkSize)) {
+      /* Other nodes attached to the same DeviceFabric slot may match an existing
+       * NVLS clique; align channel cap and chunk sizes across all nodes. */
+      if (fabricMaxChannels > 0) comm->nvlsChannels = std::min(comm->nvlsChannels, fabricMaxChannels);
+      if (fabricChunkSize > 0) comm->nvlsChunkSize = fabricChunkSize;
+      if (fabricTreeMaxChunkSize > 0) comm->nvlsTreeMaxChunkSize = fabricTreeMaxChunkSize;
     }
 
     int nChannels = comm->nvlsChannels;
@@ -627,7 +632,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
       NCCLCHECKGOTO(ncclMcGroupBuildPartitions(comm, &ranks, requests, 4, &resources->mcGroup, partitions), res, fail);
       resources->creditPartition = partitions[0];
       resources->dataPartition = partitions[1];
-      resources->devrMcPartition = partitions[3];
       comm->devrState.nvlsMcPartition = partitions[3];
       if (ubSize) {
         resources->ubPartition = partitions[2];

@@ -1490,6 +1490,11 @@ static ncclResult_t p2pProxyDeregister(struct ncclProxyConnection* connection, s
   struct proxyMemHandle* deletedHandle;
   memHandle.handle = (void*)ipcInfo;
   deletedHandle = ncclIntruQueueDelete(&connection->proxyMemHandleQueue, &memHandle, p2pHandleCmp);
+  if (deletedHandle == NULL) {
+    WARN("P2P IPC deregister handle %p not found on connection %p", ipcInfo->rmtRegAddr, connection);
+    ret = ncclInternalError;
+    goto fail;
+  }
   free(deletedHandle->handle);
   free(deletedHandle);
 

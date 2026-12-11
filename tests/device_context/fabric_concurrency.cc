@@ -20,10 +20,10 @@
 #include <unistd.h>
 #include <vector>
 
-#define CUDA(call) do { cudaError_t e = (call); if (e != cudaSuccess) { \
-  fprintf(stderr, "CUDA line %d: %s\n", __LINE__, cudaGetErrorString(e)); _exit(1); } } while (0)
-#define NCCL(call) do { ncclResult_t e = (call); if (e != ncclSuccess) { \
-  fprintf(stderr, "NCCL line %d: %s\n", __LINE__, ncclGetErrorString(e)); _exit(1); } } while (0)
+#define CUDA(call) do { cudaError_t cuda_err_ = (call); if (cuda_err_ != cudaSuccess) { \
+  fprintf(stderr, "CUDA line %d: %s\n", __LINE__, cudaGetErrorString(cuda_err_)); _exit(1); } } while (0)
+#define NCCL(call) do { ncclResult_t nccl_err_ = (call); if (nccl_err_ != ncclSuccess) { \
+  fprintf(stderr, "NCCL line %d: %s\n", __LINE__, ncclGetErrorString(nccl_err_)); _exit(1); } } while (0)
 
 static ncclUniqueId getId(const std::string& dir, int rank, int wave) {
   std::string path = dir + "/id-" + std::to_string(wave);
@@ -86,8 +86,17 @@ int main(int argc, char** argv) {
   if (argc < 4) return 2;
   setvbuf(stdout, nullptr, _IONBF, 0);
   int rank = std::atoi(argv[1]), nranks = std::atoi(argv[2]);
-  size_t mib = argc > 4 ? std::strtoul(argv[4], nullptr, 10) : 64;
-  size_t count = mib * 1024 * 1024 / sizeof(float);
+  const char* sizeArg = argc > 4 ? argv[4] : "64";
+  size_t bytes = 0;
+  char* endp = nullptr;
+  double val = std::strtod(sizeArg, &endp);
+  if (endp && (*endp == 'k' || *endp == 'K')) {
+    bytes = static_cast<size_t>(val * 1024.0);
+  } else {
+    bytes = static_cast<size_t>(val * 1024.0 * 1024.0);
+  }
+  if (bytes < 4 * sizeof(float)) bytes = 4 * sizeof(float);
+  size_t count = bytes / sizeof(float);
   const int iters = 10;
   CUDA(cudaSetDevice(rank % 8));
   CUDA(cudaFree(nullptr));
@@ -142,8 +151,8 @@ int main(int argc, char** argv) {
   // overlap = 1 means fully overlapped (time of the slower comm), 0 means fully serialized (sum).
   double ideal = tA > tB ? tA : tB, serial = tA + tB;
   double overlap = serial > ideal ? (serial - tSame) / (serial - ideal) : 0.0;
-  printf("RESULT rank %d MiB %zu soloA_ms %.3f soloB_ms %.3f same_ms %.3f opposite_ms %.3f overlap %.2f\n",
-         rank, mib, tA * 1e3, tB * 1e3, tSame * 1e3, tOpp * 1e3, overlap);
+  printf("RESULT rank %d bytes %zu soloA_ms %.3f soloB_ms %.3f same_ms %.3f opposite_ms %.3f overlap %.2f\n",
+         rank, count * sizeof(float), tA * 1e3, tB * 1e3, tSame * 1e3, tOpp * 1e3, overlap);
 
   NCCL(ncclCommDestroy(B));
   NCCL(ncclCommDestroy(A));

@@ -135,6 +135,8 @@ struct ncclStrongStream {
 #endif
 };
 
+#define NCCL_MAX_FABRIC_SLOTS 8
+
 struct ncclCudaContext {
   struct ncclCudaContext* next;
   CUcontext hcontext;
@@ -148,7 +150,7 @@ struct ncclCudaContext {
   struct ncclKernelInfo kernels;
   std::mutex kernelMutex;
   std::mutex fabricMutex;
-  struct ncclDeviceFabric* fabric;
+  struct ncclDeviceFabric* fabricSlots[NCCL_MAX_FABRIC_SLOTS];
   struct ncclControlSlabPool* controlSlabPool;
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;
