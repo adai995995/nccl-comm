@@ -99,3 +99,19 @@ Start one process per GPU on two eight-GPU nodes, with ranks 0–7 and 8–15 re
 DP pairs GPUs at the same local ordinal across hosts. TP spans one host. DP2 and TP2 use fresh unique IDs. The first three tests recheck the original group after expansion and the survivors after destroying the first group. Append `--p2p` and set `NCCL_NET_SHARED_BUFFERS=1` for bidirectional Send/Recv checks. Require exit code zero and a final `PASS` on every rank.
 
 Use `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET` to check the registry. With one slot, expected totals for `dp-first` are 2, 9, 9, 9 and 16. Reduce logging for timing. The `init` measurement excludes ID exchange and file barriers. First transfers include stream synchronization. Compare `gpu_since_app_bytes` after the fifth group's `first_large` for device-wide usage above the application baseline with all five groups alive. This includes CUDA lazy loading and other allocations.
+
+### Native NCCL comparison after repeated collectives
+
+Use an unmodified upstream build from the same base version as the comparison library. Build the test once against the public API, select one library per run with `LD_LIBRARY_PATH`, and check the resolved path with `ldd`. Use fresh processes for each version and order. Leave other GPU jobs stopped during memory sampling.
+
+Append `--steady` instead of `--p2p` to any of the three five-group orders. For example, run the following command on each rank.
+
+```sh
+build/test/device_context/fabric_order "$RUN_DIR" "$GLOBAL_RANK" 16 8 dp-first 16 --steady
+```
+
+The test keeps all five communicators alive on a single stream and reuses the same send and receive allocations. Every round runs AllReduce, ReduceScatter, AllGather and Broadcast on each group. The MiB argument sets the full buffer size. ReduceScatter receives and AllGather sends one equal slice per participant. Broadcast rotates the root.
+
+- `all_live` follows one small and one large AllReduce per group.
+- `mixed_20`, `mixed_200`, `mixed_1000` and `mixed_2000` count additional operations per process. In each checkpoint round the test verifies every output element on all five groups, then samples memory after synchronization. Each process must report `STEADY` with 2000 operations and 80 checked outputs, followed by `PASS`.
+- `all_destroyed` follows the survivor checks and group teardown. Application buffers are still allocated. The remaining delta can include CUDA runtime state. These snapshots do not measure transient peaks or steady-state bandwidth.

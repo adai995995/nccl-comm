@@ -1,7 +1,8 @@
 // One process per GPU, contiguous ranks per host. Use a NEW shared directory for each run.
 // g++ -std=c++17 -Ibuild/include -I/usr/local/cuda/include tests/device_context/fabric_order.cc
 //     -Lbuild/lib -L/usr/local/cuda/lib64 -lnccl -lcudart -pthread -o fabric_order
-// ./fabric_order DIR GLOBAL_RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB=16] [--p2p]
+// ./fabric_order DIR GLOBAL_RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB=16] [--p2p|--steady]
+// --steady samples memory after 20, 200, 1000 and 2000 additional mixed collectives.
 // --p2p adds bidirectional checks on two hosts. Use NCCL_NET_SHARED_BUFFERS=1 for shared NET.
 // Two hosts: 16 8 gives DP2 and TP8. One host: 8 8 simulates two TP4 groups and four DP2 groups.
 // DP2/TP2 are repeat groups with fresh IDs and the same members as DP/TP.
@@ -122,11 +123,67 @@ static void metric(const std::string& stage, const Group* g, double ms, size_t b
   prev = used;
 }
 
+// Reuse the two application buffers and a single stream. Synchronize and
+// validate the full output of each operation in each checkpoint round.
+static void steadyState(const std::vector<Group>& groups, std::vector<float>& host,
+                        float* send, float* recv, cudaStream_t stream) {
+  const size_t n = host.size();
+  const size_t bytes = n * sizeof(float);
+  int rounds = 0;
+  int checked = 0;
+  barrier("all-live");
+  metric("all_live", nullptr, 0);
+  for (int target : {1, 10, 50, 100}) {
+    for (size_t i = 0; i < n; ++i) host[i] = float(rank + 1 + target + int(i % 251));
+    CHECK(cudaMemcpy(send, host.data(), bytes, cudaMemcpyHostToDevice));
+    for (; rounds < target; ++rounds) {
+      for (const Group& g : groups) {
+        const size_t part = n / g.size;
+        const int root = rounds % g.size;
+        const int sum = g.size * (g.first + 1) + g.stride * g.size * (g.size - 1) / 2;
+        auto verify = [&](const char* op, size_t count, auto expected) {
+          if (rounds + 1 != target) return;
+          CHECK(cudaStreamSynchronize(stream));
+          CHECK(cudaMemcpy(host.data(), recv, count * sizeof(float), cudaMemcpyDeviceToHost));
+          for (size_t i = 0; i < count; ++i) {
+            if (host[i] != float(expected(i))) {
+              fprintf(stderr, "BADDATA rank=%d comm=%s op=%s round=%d index=%zu value=%g expected=%d\n",
+                      rank, g.name.c_str(), op, target, i, host[i], expected(i));
+              _exit(4);
+            }
+          }
+          ++checked;
+          CHECK(cudaMemsetAsync(recv, 0, bytes, stream));
+        };
+        auto reduced = [&](size_t i) { return sum + g.size * (target + int(i % 251)); };
+        CHECK(ncclAllReduce(send, recv, n, ncclFloat, ncclSum, g.comm, stream));
+        verify("AllReduce", n, reduced);
+        CHECK(ncclReduceScatter(send, recv, part, ncclFloat, ncclSum, g.comm, stream));
+        verify("ReduceScatter", part, [&](size_t i) { return reduced(g.index * part + i); });
+        CHECK(ncclAllGather(send, recv, part, ncclFloat, g.comm, stream));
+        verify("AllGather", n, [&](size_t i) {
+          return g.first + int(i / part) * g.stride + 1 + target + int((i % part) % 251);
+        });
+        CHECK(ncclBroadcast(send, recv, n, ncclFloat, root, g.comm, stream));
+        verify("Broadcast", n, [&](size_t i) {
+          return g.first + root * g.stride + 1 + target + int(i % 251);
+        });
+      }
+    }
+    CHECK(cudaStreamSynchronize(stream));
+    std::string stage = "mixed_" + std::to_string(rounds * groups.size() * 4);
+    barrier(stage);
+    metric(stage, nullptr, 0);
+  }
+  printf("STEADY rank=%d ops=%zu checked=%d\n", rank, rounds * groups.size() * 4, checked);
+}
+
 int main(int argc, char** argv) {
   const bool p2p = argc > 1 && std::string(argv[argc - 1]) == "--p2p";
-  const int positional = argc - int(p2p);
+  const bool steady = argc > 1 && std::string(argv[argc - 1]) == "--steady";
+  const int positional = argc - int(p2p || steady);
   if (positional != 6 && positional != 7)
-    fail("usage: fabric_order DIR RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB] [--p2p]", __LINE__);
+    fail("usage: fabric_order DIR RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB] [--p2p|--steady]", __LINE__);
   directory = argv[1];
   rank = number(argv[2]);
   nranks = number(argv[3]);
@@ -137,6 +194,8 @@ int main(int argc, char** argv) {
   if (local < 1 || rank >= nranks || nranks > 2048 || nranks % local || (nranks == local && local % 2) || !mib)
     fail("check rank, host layout and message size", __LINE__);
   if (p2p && nranks != 2 * local) fail("--p2p requires exactly two hosts", __LINE__);
+  if (steady && (order == "recreate" || (size_t(mib) << 20) / sizeof(float) % nranks))
+    fail("--steady requires five live groups and an evenly divisible element count", __LINE__);
   width = nranks == local ? local / 2 : local;
   std::vector<std::string> labels;
   if (order == "dp-first") labels = {"DP", "TP", "DP2", "TP2", "World"};
@@ -238,6 +297,7 @@ int main(int argc, char** argv) {
     exchange(g, "first");
     if (order == "recreate" && g.name[0] == 'T') destroy(g);
   }
+  if (steady) steadyState(groups, host, send, recv, stream);
   run(groups.front(), "after_growth", large);
   exchange(groups.front(), "after_growth");
   destroy(groups.front());
@@ -249,6 +309,10 @@ int main(int argc, char** argv) {
   }
   for (size_t i = groups.size(); i-- > 1;) {
     if (groups[i].comm) destroy(groups[i]);
+  }
+  if (steady) {
+    barrier("all-destroyed");
+    metric("all_destroyed", nullptr, 0);
   }
   CHECK(cudaFree(recv));
   CHECK(cudaFree(send));
