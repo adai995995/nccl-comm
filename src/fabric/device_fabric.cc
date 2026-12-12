@@ -30,7 +30,8 @@
 #include <vector>
 
 NCCL_PARAM(FabricShare, "FABRIC_SHARE", 1);
-NCCL_PARAM(FabricSlots, "FABRIC_SLOTS", 2);
+// Serial communicators reuse one fabric by default; additional slots are opt-in.
+NCCL_PARAM(FabricSlots, "FABRIC_SLOTS", 1);
 
 bool ncclPhysPeerKey::operator==(const ncclPhysPeerKey& o) const {
   return rawHostHash == o.rawHostHash && rawPidHash == o.rawPidHash &&

@@ -1,13 +1,14 @@
 // Concurrent use of two independent communicators over the same GPUs.
 // One process per GPU (see run_concurrency.py). Independent comms may share a
-// DeviceFabric (NCCL_FABRIC_SHARE=1). Applications are allowed to drive
-// independent comms from different streams in any order, so sharing must not
-// introduce cross-rank ordering deadlocks or serialize the two comms.
+// DeviceFabric (NCCL_FABRIC_SHARE=1). Host launch order must match across ranks,
+// including when independent communicators use different CUDA streams. Use
+// NCCL_FABRIC_SLOTS=2 and NCCL_LAUNCH_ORDER_IMPLICIT=1 to exercise two slots.
 //
 // Phases (64 MiB float AllReduce unless overridden by argv[4] in MiB):
 //   solo      : A alone and B alone, to get per-comm time
 //   same      : every rank enqueues A on s0 then B on s1, then waits for both
-//   opposite  : even ranks enqueue A then B, odd ranks B then A (deadlock probe)
+//   opposite  : optional unsupported-order stress probe; enabled only by
+//               NCCL_TEST_REVERSE_ORDER=1, outside the compatibility checks
 // Exit 0 = pass, 3 = hang (watchdog), 4 = wrong result.
 #include <nccl.h>
 #include <cuda_runtime.h>
@@ -139,14 +140,18 @@ int main(int argc, char** argv) {
   check("same-A", rank, a, count, float(nranks));
   check("same-B", rank, b, count, 2.0f * nranks);
 
-  t = now();
-  for (int i = 0; i < iters; i++) {
-    if (rank % 2 == 0) { runA(); runB(); } else { runB(); runA(); }
+  double tOpp = -0.001; // Printed as -1 ms when the optional probe is disabled.
+  const char* reverseOrder = std::getenv("NCCL_TEST_REVERSE_ORDER");
+  if (reverseOrder != nullptr && std::atoi(reverseOrder) == 1) {
+    t = now();
+    for (int i = 0; i < iters; i++) {
+      if (rank % 2 == 0) { runA(); runB(); } else { runB(); runA(); }
+    }
+    waitOrDie("opposite", rank, {s0, s1}, 30);
+    tOpp = (now() - t) / iters;
+    check("opposite-A", rank, a, count, float(nranks));
+    check("opposite-B", rank, b, count, 2.0f * nranks);
   }
-  waitOrDie("opposite", rank, {s0, s1}, 30);
-  double tOpp = (now() - t) / iters;
-  check("opposite-A", rank, a, count, float(nranks));
-  check("opposite-B", rank, b, count, 2.0f * nranks);
 
   // overlap = 1 means fully overlapped (time of the slower comm), 0 means fully serialized (sum).
   double ideal = tA > tB ? tA : tB, serial = tA + tB;

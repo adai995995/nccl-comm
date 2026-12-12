@@ -6,7 +6,6 @@
  *************************************************************************/
 
 #include "nvls_ub.h"
-#include "fabric/device_fabric.h"
 #include "alloc.h"
 #include "comm.h"
 #include "transport.h"
@@ -106,11 +105,8 @@ size_t ncclNvlsUbSize(struct ncclComm* comm) {
   size_t maxDeviceMem = 0;
 
   // nvlsRegSupport (0 under MNNVL) is a pure function of gathered peer info, so the skip
-  // is uniform across ranks. In multi-slot DeviceFabric mode, skip automatic UB carveout
-  // so ungrouped opposite-order multi-stream NVLS launches do not block on host shmem
-  // barriers unless NCCL_NVLS_UB_SIZE > 0 is explicitly requested.
+  // is uniform across ranks. Fabric slot count does not change UB registration policy.
   if (!comm->nvlsRegSupport || request == 0) return 0;
-  if (request < 0 && ncclFabricShareEnabled() && ncclFabricMaxSlots() > 1) return 0;
   if (request > 0) return (size_t)request;
   // Auto: cover the largest device memory in the NVLS domain.
   for (int i = 0; i < comm->localRanks; i++)
