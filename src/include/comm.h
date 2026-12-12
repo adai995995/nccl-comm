@@ -138,6 +138,8 @@ ncclResult_t ncclUncapturedStreamPoolDestroy(struct ncclUncapturedStreamPool* po
 struct ncclSharedResources {
   int refCount;
   struct ncclComm* owner; /* comm which creates this shared res. */
+  bool dynamicPeers;
+  struct ncclFabricPeerPages* peerPages;
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;
@@ -596,6 +598,7 @@ struct ncclComm {
   int* atlasWorldRanks;
   struct ncclSharedResources* sharedRes;
   /* map to top parent ranks. */
+  int* peerIds; // Local to this CUDA context. Never used as a wire rank or NET tag.
   int* topParentRanks;
   int* topParentLocalRanks;
   struct ncclChannel channels[MAXCHANNELS];
@@ -824,6 +827,7 @@ struct ncclComm {
 
   // Flag indicating if this communicator shares resources with parent or children
   bool shareResources;
+  int reservedSlot; // one-based pending publication
   bool fabricTicketHeld;
   bool fabricBound;
   bool rebuildRequested;

@@ -11,6 +11,7 @@
 #include "param.h"
 #include "enqueue.h"
 #include "fabric/channel_slab.h"
+#include "fabric/device_fabric.h"
 #include <mutex>
 #include <memory>
 
@@ -150,6 +151,7 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     *pp = cxt->next; // remove from list
     lock.unlock();
     // Destroy resources held in cxt
+    ncclDeviceFabricDestroyRegistry(cxt);
     ncclControlSlabPoolDestroy(cxt);
     if (cxt->initState == ncclCudaContext::Ready) {
       ncclStrongStreamDestruct(&cxt->launchOrder);

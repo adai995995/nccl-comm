@@ -555,7 +555,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     int nHeads = comm->channels[0].nvls.nHeads;
     size_t memSize = 64;
     cudaStream_t hostStream, deviceStream;
-    int fabricMaxChannels = 0, fabricChunkSize = 0, fabricTreeMaxChunkSize = 0;
 
     if (parent != nullptr && ncclNvlsTransportEnabled(parent) && parent->shareResources) {
       /* ranks on other nodes might share the NVLS resources, we need to cap nvlsChannels
@@ -563,12 +562,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
       comm->nvlsChannels = std::min(comm->nvlsChannels, parent->nvlsResources->nChannels);
       comm->nvlsChunkSize = parent->nvlsResources->chunkSize;
       comm->nvlsTreeMaxChunkSize = parent->nvlsResources->treeMaxChunkSize;
-    } else if (ncclDeviceFabricGetNvlsTuning(comm, &fabricMaxChannels, &fabricChunkSize, &fabricTreeMaxChunkSize)) {
-      /* Other nodes attached to the same DeviceFabric slot may match an existing
-       * NVLS clique; align channel cap and chunk sizes across all nodes. */
-      if (fabricMaxChannels > 0) comm->nvlsChannels = std::min(comm->nvlsChannels, fabricMaxChannels);
-      if (fabricChunkSize > 0) comm->nvlsChunkSize = fabricChunkSize;
-      if (fabricTreeMaxChunkSize > 0) comm->nvlsTreeMaxChunkSize = fabricTreeMaxChunkSize;
     }
 
     int nChannels = comm->nvlsChannels;

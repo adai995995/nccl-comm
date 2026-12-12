@@ -74,6 +74,7 @@ struct connectMap {
   int sameProcess;
   int shared;
   int cudaDev;
+  int channelId; // Selects the imported shared P2P buffer page.
   // First 3 bits of offsets determine the mem bank. 001 is host mem, 011 is dev mem, 101 is shared host mem and 111
   // is shared dev mem.
   struct connectMapMem mems[NCCL_NET_MAP_MEMS];
@@ -85,8 +86,26 @@ struct connectMap {
   } offsets;
 };
 
+// A proxy-local table index is not a wire identity. Dynamic endpoints advertise the
+// actual network proxy (including PXN), NIC and sender's proxy-assigned producer tag.
+struct netPeerInfo {
+  uint64_t endpoint;
+  int netDev;
+  int tag;
+};
+
+struct ncclNetPeerEntry {
+  struct ncclNetPeerEntry* next;
+  uint64_t endpoint;
+  int localDev;
+  int remoteDev;
+  int refs;
+  struct ncclSharedNetComms comms;
+};
+
 struct sendNetResources {
   struct connectMap map;
+  struct ncclNetPeerEntry* peerEntry;
   void* netSendComm;
   struct ncclSendMem* sendMem;
   struct ncclRecvMem* recvMem;
@@ -117,6 +136,7 @@ struct sendNetResources {
 
 struct recvNetResources {
   struct connectMap map;
+  struct ncclNetPeerEntry* peerEntry;
   void* netListenComm;
   void* netRecvComm;
   struct ncclSendMem* sendMem;
@@ -185,8 +205,14 @@ struct setupReq {
 
 NCCL_PARAM(NetOptionalRecvCompletion, "NET_OPTIONAL_RECV_COMPLETION", 1);
 
-static_assert(sizeof(ncclNetHandle_t) + sizeof(int) <= CONNECT_SIZE,
-              "Not large enough ncclConnect to hold ncclNetHandle_t and useGdr flag");
+static constexpr size_t netPeerOffset = sizeof(ncclNetHandle_t) + sizeof(int);
+static_assert(netPeerOffset + sizeof(netPeerInfo) <= CONNECT_SIZE, "NET Connect info is too large");
+
+static void publishNetPeer(struct ncclComm* comm, int proxyRank, const setupReq& req, struct ncclConnect* info) {
+  if (!comm->sharedRes->dynamicPeers) return;
+  netPeerInfo peer = {comm->peerInfo[proxyRank].fabricEndpoint.udsHash, req.netDev, req.tpRank};
+  memcpy(info->data + netPeerOffset, &peer, sizeof(peer));
+}
 
 // Common function to initialize network attributes from a ncclComm
 static void populateCommNetAttrs(struct ncclComm* comm, struct ncclConnector* conn, ncclNetAttr_t* netAttr) {
@@ -313,9 +339,14 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   if (proxyRank != myInfo->rank && connIndex == 0) comm->useNetPXN = true;
 
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_NET, 1, proxyRank, &send->proxyConn));
-  req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
-  req.tpRank = comm->topParentRanks[myInfo->rank];
-  req.tpRemoteRank = comm->topParentRanks[peerInfo->rank];
+  if (comm->sharedRes->dynamicPeers) {
+    req.tpLocalRank = send->proxyConn.producerSlot;
+    req.tpRank = req.tpLocalRank;
+  } else {
+    req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
+    req.tpRank = comm->topParentRanks[myInfo->rank];
+    req.tpRemoteRank = comm->topParentRanks[peerInfo->rank];
+  }
   req.sameDevice = (comm->peerInfo[proxyRank].cudaDev == comm->cudaDev);
   NCCLCHECK(ncclProxyCallBlocking(comm, &send->proxyConn, ncclProxyMsgSetup, &req, sizeof(req), NULL, 0));
 
@@ -329,7 +360,8 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
          proxyRank, req.useGdr ? "/GDRDMA" : "", req.useGdr == ncclTopoGdrModePci ? "(PCI)" : "",
          req.shared ? "/Shared" : "");
   }
-  *((int*)connectInfo) = comm->topParentRanks[proxyRank];
+  if (!comm->sharedRes->dynamicPeers) memcpy(connectInfo->data, &comm->topParentRanks[proxyRank], sizeof(int));
+  publishNetPeer(comm, proxyRank, req, connectInfo);
   memcpy((uint8_t*)connectInfo + sizeof(ncclNetHandle_t), &req.useGdr, sizeof(int));
   return ncclSuccess;
 }
@@ -379,13 +411,19 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   // We don't support PXN on receive yet
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_NET, 0, myInfo->rank, &recv->proxyConn));
 
-  req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
-  req.tpRank = comm->topParentRanks[myInfo->rank];
-  req.tpRemoteRank = comm->topParentRanks[peerInfo->rank];
+  if (comm->sharedRes->dynamicPeers) {
+    req.tpLocalRank = recv->proxyConn.producerSlot;
+    req.tpRank = req.tpLocalRank;
+  } else {
+    req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
+    req.tpRank = comm->topParentRanks[myInfo->rank];
+    req.tpRemoteRank = comm->topParentRanks[peerInfo->rank];
+  }
   req.sameDevice = (comm->peerInfo[proxyRank].cudaDev == comm->cudaDev);
   NCCLCHECK(ncclProxyCallBlocking(comm, &recv->proxyConn, ncclProxyMsgSetup, &req, sizeof(req), connectInfo,
                                   sizeof(ncclNetHandle_t)));
   memcpy((uint8_t*)connectInfo + sizeof(ncclNetHandle_t), &req.useGdr, sizeof(int));
+  publishNetPeer(comm, myInfo->rank, req, connectInfo);
   enum ncclTopoFlushType logFlush = req.needFlush;
   // recvProxyConnect() later clears needFlush when FORCE_PCIE maps the GDRCopy sync word on PCIe.
   if (req.useGdr && ncclGdrCopy && recv->proxyConn.sameProcess && req.sameDevice && ncclParamGdrCopySyncEnable() &&
@@ -440,11 +478,13 @@ static ncclResult_t netDumpMap(struct connectMap* map) {
 
 struct netSendConnectArgs {
   ncclNetHandle_t handle;
+  netPeerInfo peer;
   ncclNetAttr_t netAttr;
 };
 
 struct netRecvConnectArgs {
   int proxyRank;
+  netPeerInfo peer;
   ncclNetAttr_t netAttr;
 };
 
@@ -466,6 +506,7 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
     INFO(NCCL_PROXY, "sendConnect ncclProxyCallAsync opId=%p", opId);
     netSendConnectArgs args = {0};
     memcpy(&args.handle, connectInfo, sizeof(ncclNetHandle_t));
+    if (comm->sharedRes->dynamicPeers) memcpy(&args.peer, connectInfo->data + netPeerOffset, sizeof(args.peer));
 
     populateCommNetAttrs(comm, send, &args.netAttr);
 
@@ -508,7 +549,9 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
       map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = NULL;
     }
     if (map->mems[NCCL_NET_MAP_SHARED_DEVMEM].size) {
-      void** sharedDevMemPtr = comm->proxyState->sharedDevMems + send->proxyConn.tpLocalRank;
+      void** sharedDevMemPtr =
+        ncclProxySharedDevMem(comm->proxyState, send->proxyConn.tpLocalRank, map->channelId);
+      if (sharedDevMemPtr == nullptr) return ncclInternalError;
       if (*sharedDevMemPtr == NULL) {
         map->mems[NCCL_NET_MAP_SHARED_DEVMEM].gpuPtr = NULL;
         // NET transport shared import: No ownerVA, mark as Persist (do not release)
@@ -578,7 +621,11 @@ static ncclResult_t recvConnect(struct ncclComm* comm, struct ncclConnect* conne
     INFO(NCCL_PROXY, "recvConnect ncclProxyCallAsync opId=%p &recv->proxyConn=%p connectInfo=%p", opId,
          &recv->proxyConn, connectInfo);
     netRecvConnectArgs args = {0};
-    args.proxyRank = *((int*)connectInfo);
+    if (comm->sharedRes->dynamicPeers) {
+      memcpy(&args.peer, connectInfo->data + netPeerOffset, sizeof(args.peer));
+    } else {
+      memcpy(&args.proxyRank, connectInfo->data, sizeof(args.proxyRank));
+    }
 
     populateCommNetAttrs(comm, recv, &args.netAttr);
 
@@ -664,24 +711,36 @@ static ncclResult_t recvFree(struct ncclComm* comm, struct ncclConnector* recv) 
 }
 
 #define NCCL_SHARED_STEPS 16
+// Shared pages stay at a fixed address for the lifetime of imported IPC handles.
+// A later communicator can use a higher channel without resizing an existing page.
+static int sharedPageCount(const ncclProxyState* state) {
+  return state->dynamicPeers ? DIVUP(MAXCHANNELS, NCCL_NET_P2P_PAGE_CHANNELS) : 1;
+}
+
+static int sharedPageIndex(const ncclProxyState* state, int producer, int channel) {
+  return state->dynamicPeers ? producer * sharedPageCount(state) + channel / NCCL_NET_P2P_PAGE_CHANNELS : producer;
+}
+
 static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int cuda, int tpLocalRank, int type,
-                                         int sameProcess, int nChannels, char** gpuPtr, char** cpuPtr, ssize_t* size,
-                                         ncclIpcDesc* ipcDesc) {
+                                         int sameProcess, int channelId, int nChannels, char** gpuPtr, char** cpuPtr,
+                                         ssize_t* size, ncclIpcDesc* ipcDesc, struct ncclProxyConnection* connection) {
   if (cuda == 0 && sameProcess == 0) {
     WARN("PXN should not use host buffers for data");
     return ncclInternalError;
   }
+  if (channelId < 0 || channelId >= MAXCHANNELS || tpLocalRank < 0 || tpLocalRank >= proxyState->tpLocalnRanks)
+    return ncclInternalError;
+  if (proxyState->dynamicPeers) nChannels = NCCL_NET_P2P_PAGE_CHANNELS;
+  int index = sharedPageIndex(proxyState, tpLocalRank, channelId);
   struct ncclProxyProgressState* progressState = &proxyState->progressState;
   if (progressState->localPeers == NULL) {
-    NCCLCHECK(ncclCalloc(&progressState->localPeers, proxyState->tpLocalnRanks));
+    NCCLCHECK(ncclCalloc(&progressState->localPeers, proxyState->tpLocalnRanks * sharedPageCount(proxyState)));
   }
   struct ncclProxyPeer** localPeers = progressState->localPeers;
-  if (localPeers[tpLocalRank] == NULL) {
-    NCCLCHECK(ncclCalloc(localPeers + tpLocalRank, 1));
-  }
-  struct ncclProxyPeer* peer = localPeers[tpLocalRank];
+  if (localPeers[index] == NULL) NCCLCHECK(ncclCalloc(localPeers + index, 1));
+  struct ncclProxyPeer* peer = localPeers[index];
   struct ncclProxySharedP2p* state = type == 0 ? &peer->send : &peer->recv;
-  state->refcount++;
+  if (connection) connection->proxyAppendPtr = state->proxyAppend + channelId;
   if (state->size == 0) {
     state->size = (ssize_t)nChannels * NCCL_SHARED_STEPS * proxyState->p2pChunkSize;
   }
@@ -701,22 +760,25 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
   if (cpuPtr) *cpuPtr = cuda ? state->cudaBuff : state->hostBuff;
   if (gpuPtr) *gpuPtr = (cpuPtr && sameProcess) ? *cpuPtr : NULL;
   if (ipcDesc) memcpy(ipcDesc, &state->ipcDesc, sizeof(state->ipcDesc));
+  state->refcount++;
   return ncclSuccess;
 }
 
 static ncclResult_t sharedBuffersGet(struct ncclProxyState* proxyState, int channel, int slot, ssize_t* offset,
                                      size_t* size) {
   // Use different pools for different channels and also separate send/recv.
+  if (proxyState->dynamicPeers) channel %= NCCL_NET_P2P_PAGE_CHANNELS;
   int globalSlot = (channel * NCCL_SHARED_STEPS) + slot;
   *offset = (ssize_t)proxyState->p2pChunkSize * globalSlot;
   if (size) *size = proxyState->p2pChunkSize;
   return ncclSuccess;
 }
 
-static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, int tpLocalRank, int type,
+static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, int tpLocalRank, int type, int channelId,
                                             struct ncclProxyConnection* connection) {
   if (proxyState->progressState.localPeers == NULL) NCCLCHECK(ncclInternalError);
-  struct ncclProxyPeer* peer = proxyState->progressState.localPeers[tpLocalRank];
+  int index = sharedPageIndex(proxyState, tpLocalRank, channelId);
+  struct ncclProxyPeer* peer = proxyState->progressState.localPeers[index];
   if (peer == NULL) NCCLCHECK(ncclInternalError);
   struct ncclProxySharedP2p* state = type == 0 ? &peer->send : &peer->recv;
   if (state->size == 0) NCCLCHECK(ncclInternalError);
@@ -733,8 +795,8 @@ static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, i
   if (peer->send.refcount || peer->recv.refcount) return ncclSuccess;
 
   free(peer);
-  proxyState->progressState.localPeers[tpLocalRank] = NULL;
-  for (int r = 0; r < proxyState->tpLocalnRanks; r++) {
+  proxyState->progressState.localPeers[index] = NULL;
+  for (int r = 0; r < proxyState->tpLocalnRanks * sharedPageCount(proxyState); r++) {
     if (proxyState->progressState.localPeers[r]) return ncclSuccess;
   }
   // All peers are freed, free array
@@ -745,8 +807,9 @@ static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, i
 
 static ncclResult_t proxySharedInit(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                     int nChannels) {
-  NCCLCHECK(sharedNetBuffersInit(proxyState, 1, connection->tpLocalRank, 0, connection->sameProcess, nChannels, NULL,
-                                 NULL, NULL, NULL));
+  // Preconnect the first page. Dynamic peers materialize further pages on first use.
+  NCCLCHECK(sharedNetBuffersInit(proxyState, 1, connection->tpLocalRank, 0, connection->sameProcess, 0, nChannels,
+                                 NULL, NULL, NULL, NULL, nullptr));
   return ncclSuccess;
 }
 
@@ -856,6 +919,43 @@ static ncclResult_t ncclNetGetDeviceHandle(ncclNetDeviceType type, int version, 
   return ncclSuccess;
 }
 
+// Only the proxy service thread modifies this table. Connect/accept can be
+// polled repeatedly, so each resource pins its entry on the first attempt.
+static ncclResult_t getSharedNetComms(struct ncclProxyState* state, int dev, int tpRank, const netPeerInfo& peer,
+                                       ncclNetPeerEntry** pinned, ncclSharedNetComms** out) {
+  auto* progress = &state->progressState;
+  if (!state->dynamicPeers) {
+    if (progress->netComms[dev] == nullptr) NCCLCHECK(ncclCalloc(progress->netComms + dev, state->tpnRanks));
+    *out = progress->netComms[dev] + tpRank;
+    return ncclSuccess;
+  }
+  if (*pinned == nullptr) {
+    auto* entry = progress->dynamicNetComms;
+    while (entry && (entry->localDev != dev || entry->endpoint != peer.endpoint || entry->remoteDev != peer.netDev))
+      entry = entry->next;
+    if (entry == nullptr) {
+      NCCLCHECK(ncclCalloc(&entry, 1));
+      entry->localDev = dev;
+      entry->endpoint = peer.endpoint;
+      entry->remoteDev = peer.netDev;
+      entry->next = progress->dynamicNetComms;
+      progress->dynamicNetComms = entry;
+    }
+    entry->refs++;
+    *pinned = entry;
+  }
+  *out = &(*pinned)->comms;
+  return ncclSuccess;
+}
+
+static void releaseNetPeer(struct ncclProxyState* state, ncclNetPeerEntry* entry) {
+  if (entry == nullptr || --entry->refs != 0) return;
+  auto** link = &state->progressState.dynamicNetComms;
+  while (*link != entry) link = &(*link)->next;
+  *link = entry->next;
+  free(entry);
+}
+
 static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                      void* reqBuff, int reqSize, void* respBuff, int respSize, int* done) {
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
@@ -869,22 +969,10 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
                                    &resources->netDeviceHandle));
   if (resources->shared) {
     // Shared buffers
-    struct ncclProxyProgressState* progressState = &proxyState->progressState;
-    if (progressState->localPeers == NULL) {
-      NCCLCHECK(ncclCalloc(&progressState->localPeers, proxyState->tpLocalnRanks));
-    }
-    struct ncclProxyPeer** localPeers = progressState->localPeers;
-    if (localPeers[resources->tpLocalRank] == NULL) {
-      NCCLCHECK(ncclCalloc(localPeers + resources->tpLocalRank, 1));
-    }
-    connection->proxyAppendPtr = localPeers[resources->tpLocalRank]->send.proxyAppend + resources->channelId;
-
     if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
-      // Connect or reuse connection for a netdev/remote rank.
-      if (progressState->netComms[resources->netDev] == NULL) {
-        NCCLCHECK(ncclCalloc(progressState->netComms + resources->netDev, proxyState->tpnRanks));
-      }
-      struct ncclSharedNetComms* comms = progressState->netComms[resources->netDev] + resources->tpRemoteRank;
+      struct ncclSharedNetComms* comms;
+      NCCLCHECK(getSharedNetComms(proxyState, resources->netDev, resources->tpRemoteRank, req->peer,
+                                  &resources->peerEntry, &comms));
       // let only one localrank connect to a tpRemoteRank to avoid duplicate connections
       if (comms->activeConnect[resources->channelId] == 0) {
         comms->activeConnect[resources->channelId] = (resources->tpLocalRank + 1);
@@ -928,6 +1016,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   // Create structures
   struct connectMap* map = &resources->map;
   map->sameProcess = connection->sameProcess;
+  map->channelId = resources->channelId;
   map->shared = resources->shared;
   CUDACHECK(cudaGetDevice(&map->cudaDev));
 
@@ -943,8 +1032,8 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
     int bank = resources->useGdr ? NCCL_NET_MAP_SHARED_DEVMEM : NCCL_NET_MAP_SHARED_HOSTMEM;
     struct connectMapMem* mapMem = map->mems + bank;
     NCCLCHECK(sharedNetBuffersInit(proxyState, resources->useGdr, resources->tpLocalRank, 0, map->sameProcess,
-                                   proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr, &mapMem->size,
-                                   &mapMem->ipcDesc));
+                                   resources->channelId, proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr,
+                                   &mapMem->size, &mapMem->ipcDesc, connection));
     resources->buffSizes[NCCL_PROTO_SIMPLE] = mapMem->size;
 
     if (proxyState->allocP2pNetLLBuffers) {
@@ -1047,7 +1136,12 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   if (reqSize != sizeof(netRecvConnectArgs)) return ncclInternalError;
   struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
   netRecvConnectArgs* req = (netRecvConnectArgs*)reqBuff;
-  resources->tpRemoteProxyRank = req->proxyRank;
+  if (proxyState->dynamicPeers) {
+    // isend and irecv must use the very same tag even when local peer IDs differ.
+    resources->tpRemoteRank = req->peer.tag;
+  } else {
+    resources->tpRemoteProxyRank = req->proxyRank;
+  }
   ncclResult_t ret = ncclSuccess;
 
   setNetAttrs(proxyState, &req->netAttr);
@@ -1057,22 +1151,10 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   // Finish connection establishment from remote peer
   if (resources->shared) {
     // Shared buffers
-    struct ncclProxyProgressState* progressState = &proxyState->progressState;
-    if (progressState->localPeers == NULL) {
-      NCCLCHECK(ncclCalloc(&progressState->localPeers, proxyState->tpLocalnRanks));
-    }
-    struct ncclProxyPeer** localPeers = progressState->localPeers;
-    if (localPeers[resources->tpLocalRank] == NULL) {
-      NCCLCHECK(ncclCalloc(localPeers + resources->tpLocalRank, 1));
-    }
-    connection->proxyAppendPtr = localPeers[resources->tpLocalRank]->recv.proxyAppend + resources->channelId;
-
     if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
-      // Connect or reuse connection for a netdev/remote rank.
-      if (progressState->netComms[resources->netDev] == NULL) {
-        NCCLCHECK(ncclCalloc(progressState->netComms + resources->netDev, proxyState->tpnRanks));
-      }
-      struct ncclSharedNetComms* comms = progressState->netComms[resources->netDev] + resources->tpRemoteProxyRank;
+      struct ncclSharedNetComms* comms;
+      NCCLCHECK(getSharedNetComms(proxyState, resources->netDev, resources->tpRemoteProxyRank, req->peer,
+                                  &resources->peerEntry, &comms));
       // reuse handle to for netdev/remote rank to avoid duplicate connections
       if (comms->activeAccept[resources->channelId] == 0) {
         comms->activeAccept[resources->channelId] = (resources->tpLocalRank + 1);
@@ -1128,7 +1210,8 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
     int bank = resources->useGdr ? NCCL_NET_MAP_SHARED_DEVMEM : NCCL_NET_MAP_SHARED_HOSTMEM;
     struct connectMapMem* mapMem = map->mems + bank;
     NCCLCHECK(sharedNetBuffersInit(proxyState, resources->useGdr, resources->tpLocalRank, 1, 1,
-                                   proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr, &mapMem->size, NULL));
+                                   resources->channelId, proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr,
+                                   &mapMem->size, NULL, connection));
     resources->buffSizes[NCCL_PROTO_SIMPLE] = mapMem->size;
     NCCL_NET_MAP_ADD_POINTER(map, 1, resources->useGdr ? 1 : 0, mapMem->size, buffs[NCCL_PROTO_SIMPLE]);
   }
@@ -1220,7 +1303,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
   if (connection->state == connSharedInitialized) {
     // NVB Preconnect
-    NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 0, connection));
+    NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 0, 0, connection));
     return ncclSuccess;
   }
 
@@ -1251,13 +1334,16 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     }
     if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
-      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, connection));
+      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
-        struct ncclSharedNetComms* comms =
-          proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteRank;
+        struct ncclSharedNetComms* comms = resources->peerEntry
+          ? &resources->peerEntry->comms
+          : proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteRank;
         comms->sendRefCount[resources->channelId]--;
         if (comms->sendRefCount[resources->channelId] == 0) {
           NCCLCHECK(proxyState->ncclNet->closeSend(comms->sendComm[resources->channelId]));
+          comms->sendComm[resources->channelId] = nullptr;
+          comms->activeConnect[resources->channelId] = 0;
         }
       } else {
         NCCLCHECK(proxyState->ncclNet->closeSend(resources->netSendComm));
@@ -1267,7 +1353,10 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     }
   }
 
-  if (resources) free(resources);
+  if (resources) {
+    releaseNetPeer(proxyState, resources->peerEntry);
+    free(resources);
+  }
   return ncclSuccess;
 }
 
@@ -1275,7 +1364,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
   struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
   if (connection->state == connSharedInitialized) {
     // NVB Preconnect
-    NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 1, connection));
+    NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 1, 0, connection));
     return ncclSuccess;
   }
 
@@ -1302,13 +1391,16 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
     if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
-      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, connection));
+      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
-        struct ncclSharedNetComms* comms =
-          proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteProxyRank;
+        struct ncclSharedNetComms* comms = resources->peerEntry
+          ? &resources->peerEntry->comms
+          : proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteProxyRank;
         comms->recvRefCount[resources->channelId]--;
         if (comms->recvRefCount[resources->channelId] == 0) {
           NCCLCHECK(proxyState->ncclNet->closeRecv(comms->recvComm[resources->channelId]));
+          comms->recvComm[resources->channelId] = nullptr;
+          comms->activeAccept[resources->channelId] = 0;
         }
       } else {
         NCCLCHECK(proxyState->ncclNet->closeRecv(resources->netRecvComm));
@@ -1318,7 +1410,10 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
   }
 
-  if (resources) free(resources);
+  if (resources) {
+    releaseNetPeer(proxyState, resources->peerEntry);
+    free(resources);
+  }
   return ncclSuccess;
 }
 

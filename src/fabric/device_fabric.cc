@@ -75,8 +75,6 @@ struct FabricTicketLease {
   bool outerResourcesOwned = false;
   bool proxyPinned = false;
   bool attachSlotHeld = false;
-  uint64_t pinnedChanMask = 0;
-  int pinnedTpNRanks = 0;
   std::vector<PinnedNvlsLease> pinnedNvls;
 };
 
@@ -108,7 +106,7 @@ struct ncclDeviceFabric {
   struct ncclSharedResources* sharedRes = nullptr;
   struct ncclMemManager* memManager = nullptr;
   bool cuMemHostEnabled = false;
-  bool retired = false;
+  std::atomic<bool> retired{false};
 
   // Cached plugin handles (copied by value without dereferencing a dead root comm)
   void* netContext = nullptr;
@@ -124,18 +122,106 @@ struct ncclDeviceFabric {
   bool ginSupported = false;
   int ginNumActiveBackends = 0;
   struct ncclGinBackendState ginBackends[NCCL_GIN_MAX_ACTIVE_BACKENDS] = {};
-  bool nvlsTuningValid = false;
-  int nvlsChannels = 0;
-  int nvlsChunkSize = 0;
-  int nvlsTreeMaxChunkSize = 0;
-  int maxNvlsChannels = 0;
-
   std::atomic<bool> attachInFlight{false};
-  std::unordered_map<ncclPhysPeerKey, int, PhysPeerKeyHash> peerToSlot;
+  ncclFabricEndpoint endpoint = {};
 
   std::mutex nvlsMutex;
   std::vector<FabricNvlsCliqueEntry> nvlsCliques;
 };
+
+// Peer IDs are process-local. A restarted listener gets new entries so that no live
+// device pointer or captured graph can be redirected to a different endpoint.
+struct ncclFabricRegistry {
+  std::unordered_map<ncclPhysPeerKey, std::unordered_map<uint64_t, int>, PhysPeerKeyHash> ids;
+  int nextId = 0;
+};
+
+static constexpr int kPeerPageSize = 64;
+struct FabricPeerPage {
+  ncclChannelPeer* host = nullptr;
+  ncclDevChannelPeer* device = nullptr;
+};
+
+struct ncclFabricPeerPages {
+  std::mutex mutex;
+  std::vector<FabricPeerPage> channels[MAXCHANNELS];
+};
+
+void ncclDeviceFabricDestroyRegistry(ncclCudaContext* ctx) {
+  delete ctx->fabricRegistry;
+  ctx->fabricRegistry = nullptr;
+}
+
+static ncclResult_t mapPhysicalPeers(ncclComm* comm) {
+  NCCLCHECK(ncclCalloc(&comm->peerIds, comm->nRanks));
+  std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
+  auto& registry = comm->context->fabricRegistry;
+  if (!registry) NEW_NOTHROW(registry, ncclFabricRegistry);
+  if (!comm->sharedRes->peerPages) NEW_NOTHROW(comm->sharedRes->peerPages, ncclFabricPeerPages);
+  int before = registry->nextId;
+  for (int r = 0; r < comm->nRanks; r++) {
+    const auto& pi = comm->peerInfo[r];
+    ncclPhysPeerKey key{pi.gpuUuid, pi.rawHostHash, pi.rawPidHash};
+    auto result = registry->ids[key].emplace(pi.fabricEndpoint.udsHash, registry->nextId);
+    if (result.second) ++registry->nextId;
+    comm->peerIds[r] = result.first->second;
+  }
+  INFO(NCCL_INIT, "DeviceFabric: registry ranks=%d added=%d total=%d", comm->nRanks,
+       registry->nextId - before, registry->nextId);
+  return ncclSuccess;
+}
+
+// Only the directory grows. Device work keeps the original per-comm pointer
+// array; no extra lookup is added to GPU kernels or the steady-state launch path.
+ncclResult_t ncclFabricChannelPeers(ncclComm* comm, int c, ncclChannelPeer** host,
+                                    ncclDevChannelPeer** device, cudaStream_t stream) {
+  auto* pages = comm->sharedRes->peerPages;
+  std::lock_guard<std::mutex> lock(pages->mutex);
+  auto& directory = pages->channels[c];
+  for (int r = 0; r < comm->nRanks; ++r) {
+    int id = comm->peerIds[r], index = id / kPeerPageSize;
+    if (static_cast<size_t>(index) >= directory.size()) directory.resize(index + 1);
+    auto& page = directory[index];
+    if (!page.host) {
+      NCCLCHECK(ncclCalloc(&page.host, kPeerPageSize));
+      // The service owns its side of each connection until slot teardown.
+      // Retain the matching client state (including FIFO step) across gaps
+      // where no live communicator happens to name this peer.
+      for (int i = 0; i < kPeerPageSize; ++i) page.host[i].refCount = 1;
+    }
+    if (!page.device) {
+      NCCLCHECK(ncclControlSlabAllocDev(comm->context, (void**)&page.device,
+                                        kPeerPageSize * sizeof(ncclDevChannelPeer), stream, comm->memManager));
+    }
+    host[r] = page.host + id % kPeerPageSize;
+    device[r] = page.device + id % kPeerPageSize;
+    ncclAtomicRefCountIncrement(&host[r]->refCount);
+  }
+  return ncclSuccess;
+}
+
+void ncclFabricFreePeerPages(ncclComm* comm) {
+  auto* pages = comm->sharedRes->peerPages;
+  if (!pages) return;
+  // Last slot reference. No communicator or outstanding ticket can still use these pages.
+  for (auto& directory : pages->channels) {
+    for (auto& page : directory) {
+      if (page.host) {
+        for (int i = 0; i < kPeerPageSize; ++i) {
+          auto& peer = page.host[i];
+          for (int b = 0; b < NCCL_MAX_CONNS; ++b) {
+            if (peer.send[b].transportComm) (void)peer.send[b].transportComm->free(comm, peer.send + b);
+            if (peer.recv[b].transportComm) (void)peer.recv[b].transportComm->free(comm, peer.recv + b);
+          }
+        }
+        free(page.host);
+      }
+      if (page.device) (void)ncclControlSlabFreeDev(comm->context, page.device, comm->memManager);
+    }
+  }
+  delete pages;
+  comm->sharedRes->peerPages = nullptr;
+}
 
 static struct ncclDeviceFabric* retainFabric(struct ncclDeviceFabric* fabric) {
   if (fabric != nullptr) ncclAtomicRefCountIncrement(&fabric->refCount);
@@ -165,6 +251,7 @@ static void populateFabricShell(struct ncclComm* shell, const struct ncclDeviceF
   shell->rank = 0;
   shell->nRanks = fabric->sharedRes ? fabric->sharedRes->tpNRanks : 1;
   *tpRankSlot = fabric->localTpRank;
+  shell->peerIds = tpRankSlot;
   shell->topParentRanks = tpRankSlot;
   *abortSlot = 0;
   shell->abortFlag = abortSlot;
@@ -190,7 +277,7 @@ static void populateFabricShell(struct ncclComm* shell, const struct ncclDeviceF
 
 static void registerNvlsCliqueOnFabric(struct ncclDeviceFabric* fabric, struct ncclComm* comm,
                                        struct ncclNvlsSharedRes* nvlsRes) {
-  if (fabric == nullptr || comm == nullptr || nvlsRes == nullptr || comm->MNNVL) return;
+  if (!fabric || !comm || !comm->peerIds || !nvlsRes || comm->MNNVL) return;
 
   FabricNvlsCliqueEntry entry{};
   entry.nvlsRes = nvlsRes;
@@ -202,12 +289,12 @@ static void registerNvlsCliqueOnFabric(struct ncclDeviceFabric* fabric, struct n
   entry.fifoLayout = nvlsRes->fifoLayout;
   entry.sortedLocalSlots.resize(comm->localRanks);
   for (int i = 0; i < comm->localRanks; i++) {
-    entry.sortedLocalSlots[i] = comm->topParentRanks[comm->localRankToRank[i]];
+    entry.sortedLocalSlots[i] = comm->peerIds[comm->localRankToRank[i]];
   }
   std::sort(entry.sortedLocalSlots.begin(), entry.sortedLocalSlots.end());
   entry.headSlots.resize(entry.nHeads);
   for (int h = 0; h < entry.nHeads; h++) {
-    entry.headSlots[h] = comm->topParentRanks[comm->nvlsHeads[h]];
+    entry.headSlots[h] = comm->peerIds[comm->nvlsHeads[h]];
   }
   for (int c = 0; c < entry.nChannels && c < MAXCHANNELS; c++) {
     entry.ownerPeers[c] = comm->channels[c].nvlsPeers;
@@ -215,16 +302,9 @@ static void registerNvlsCliqueOnFabric(struct ncclDeviceFabric* fabric, struct n
   }
 
   std::lock_guard<std::mutex> nvlsLock(fabric->nvlsMutex);
-  if (!fabric->nvlsTuningValid) {
-    fabric->nvlsTuningValid = true;
-    fabric->nvlsChannels = nvlsRes->nChannels;
-    fabric->nvlsChunkSize = nvlsRes->chunkSize;
-    fabric->nvlsTreeMaxChunkSize = nvlsRes->treeMaxChunkSize;
-  }
   for (const auto& existing : fabric->nvlsCliques) {
     if (existing.nvlsRes == nvlsRes) return;
   }
-  fabric->maxNvlsChannels = std::max(fabric->maxNvlsChannels, nvlsRes->nChannels);
   fabric->nvlsCliques.push_back(std::move(entry));
 }
 
@@ -239,38 +319,24 @@ int ncclFabricShareEnabled() {
   return (ncclParamFabricShare() != 0 && ncclFabricMaxSlots() > 0) ? 1 : 0;
 }
 
-uint64_t ncclDeviceFabricTryReserveTicket(struct ncclComm* comm) {
-  if (!ncclFabricShareEnabled() || comm == nullptr || comm->context == nullptr) return 0;
-  if (comm->sharedRes == nullptr || comm->sharedRes->owner != comm || comm->isGrow) return 0;
-
-  int maxSlots = ncclFabricMaxSlots();
+static uint64_t reserveSlot(ncclComm* comm) {
+  if (!ncclFabricShareEnabled() || !comm->context || comm->isGrow ||
+      !comm->sharedRes || comm->sharedRes->owner != comm) return 0;
+  const int maxSlots = ncclFabricMaxSlots();
   std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
-  std::vector<struct ncclDeviceFabric*> eligible;
-  eligible.reserve(maxSlots);
-  bool hasStrictSuperset = false;
+  // Fill opt-in parallel slots first. Once populated, the communicator's
+  // bootstrap hash gives all participants the same preference.
+  int index = mix64(comm->commHash) % maxSlots;
   for (int s = 0; s < maxSlots; s++) {
-    struct ncclDeviceFabric* cand = comm->context->fabricSlots[s];
-    if (cand == nullptr || cand->retired || cand->sharedRes == nullptr) continue;
-    if (cand->ncclNet != comm->ncclNet) continue;
-    if (cand->sharedRes->tpNRanks < comm->nRanks) continue;
-    if (cand->sharedRes->tpNRanks > comm->nRanks) hasStrictSuperset = true;
-    eligible.push_back(cand);
+    if (!comm->context->fabricSlots[s] && !comm->context->fabricPending[s]) {
+      comm->context->fabricPending[s] = true;
+      comm->reservedSlot = s + 1;
+      return comm->reservedSlot;
+    }
   }
-  if (eligible.empty()) return 0;
-  if (!hasStrictSuperset && static_cast<int>(eligible.size()) < maxSlots) {
+  auto* fabric = comm->context->fabricSlots[index];
+  if (!fabric || fabric->retired || !fabric->sharedRes || fabric->ncclNet != comm->ncclNet)
     return 0;
-  }
-
-  std::sort(eligible.begin(), eligible.end(),
-            [](const struct ncclDeviceFabric* a, const struct ncclDeviceFabric* b) {
-              if (a->sharedRes->tpNRanks != b->sharedRes->tpNRanks) {
-                return a->sharedRes->tpNRanks < b->sharedRes->tpNRanks;
-              }
-              return a->fabricId < b->fabricId;
-            });
-
-  size_t pickIdx = static_cast<size_t>(mix64(comm->commHash)) % eligible.size();
-  struct ncclDeviceFabric* fabric = eligible[pickIdx];
   if (fabric->attachInFlight.exchange(true, std::memory_order_acq_rel)) return 0;
 
   struct ncclProxyState* proxyState = fabric->sharedRes->proxyState;
@@ -305,20 +371,7 @@ uint64_t ncclDeviceFabricTryReserveTicket(struct ncclComm* comm) {
   lease->outerResourcesOwned = true;
   lease->proxyPinned = proxyPinned;
   lease->attachSlotHeld = true;
-  lease->pinnedTpNRanks = fabric->sharedRes->tpNRanks;
-
-  // Pin every initialized channel's actual ncclChannelPeer entries so concurrent
-  // commFree(A) -> freeChannel() cannot drop peer->refCount to 0 before B runs initChannel().
-  for (int c = 0; c < MAXCHANNELS; c++) {
-    if (fabric->sharedRes->peers[c] != nullptr) {
-      lease->pinnedChanMask |= (1ULL << c);
-      for (int r = 0; r < lease->pinnedTpNRanks; r++) {
-        ncclAtomicRefCountIncrement(&fabric->sharedRes->peers[c][r].refCount);
-      }
-    }
-  }
-
-  // Also pin any registered NVLS multicast cliques and their nvlsPeers across the window.
+  // Ordinary peers are owned by sharedRes. Only NVLS cliques need extra pins.
   {
     std::lock_guard<std::mutex> nvlsLock(fabric->nvlsMutex);
     for (const auto& entry : fabric->nvlsCliques) {
@@ -355,28 +408,7 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
   populateFabricShell(shell, fabric, holderComm ? holderComm->context : nullptr, &tpRank, &zeroAbort);
   (void)cudaSetDevice(shell->cudaDev);
 
-  // 1. Unpin channel peers (after B has already incremented its own peer->refCount if committed).
-  if (lease->pinnedChanMask != 0 && fabric->sharedRes != nullptr) {
-    for (int c = 0; c < MAXCHANNELS; c++) {
-      if ((lease->pinnedChanMask & (1ULL << c)) == 0) continue;
-      struct ncclChannelPeer* peers = fabric->sharedRes->peers[c];
-      if (peers == nullptr) continue;
-      for (int r = 0; r < lease->pinnedTpNRanks; r++) {
-        struct ncclChannelPeer* peer = peers + r;
-        if (ncclAtomicRefCountDecrement(&peer->refCount) == 0) {
-          for (int b = 0; b < NCCL_MAX_CONNS; b++) {
-            if (peer->send[b].transportComm) (void)peer->send[b].transportComm->free(shell, peer->send + b);
-            memset(peer->send + b, 0, sizeof(struct ncclConnector));
-            if (peer->recv[b].transportComm) (void)peer->recv[b].transportComm->free(shell, peer->recv + b);
-            memset(peer->recv + b, 0, sizeof(struct ncclConnector));
-          }
-        }
-      }
-    }
-    lease->pinnedChanMask = 0;
-  }
-
-  // 2. Unpin NVLS cliques and their peer slots.
+  // Unpin NVLS cliques and their peer slots.
   for (auto& nl : lease->pinnedNvls) {
     for (int c = 0; c < nl.nChannels && c < MAXCHANNELS; c++) {
       if (nl.ownerPeers[c] == nullptr) continue;
@@ -402,7 +434,7 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
   }
   lease->pinnedNvls.clear();
 
-  // 3. If outer resources were NOT transferred to comm (rollback path), release them too.
+  // On rollback the lease still owns the outer resources.
   if (lease->outerResourcesOwned) {
     if (!lease->proxyPinned) shell->proxyState = nullptr;
     if (shell->proxyState != nullptr) {
@@ -422,6 +454,7 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
         (void)ncclStrongStreamSynchronize(&shell->sharedRes->hostStream);
         (void)ncclStrongStreamSynchronize(&shell->sharedRes->deviceStream);
         (void)ncclGinFinalize(shell);
+        ncclFabricFreePeerPages(shell);
         for (int c = 0; c < MAXCHANNELS; c++) {
           if (shell->sharedRes->peers[c]) free(shell->sharedRes->peers[c]);
           if (!shell->sharedRes->devPeersSlab && shell->sharedRes->devPeers[c]) {
@@ -457,6 +490,11 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
 
 void ncclDeviceFabricReleaseTicket(struct ncclComm* comm) {
   if (comm == nullptr) return;
+  if (comm->reservedSlot) {
+    std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
+    comm->context->fabricPending[comm->reservedSlot-1] = false;
+    comm->reservedSlot = 0;
+  }
   auto* lease = static_cast<FabricTicketLease*>(comm->fabricLease);
   struct ncclDeviceFabric* fabric = comm->reservedFabric;
   comm->fabricLease = nullptr;
@@ -516,50 +554,53 @@ static ncclResult_t destroyTemporaryStandaloneResources(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclDeviceFabricTryBindIndependent(struct ncclComm* comm, bool cuMemHostEnabled) {
-  if (!ncclFabricShareEnabled() || comm == nullptr || comm->context == nullptr) return ncclSuccess;
-  if (comm->sharedRes == nullptr || comm->sharedRes->owner != comm || comm->isGrow) return ncclSuccess;
+void ncclDeviceFabricOffer(ncclComm* comm, ncclPeerInfo* info) {
+  info->fabricCuMemHost = -1;
+  info->fabricCandidateId = reserveSlot(comm);
+  auto* fabric = comm->reservedFabric ? comm->reservedFabric : comm->boundFabric;
+  if (fabric) {
+    info->fabricEndpoint = fabric->endpoint;
+    info->fabricCuMemHost = fabric->cuMemHostEnabled;
+  } else if (info->fabricCandidateId) {
+    auto* proxy = comm->sharedRes->proxyState;
+    info->fabricEndpoint = {proxy->peerAddresses[comm->rank], proxy->peerAddressesUDS[comm->rank],
+                            comm->magic, comm->rank};
+  }
+}
+
+ncclResult_t ncclDeviceFabricTryBindIndependent(ncclComm* comm, bool cuMemHostEnabled) {
+  if (!comm || !comm->sharedRes) return ncclSuccess;
+  // Split children already inherit the service. They need their own rank view.
+  if (comm->sharedRes->dynamicPeers) return mapPhysicalPeers(comm);
+  if (!ncclFabricShareEnabled() || !comm->context || comm->sharedRes->owner != comm || comm->isGrow)
+    return ncclSuccess;
 
   auto* lease = static_cast<FabricTicketLease*>(comm->fabricLease);
-  struct ncclDeviceFabric* fabric = comm->reservedFabric;
-  if (fabric == nullptr || lease == nullptr || !comm->fabricTicketHeld || fabric->retired) {
+  auto* fabric = comm->reservedFabric;
+  const uint64_t slot = comm->peerInfo[0].fabricCandidateId;
+  bool compatible = slot && !comm->MNNVL;
+  for (int r = 0; r < comm->nRanks; ++r) {
+    const auto& pi = comm->peerInfo[r];
+    if (pi.fabricCandidateId != slot ||
+        (pi.fabricCuMemHost >= 0 && pi.fabricCuMemHost != int(cuMemHostEnabled))) compatible = false;
+  }
+  if (!compatible) {
     ncclDeviceFabricReleaseTicket(comm);
     return ncclSuccess;
   }
-
-  uint64_t agreedId = comm->peerInfo[0].fabricCandidateId;
-  bool unanimous = (agreedId != 0 && agreedId == fabric->fabricId &&
-                    !comm->MNNVL && cuMemHostEnabled == fabric->cuMemHostEnabled);
-  std::vector<int> slots(comm->nRanks, -1);
-  if (unanimous) {
-    std::vector<bool> used(fabric->sharedRes->tpNRanks, false);
-    for (int r = 0; r < comm->nRanks; r++) {
-      if (comm->peerInfo[r].fabricCandidateId != agreedId) {
-        unanimous = false;
-        break;
-      }
-      ncclPhysPeerKey key{comm->peerInfo[r].gpuUuid, comm->peerInfo[r].rawHostHash, comm->peerInfo[r].rawPidHash};
-      auto it = fabric->peerToSlot.find(key);
-      if (it == fabric->peerToSlot.end() || it->second < 0 || it->second >= fabric->sharedRes->tpNRanks ||
-          used[it->second]) {
-        unanimous = false;
-        break;
-      }
-      used[it->second] = true;
-      slots[r] = it->second;
-    }
+  if (!fabric) {
+    // First user on this GPU. Other ranks may already have live services
+    // (for example DP first, followed by a larger TP or World).
+    if (comm->reservedSlot != slot) return ncclInternalError;
+    comm->sharedRes->dynamicPeers = true;
+    return mapPhysicalPeers(comm);
   }
-
-  if (!unanimous) {
-    ncclDeviceFabricReleaseTicket(comm);
-    return ncclSuccess;
-  }
+  if (fabric->retired || !lease || !comm->fabricTicketHeld) return ncclInvalidUsage;
 
   NCCLCHECK(destroyTemporaryStandaloneResources(comm));
 
-  // Transfer outer sharedRes/proxyState/memManager ownership to comm, while
-  // KEEPING lease->pinnedChanMask and lease->pinnedNvls alive on comm->fabricLease
-  // until initTransportsRank finishes setupChannel + ncclNvlsSetup!
+  // Transfer the slot reference. Keep the attach ticket and NVLS pins until
+  // initTransportsRank finishes setting up the child communicator.
   comm->sharedRes = fabric->sharedRes;
   comm->proxyState = fabric->sharedRes->proxyState;
   if (comm->proxyState != nullptr && !lease->proxyPinned) {
@@ -567,10 +608,6 @@ ncclResult_t ncclDeviceFabricTryBindIndependent(struct ncclComm* comm, bool cuMe
   }
   comm->memManager = fabric->memManager;
   lease->outerResourcesOwned = false;
-  if (lease->attachSlotHeld) {
-    lease->attachSlotHeld = false;
-    fabric->attachInFlight.store(false, std::memory_order_release);
-  }
 
   comm->netContext = fabric->netContext;
   comm->collNetContext = fabric->collNetContext;
@@ -592,12 +629,10 @@ ncclResult_t ncclDeviceFabricTryBindIndependent(struct ncclComm* comm, bool cuMe
     memset(comm->ginState.backends[i].ginComms, 0, sizeof(comm->ginState.backends[i].ginComms));
   }
 
-  for (int r = 0; r < comm->nRanks; r++) {
-    comm->topParentRanks[r] = slots[r];
-  }
   comm->fabricBound = true;
   comm->shareResources = true;
   comm->boundFabric = retainFabric(fabric);
+  NCCLCHECK(mapPhysicalPeers(comm));
 
   INFO(NCCL_INIT, "DeviceFabric: bound comm %p (nRanks %d) to fabric 0x%lx",
        comm, comm->nRanks, (unsigned long)fabric->fabricId);
@@ -619,15 +654,16 @@ void ncclDeviceFabricBindFromParent(struct ncclComm* child, struct ncclComm* par
 
 ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
   if (!ncclFabricShareEnabled() || comm == nullptr || comm->context == nullptr) return ncclSuccess;
-  if (comm->sharedRes == nullptr || comm->sharedRes->owner != comm || comm->MNNVL || comm->isGrow) return ncclSuccess;
+  if (!comm->reservedSlot || !comm->sharedRes || !comm->sharedRes->dynamicPeers) return ncclSuccess;
   if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) return ncclSuccess;
 
   std::unique_ptr<ncclDeviceFabric> fabric(new (std::nothrow) ncclDeviceFabric{});
   if (!fabric) return ncclSystemError;
 
-  fabric->fabricId = comm->commHash != 0 ? comm->commHash : 1ULL;
+  fabric->fabricId = comm->reservedSlot;
+  fabric->endpoint = comm->peerInfo[comm->rank].fabricEndpoint;
   fabric->cudaDev = comm->cudaDev;
-  fabric->localTpRank = comm->topParentRanks ? comm->topParentRanks[comm->rank] : comm->rank;
+  fabric->localTpRank = comm->peerIds[comm->rank];
   fabric->sharedRes = comm->sharedRes;
   fabric->memManager = comm->memManager;
   fabric->cuMemHostEnabled = comm->sharedRes->proxyState ? comm->sharedRes->proxyState->cuMemHostEnabled : false;
@@ -647,58 +683,16 @@ ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
   for (int i = 0; i < comm->ginState.numActiveBackends; i++) {
     fabric->ginBackends[i] = comm->ginState.backends[i];
   }
-  if (comm->nvlsResources != nullptr) {
-    fabric->nvlsTuningValid = true;
-    fabric->nvlsChannels = comm->nvlsResources->nChannels;
-    fabric->nvlsChunkSize = comm->nvlsResources->chunkSize;
-    fabric->nvlsTreeMaxChunkSize = comm->nvlsResources->treeMaxChunkSize;
-    fabric->maxNvlsChannels = comm->nvlsResources->nChannels;
-  }
+  if (comm->nvlsResources) registerNvlsCliqueOnFabric(fabric.get(), comm, comm->nvlsResources);
 
-  for (int r = 0; r < comm->nRanks; r++) {
-    ncclPhysPeerKey key{comm->peerInfo[r].gpuUuid, comm->peerInfo[r].rawHostHash, comm->peerInfo[r].rawPidHash};
-    fabric->peerToSlot.emplace(key, comm->topParentRanks[r]);
-  }
-  if (comm->nvlsResources != nullptr) {
-    registerNvlsCliqueOnFabric(fabric.get(), comm, comm->nvlsResources);
-  }
-
-  struct ncclDeviceFabric* displaced = nullptr;
   {
-    int maxSlots = ncclFabricMaxSlots();
     std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
-    for (int s = 0; s < maxSlots; s++) {
-      struct ncclDeviceFabric* cur = comm->context->fabricSlots[s];
-      if (cur != nullptr && !cur->retired && cur->fabricId == fabric->fabricId) {
-        return ncclSuccess;
-      }
-    }
-    int targetSlot = -1;
-    for (int s = 0; s < maxSlots; s++) {
-      if (comm->context->fabricSlots[s] == nullptr || comm->context->fabricSlots[s]->retired) {
-        targetSlot = s;
-        break;
-      }
-    }
-    if (targetSlot < 0) {
-      int smallestRanks = comm->nRanks;
-      for (int s = 0; s < maxSlots; s++) {
-        struct ncclDeviceFabric* cur = comm->context->fabricSlots[s];
-        int curRanks = (cur != nullptr && cur->sharedRes != nullptr) ? cur->sharedRes->tpNRanks : 0;
-        if (curRanks < smallestRanks) {
-          smallestRanks = curRanks;
-          targetSlot = s;
-        }
-      }
-    }
-    if (targetSlot < 0) return ncclSuccess;
-
-    displaced = comm->context->fabricSlots[targetSlot];
-    if (displaced != nullptr) {
-      displaced->retired = true;
-      comm->context->fabricSlots[targetSlot] = nullptr;
-    }
-
+    const int targetSlot = comm->reservedSlot - 1;
+    if (comm->context->fabricSlots[targetSlot]) return ncclInternalError;
+    comm->context->fabricPending[targetSlot] = false;
+    comm->reservedSlot = 0;
+    // The slot can outlive its founder. Never use a stale comm address for ownership tests.
+    comm->sharedRes->owner = nullptr;
     struct ncclProxyState* proxyState = comm->sharedRes->proxyState;
     if (proxyState != nullptr) {
       proxyState->abortFlag = &proxyState->serviceAbortFlag;
@@ -715,7 +709,6 @@ ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
     INFO(NCCL_INIT, "DeviceFabric: published root fabric 0x%lx slot %d peers %d on cudaDev %d",
          (unsigned long)published->fabricId, targetSlot, comm->nRanks, comm->cudaDev);
   }
-  releaseFabric(displaced);
   return ncclSuccess;
 }
 
@@ -818,6 +811,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
       (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->hostStream);
       (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->deviceStream);
       (void)ncclGinFinalize(oldShell);
+      ncclFabricFreePeerPages(oldShell);
       for (int c = 0; c < MAXCHANNELS; c++) {
         if (oldShell->sharedRes->peers[c]) free(oldShell->sharedRes->peers[c]);
         if (!oldShell->sharedRes->devPeersSlab && oldShell->sharedRes->devPeers[c]) {
@@ -845,6 +839,8 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   free(oldShell);
 
   ncclDeviceFabricReleaseBound(comm);
+  free(comm->peerIds);
+  comm->peerIds = nullptr;
   comm->fabricBound = false;
   comm->rebuildRequested = false;
   comm->shareResources = false;
@@ -1005,7 +1001,7 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
                                      struct ncclDevChannelPeer* outOwnerDevPeers[64],
                                      std::vector<int>* outSlotMap) {
   *outRes = nullptr;
-  if (!ncclFabricShareEnabled() || comm == nullptr || comm->context == nullptr || comm->MNNVL) return false;
+  if (!ncclFabricShareEnabled() || !comm || !comm->peerIds || !comm->context || comm->MNNVL) return false;
 
   struct ncclDeviceFabric* fabric = comm->boundFabric ? retainFabric(comm->boundFabric) : nullptr;
   if (fabric == nullptr) {
@@ -1019,7 +1015,7 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
 
   std::vector<int> sortedLocal(comm->localRanks);
   for (int i = 0; i < comm->localRanks; i++) {
-    sortedLocal[i] = comm->topParentRanks[comm->localRankToRank[i]];
+    sortedLocal[i] = comm->peerIds[comm->localRankToRank[i]];
   }
   std::sort(sortedLocal.begin(), sortedLocal.end());
 
@@ -1032,12 +1028,14 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
       if (entry.localRanks != comm->localRanks || entry.nHeads < nHeads) continue;
       if (entry.nHeads != nHeads && entry.fifoLayout != 0) continue;
       if (entry.sortedLocalSlots != sortedLocal) continue;
+      if (entry.nChannels < comm->nvlsChannels || entry.chunkSize != comm->nvlsChunkSize ||
+          entry.treeMaxChunkSize != comm->nvlsTreeMaxChunkSize) continue;
 
       outSlotMap->assign(comm->localRanks, 0);
       std::vector<bool> used(comm->localRanks, false);
       bool headsMatch = true;
       for (int h = 0; h < nHeads; h++) {
-        int headSlot = comm->topParentRanks[comm->nvlsHeads[h]];
+        int headSlot = comm->peerIds[comm->nvlsHeads[h]];
         auto it = std::find(entry.headSlots.begin(), entry.headSlots.end(), headSlot);
         if (it == entry.headSlots.end()) {
           headsMatch = false;
@@ -1110,37 +1108,6 @@ void ncclDeviceFabricUnregisterNvlsClique(struct ncclComm* comm, struct ncclNvls
     }
     releaseFabric(fabric);
   }
-}
-
-bool ncclDeviceFabricGetNvlsTuning(struct ncclComm* comm, int* outMaxChannels,
-                                   int* outChunkSize, int* outTreeMaxChunkSize) {
-  if (comm == nullptr) return false;
-  struct ncclDeviceFabric* fabric = comm->boundFabric ? retainFabric(comm->boundFabric) : nullptr;
-  if (fabric == nullptr && comm->context != nullptr && comm->sharedRes != nullptr) {
-    std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
-    fabric = retainFabric(findFabricBySharedResLocked(comm->context, comm->sharedRes));
-  }
-  if (fabric == nullptr || fabric->sharedRes != comm->sharedRes) {
-    releaseFabric(fabric);
-    return false;
-  }
-  bool ok = false;
-  {
-    std::lock_guard<std::mutex> nvlsLock(fabric->nvlsMutex);
-    if (fabric->nvlsTuningValid) {
-      if (outMaxChannels) *outMaxChannels = fabric->maxNvlsChannels > 0 ? fabric->maxNvlsChannels : fabric->nvlsChannels;
-      if (outChunkSize) *outChunkSize = fabric->nvlsChunkSize;
-      if (outTreeMaxChunkSize) *outTreeMaxChunkSize = fabric->nvlsTreeMaxChunkSize;
-      ok = true;
-    }
-  }
-  releaseFabric(fabric);
-  return ok;
-}
-
-int ncclDeviceFabricMaxNvlsChannels(struct ncclComm* comm) {
-  int maxChannels = 0;
-  return ncclDeviceFabricGetNvlsTuning(comm, &maxChannels, nullptr, nullptr) ? maxChannels : 0;
 }
 
 void ncclDeviceFabricRetireOnAbort(struct ncclComm* comm) {

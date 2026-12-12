@@ -125,7 +125,8 @@ struct ncclProxyConnector {
   bool initialized;
   int rank;
   int tpRank;
-  int tpLocalRank;
+  int tpLocalRank; // Local proxy client table index
+  int producerSlot; // Queue slot assigned by the target proxy
   int sameProcess;
   struct ncclProxyConnection* connection;
   ncclResult_t (*proxyProgress)(struct ncclProxyState* proxyState, struct ncclProxyArgs*); // Copied from transport if

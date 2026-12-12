@@ -151,6 +151,8 @@ struct ncclCudaContext {
   std::mutex kernelMutex;
   std::mutex fabricMutex;
   struct ncclDeviceFabric* fabricSlots[NCCL_MAX_FABRIC_SLOTS];
+  struct ncclFabricRegistry* fabricRegistry = nullptr;
+  bool fabricPending[NCCL_MAX_FABRIC_SLOTS] = {};
   struct ncclControlSlabPool* controlSlabPool;
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;

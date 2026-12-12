@@ -365,6 +365,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
     sharedResRefCount = ncclAtomicRefCountDecrement(&comm->sharedRes->refCount);
     if (sharedResRefCount == 0) {
       NCCLCHECK(ncclGinFinalize(comm));
+      ncclFabricFreePeerPages(comm);
       for (int c = 0; c < MAXCHANNELS; c++) {
         if (comm->sharedRes->peers[c]) free(comm->sharedRes->peers[c]);
         if (!comm->sharedRes->devPeersSlab && comm->sharedRes->devPeers[c]) {
@@ -412,6 +413,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   comm->fabricAtlas = nullptr;
   free(comm->atlasWorldRanks);
   comm->atlasWorldRanks = nullptr;
+  free(comm->peerIds);
   free(comm->topParentRanks);
   free(comm->topParentLocalRanks);
   free(comm->gproxyConn);
@@ -929,7 +931,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->rawPidHash = getPidHash();
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
-  info->fabricCandidateId = ncclDeviceFabricTryReserveTicket(comm);
+  ncclDeviceFabricOffer(comm, info);
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
   info->fabricHandleSupport = facts->fabricHandleSupport;
@@ -1080,10 +1082,10 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
     comm->p2pChunkSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
   }
 
-  if (comm->sharedRes->owner != comm) {
+  if (!comm->sharedRes->dynamicPeers && comm->sharedRes->owner != comm) {
     /* make sure split comm p2pChunkSize won't exceed shared p2pChunkSize. */
     comm->p2pChunkSize = std::min(comm->p2pChunkSize, comm->sharedRes->tpP2pChunkSize);
-  } else {
+  } else if (!comm->sharedRes->dynamicPeers) {
     comm->sharedRes->tpP2pChunkSize = comm->p2pChunkSize;
   }
 
@@ -1386,6 +1388,11 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
     NCCLCHECKGOTO(ncclMnnvlCheck(comm), ret, fail);
   }
   NCCLCHECKGOTO(ncclDeviceFabricTryBindIndependent(comm, cuMemHostEnabled), ret, fail);
+  // Register incoming producer identities before peers can issue Proxy Init.
+  // Split children inherit a directory already populated by their parent.
+  if (comm->sharedRes->dynamicPeers && !(parent && parent->shareResources)) {
+    NCCLCHECKGOTO(ncclProxyRegisterFabricPeers(comm), ret, fail);
+  }
 
   do {
     // Compute intra-process ranks
@@ -1876,6 +1883,10 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
   NCCLCHECKGOTO(ncclCalloc(&topParentLocalRanks, comm->localRanks), ret, fail);
   for (int i = 0; i < comm->localRanks; ++i) {
+    if (comm->sharedRes->dynamicPeers) {
+      topParentLocalRanks[i] = i; // service-side queues are indexed by producerSlot
+      continue;
+    }
     int tpRank = comm->topParentRanks[comm->localRankToRank[i]];
     topParentLocalRanks[i] = comm->sharedRes->tpRankToLocalRank[tpRank];
   }
@@ -1887,13 +1898,13 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclTransportCheckP2pType(comm, &comm->isAllDirectP2p, &comm->directMode, &comm->isAllCudaP2p), ret,
                 fail);
   // Launch proxy service thread, after this, the proxy calls can be used.
-  if ((parent && parent->shareResources) || comm->fabricBound) {
-    if (!comm->fabricBound) {
+  if (!comm->fabricBound) {
+    if (parent && parent->shareResources) {
       comm->proxyState = parent->sharedRes->proxyState;
-      ncclAtomicRefCountIncrement(&parent->sharedRes->proxyState->refCount);
+      ncclAtomicRefCountIncrement(&comm->proxyState->refCount);
+    } else {
+      NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
     }
-  } else {
-    NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
   }
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
 
@@ -1956,7 +1967,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       }
     }
 
-    if (comm->sharedRes->owner == comm || comm->p2pnChannels > comm->sharedRes->tpP2pNChannels) {
+    if (comm->sharedRes->dynamicPeers || comm->sharedRes->owner == comm || comm->p2pnChannels > comm->sharedRes->tpP2pNChannels) {
       // Connect to local net proxy
       NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn), ret, fail);
       NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),

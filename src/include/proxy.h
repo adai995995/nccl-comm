@@ -213,6 +213,7 @@ struct ncclProxyArgs {
   union ncclProxyOpSpecifics specifics;
 };
 #define NCCL_MAX_NETDEVS 128
+#define NCCL_NET_P2P_PAGE_CHANNELS 4
 
 // ProxyOps are used to communicate between main thread and service thread
 // Make sure we have enough to store two full rounds of operations on all channels.
@@ -285,6 +286,7 @@ struct ncclProxyProgressState {
   std::atomic<int> stop{0};
   struct ncclProxyPeer** localPeers;
   struct ncclSharedNetComms* netComms[NCCL_MAX_NETDEVS];
+  struct ncclNetPeerEntry* dynamicNetComms;
   struct ncclProxyArgs* active;
   struct ncclProxyArgs* pool;
   struct ncclProxyPool* pools;
@@ -371,6 +373,8 @@ struct ncclProxyState {
   struct ncclProxyOps* proxyOps;
   void** sharedDevMems;
   int peerArraySize;  // Size of peerSocks/proxyOps/sharedDevMems arrays (tpNRanks)
+  bool dynamicPeers;
+  struct ncclProxyFabric* fabric;
   struct ncclIpcSocket peerIpcSock; // cuMEM API support (UDS)
   uint64_t* peerAddressesUDS; // cuMem API support (UDS)
 
@@ -433,6 +437,8 @@ ncclResult_t ncclProxyStart(struct ncclComm* comm);
 ncclResult_t ncclProxyInit(struct ncclComm* comm, struct ncclSocket* sock, union ncclSocketAddress* peerAddresses,
                            uint64_t* peerAddressesUDS);
 ncclResult_t ncclProxyCreate(struct ncclComm* comm);
+ncclResult_t ncclProxyRegisterFabricPeers(struct ncclComm* comm);
+void** ncclProxySharedDevMem(struct ncclProxyState* state, int index, int channelId);
 ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, int proxyRank,
                               struct ncclProxyConnector* proxyConn);
 

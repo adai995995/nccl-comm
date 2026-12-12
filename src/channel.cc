@@ -10,6 +10,7 @@
 #include "gdrwrap.h"
 #include "transport.h"
 #include "fabric/channel_slab.h"
+#include "fabric/device_fabric.h"
 
 int ncclClampChannels(int nChannels, int minChannels, int maxChannels) {
   return std::min(std::max(nChannels, minChannels), maxChannels);
@@ -92,7 +93,17 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
 
   struct ncclSharedResources* sharedRes = comm->sharedRes;
 
-  if (channel->peers == NULL) {
+  if (sharedRes->dynamicPeers) {
+    if (!comm->devMetaSlab || !comm->peerIds) return ncclInternalError;
+    channel->peers = ncclMemoryStackAlloc<struct ncclChannelPeer*>(&comm->memPermanent, nPeers);
+    NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
+    cudaStream_t stream;
+    auto graph = ncclCudaGraphNone(comm->config.graphUsageMode);
+    NCCLCHECK(ncclStrongStreamAcquire(graph, &sharedRes->deviceStream, false, &stream));
+    ncclResult_t result = ncclFabricChannelPeers(comm, channelId, channel->peers, channel->devPeersHostPtr, stream);
+    NCCLCHECK(ncclStrongStreamRelease(graph, &sharedRes->deviceStream, false));
+    NCCLCHECK(result);
+  } else if (channel->peers == NULL) {
     // The extra on nRanks+1 is for collnet root (i.e. network)
     // Allocate everything related to sharedRes with ncclCalloc as this can be
     // shared between communicators hence should not be tied to comm.
@@ -113,9 +124,11 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
     struct ncclCommDevMetaSlab* slab = comm->devMetaSlab;
     channel->devPeers = (struct ncclDevChannelPeer**)(slab->devBase + slab->offChanDevPeers[channelId]);
     channel->devRingUserRanks = (int*)(slab->devBase + slab->offChanRingUserRanks[channelId]);
-    NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
-    for (int r = 0; r < nRanks; r++) {
-      channel->devPeersHostPtr[r] = comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r];
+    if (!sharedRes->dynamicPeers) {
+      NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
+      for (int r = 0; r < nRanks; r++) {
+        channel->devPeersHostPtr[r] = comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r];
+      }
     }
     if (slab->hostStaging == nullptr) {
       cudaStream_t deviceStream;

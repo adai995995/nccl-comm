@@ -408,7 +408,7 @@ ncclResult_t ncclChannelSlabAlloc(struct ncclComm* comm) {
 
   // Sub-allocate sharedRes->devPeers[0..MAXCHANNELS-1] from the per-context ControlSlabPool
   // so it shares a single 2 MiB VMM page with devMetaSlab and nvlsDevPeersSlab.
-  if (comm->sharedRes->devPeers[0] == nullptr) {
+  if (!comm->sharedRes->dynamicPeers && comm->sharedRes->devPeers[0] == nullptr) {
     size_t totalSharedPeers = (size_t)MAXCHANNELS * (size_t)comm->sharedRes->tpNRanks;
     NCCLCHECKGOTO(ncclControlSlabAllocDev(comm->context, (void**)&comm->sharedRes->devPeersSlab,
                                           totalSharedPeers * sizeof(struct ncclDevChannelPeer),

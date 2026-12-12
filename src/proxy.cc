@@ -32,6 +32,111 @@ enum {
 };
 void* ncclProxyServiceUDS(void* _args);
 
+// A Fabric's local peer numbers are never used as wire ranks. Pages are append-only;
+// their socket, mapped memory and progress queue pointers survive later attachments.
+constexpr int kProxyPeerPageSize = 64;
+constexpr int kProxyMemPages = (MAXCHANNELS + NCCL_NET_P2P_PAGE_CHANNELS - 1) / NCCL_NET_P2P_PAGE_CHANNELS;
+struct ncclProxyFabricPeer {
+  ncclFabricEndpoint endpoint;
+  ncclSocket sock;
+  ncclProxyOps ops;
+  void* sharedDevMems[kProxyMemPages];
+  ncclProxyFabricPeer* nextActive;
+  int producerSlot = -1; // Assigned by the local service for incoming work.
+};
+
+struct ncclProxyFabricPage {
+  int pageId;
+  std::atomic<uint64_t> ready{0};
+  ncclProxyFabricPeer peers[kProxyPeerPageSize];
+  ncclProxyFabricPage* next;
+};
+
+struct ncclProxyFabric {
+  std::mutex setupMutex;
+  std::mutex rpcMutex;
+  std::atomic<ncclProxyFabricPage*> pages{nullptr};
+  std::atomic<ncclProxyFabricPeer*> active{nullptr};
+  std::atomic<int> nProducers{0};
+
+  ~ncclProxyFabric() {
+    auto* page = pages.load();
+    while (page) {
+      auto* next = page->next;
+      delete page;
+      page = next;
+    }
+  }
+
+  ncclProxyFabricPage* findPage(int pageId) {
+    auto* page = pages.load(std::memory_order_acquire);
+    while (page && page->pageId != pageId) page = page->next;
+    return page;
+  }
+
+  ncclProxyFabricPeer* get(int index) {
+    if (index < 0) return nullptr;
+    auto* page = findPage(index / kProxyPeerPageSize);
+    int offset = index % kProxyPeerPageSize;
+    if (!page || !(page->ready.load(std::memory_order_acquire) & (1ULL << offset))) return nullptr;
+    return &page->peers[offset];
+  }
+};
+
+ncclResult_t ncclProxyRegisterFabricPeers(struct ncclComm* comm) {
+  if (!comm->sharedRes->dynamicPeers) return ncclSuccess;
+  auto* state = comm->proxyState;
+  if (!state || !comm->peerIds || !comm->peerInfo) return ncclInternalError;
+  if (!state->fabric) {
+    NEW_NOTHROW(state->fabric, ncclProxyFabric);
+    state->tpRank = comm->peerIds[comm->rank];
+    state->dynamicPeers = true;
+  }
+  auto* fabric = state->fabric;
+  std::lock_guard<std::mutex> lock(fabric->setupMutex);
+  ncclProxyFabricPage* page = nullptr;
+  for (int r = 0; r < comm->nRanks; ++r) {
+    int id = comm->peerIds[r];
+    if (id < 0) return ncclInternalError;
+    int pageId = id / kProxyPeerPageSize;
+    if (!page || page->pageId != pageId) page = fabric->findPage(pageId);
+    if (!page) {
+      NEW_NOTHROW(page, ncclProxyFabricPage);
+      page->pageId = pageId;
+      page->next = fabric->pages.load(std::memory_order_relaxed);
+      fabric->pages.store(page, std::memory_order_release);
+    }
+    int offset = id % kProxyPeerPageSize;
+    auto& client = page->peers[offset];
+    const auto& endpoint = comm->peerInfo[r].fabricEndpoint;
+    if (page->ready.load(std::memory_order_relaxed) & (1ULL << offset)) {
+      if (client.endpoint.magic != endpoint.magic || client.endpoint.udsHash != endpoint.udsHash ||
+          client.endpoint.udsRank != endpoint.udsRank) {
+        WARN("Proxy endpoint changed for live Fabric peer %d", id);
+        return ncclInvalidUsage;
+      }
+      continue;
+    }
+    client.endpoint = endpoint;
+    NCCLCHECK(ncclSocketSetFd(NCCL_INVALID_SOCKET, &client.sock));
+    page->ready.fetch_or(1ULL << offset, std::memory_order_release);
+  }
+  return ncclSuccess;
+}
+
+void** ncclProxySharedDevMem(struct ncclProxyState* state, int index, int channelId) {
+  if (!state->dynamicPeers) return state->sharedDevMems + index;
+  auto* peer = state->fabric->get(index);
+  if (!peer || channelId < 0 || channelId >= MAXCHANNELS) return nullptr;
+  return peer->sharedDevMems + channelId / NCCL_NET_P2P_PAGE_CHANNELS;
+}
+
+static ncclSocket* proxyPeerSocket(ncclProxyState* state, int index) {
+  if (!state->dynamicPeers) return state->peerSocks ? state->peerSocks + index : nullptr;
+  auto* peer = state->fabric->get(index);
+  return peer ? &peer->sock : nullptr;
+}
+
 static bool NeedProxy(int type, int pattern, int root, struct ncclRing* ring, int nranks) {
   if (pattern == ncclPatternRing || pattern == ncclPatternRingTwice) return true;
 
@@ -392,7 +497,11 @@ static void markProxyPoolCommAborted(struct ncclProxyOpsPool* pool, uint64_t com
 static void recordAbortedCommInProxyPools(struct ncclProxyState* sharedProxyState, uint64_t commHash) {
   if (sharedProxyState == NULL || commHash == 0) return;
   markProxyPoolCommAborted(sharedProxyState->progressState.opsPool, commHash);
-  if (sharedProxyState->proxyOps != NULL) {
+  if (sharedProxyState->dynamicPeers) {
+    for (auto* peer = sharedProxyState->fabric->active.load(std::memory_order_acquire); peer; peer = peer->nextActive) {
+      markProxyPoolCommAborted(peer->ops.pool, commHash);
+    }
+  } else if (sharedProxyState->proxyOps != NULL) {
     for (int i = 0; i < sharedProxyState->peerArraySize; i++) {
       markProxyPoolCommAborted(sharedProxyState->proxyOps[i].pool, commHash);
     }
@@ -527,10 +636,18 @@ ncclResult_t ncclProxyPost(struct ncclProxyOpsPool* pool, int nextOps, int nextO
 
 static ncclResult_t ncclLocalOpAppend(struct ncclComm* comm, struct ncclProxyConnector* proxyConn,
                                       struct ncclProxyOp* proxyOp) {
-  int tpLocalRank = comm->topParentLocalRanks[comm->localRank];
-  struct ncclProxyOps* proxyOps = comm->proxyState->proxyOps;
-  if (proxyOps == NULL) return ncclInternalError;
-  proxyOps += proxyConn->tpLocalRank;
+  struct ncclProxyOps* proxyOps;
+  int tpLocalRank;
+  if (comm->proxyState->dynamicPeers) {
+    auto* peer = comm->proxyState->fabric->get(proxyConn->tpLocalRank);
+    tpLocalRank = proxyConn->producerSlot;
+    if (!peer || !peer->ops.pool || tpLocalRank < 0 || tpLocalRank >= NCCL_MAX_LOCAL_RANKS) return ncclInternalError;
+    proxyOps = &peer->ops;
+  } else {
+    if (!comm->proxyState->proxyOps) return ncclInternalError;
+    proxyOps = comm->proxyState->proxyOps + proxyConn->tpLocalRank;
+    tpLocalRank = comm->topParentLocalRanks[comm->localRank];
+  }
   struct ncclProxyOpsPool* pool = proxyOps->pool;
 
   TIME_START(0);
@@ -912,7 +1029,9 @@ process_nextops:
   TIME_START(2);
   int freeOp[NCCL_MAX_PROXY_CONNECTIONS];
   int freeOpEnd[NCCL_MAX_PROXY_CONNECTIONS];
-  for (int i = 0; i < proxyState->tpLocalnRanks; i++) freeOp[i] = -1;
+  int producers = proxyState->dynamicPeers ? proxyState->fabric->nProducers.load(std::memory_order_acquire)
+                                          : proxyState->tpLocalnRanks;
+  for (int i = 0; i < producers; i++) freeOp[i] = -1;
 
   uint64_t lastOpCount = 0;
   int lastPeer = -1;
@@ -945,7 +1064,7 @@ process_nextops:
     state->nextOps = opIndex;
   }
 
-  for (int i = 0; i < proxyState->tpLocalnRanks; i++) {
+  for (int i = 0; i < producers; i++) {
     if (freeOp[i] == -1) continue;
     int oldFree = -1, newFree = freeOp[i];
     // prepend the ops freeOp[i]-freeOpEnd[i] in front of the pool->freeOps[i] op
@@ -1064,18 +1183,25 @@ void* ncclProxyProgress(void* proxyState_) {
   return NULL;
 }
 
-ncclResult_t ncclProxyStart(struct ncclComm* comm) {
-  struct ncclProxyOps* proxyOps = comm->proxyState->proxyOps;
-  if (proxyOps == NULL) return ncclSuccess;
-  TIME_START(1);
-  // Use peerArraySize which tracks actual allocated size.
-  int peerArraySize = comm->proxyState->peerArraySize;
-  for (int r = 0; r < peerArraySize; r++) {
-    struct ncclProxyOps* ops = proxyOps + r;
-    if (ops->pool == NULL || ops->nextOps == -1) continue;
+static ncclResult_t proxyPostPending(ncclProxyOps* ops) {
+  if (ops->pool && ops->nextOps != -1) {
     NCCLCHECK(ncclProxyPost(ops->pool, ops->nextOps, ops->nextOpsEnd));
     ops->nextOps = ops->nextOpsEnd = -1;
     ops->count = 0;
+  }
+  return ncclSuccess;
+}
+
+ncclResult_t ncclProxyStart(struct ncclComm* comm) {
+  auto* state = comm->proxyState;
+  TIME_START(1);
+  if (state->dynamicPeers) {
+    // Only visit attached progress queues, not every peer ever seen on the device.
+    for (auto* peer = state->fabric->active.load(std::memory_order_acquire); peer; peer = peer->nextActive) {
+      NCCLCHECK(proxyPostPending(&peer->ops));
+    }
+  } else if (state->proxyOps) {
+    for (int i = 0; i < state->peerArraySize; ++i) NCCLCHECK(proxyPostPending(state->proxyOps + i));
   }
   TIME_STOP(1);
   return ncclSuccess;
@@ -1210,10 +1336,12 @@ struct ncclProxyInitReq {
   int tpLocalRank;
   int tpRank;
   int sameProcess;
+  uint64_t udsHash; // Sender's service identity when the registry is dynamic
 };
 
 struct ncclProxyInitResp {
   ncclProxyConnection* connection;
+  int producerSlot;
   char devShmPath[16]; // shared memory suffix - May or may not be set
 };
 
@@ -1226,8 +1354,9 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
     WARN("ncclProxyConnect: proxyRank %d out of bounds [0, %d)", proxyRank, comm->nRanks);
     return ncclInternalError;
   }
-  int tpProxyRank = comm->topParentRanks[proxyRank];
-  if (tpProxyRank < 0 || tpProxyRank >= comm->sharedRes->tpNRanks) {
+  const bool dynamic = sharedProxyState->dynamicPeers;
+  int tpProxyRank = dynamic ? comm->peerIds[proxyRank] : comm->topParentRanks[proxyRank];
+  if (!dynamic && (tpProxyRank < 0 || tpProxyRank >= comm->sharedRes->tpNRanks)) {
     WARN("ncclProxyConnect: tpRank %d out of bounds [0, %d) for rank %d", tpProxyRank, comm->sharedRes->tpNRanks,
          proxyRank);
     return ncclInternalError;
@@ -1237,11 +1366,17 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
                             (comm->peerInfo[proxyRank].pidHash == comm->peerInfo[comm->rank].pidHash)) ?
                              1 :
                              0;
-  // Keep one connection per top-parent rank
+  // Keep one client socket per local peer ID, independent of communicator rank.
   proxyConn->connection = NULL;
   proxyConn->tpRank = tpProxyRank;
   proxyConn->rank = proxyRank;
-  if (sharedProxyState->peerSocks == NULL) {
+  std::unique_lock<std::mutex> setupLock;
+  ncclProxyFabricPeer* client = nullptr;
+  if (dynamic) {
+    setupLock = std::unique_lock<std::mutex>(sharedProxyState->fabric->setupMutex);
+    client = sharedProxyState->fabric->get(tpProxyRank);
+    if (!client) return ncclInternalError;
+  } else if (sharedProxyState->peerSocks == NULL) {
     int peerArraySize = comm->sharedRes->tpNRanks;
     sharedProxyState->peerArraySize = peerArraySize;
     NCCLCHECK(ncclCalloc(&sharedProxyState->peerSocks, peerArraySize));
@@ -1253,17 +1388,18 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
   }
 
   int peerIndex = proxyConn->tpRank;
-  if (peerIndex < 0 || peerIndex >= sharedProxyState->peerArraySize) {
+  if (!dynamic && (peerIndex < 0 || peerIndex >= sharedProxyState->peerArraySize)) {
     WARN("ncclProxyConnect: peerIndex %d out of bounds [0, %d) for rank %d tpRank %d", peerIndex,
          sharedProxyState->peerArraySize, proxyRank, proxyConn->tpRank);
     return ncclInternalError;
   }
   proxyConn->tpLocalRank = peerIndex;
-  sock = sharedProxyState->peerSocks + peerIndex;
+  sock = dynamic ? &client->sock : sharedProxyState->peerSocks + peerIndex;
   NCCLCHECK(ncclSocketReady(sock, &ready));
   if (!ready) {
-    NCCLCHECK(ncclSocketInit(sock, sharedProxyState->peerAddresses + proxyConn->tpRank, comm->sharedRes->magic,
-                             ncclSocketTypeProxy, comm->abortFlag));
+    const auto* addr = dynamic ? &client->endpoint.addr : sharedProxyState->peerAddresses + peerIndex;
+    uint64_t magic = dynamic ? client->endpoint.magic : comm->sharedRes->magic;
+    NCCLCHECK(ncclSocketInit(sock, addr, magic, ncclSocketTypeProxy, comm->abortFlag));
     NCCLCHECK(ncclSocketConnect(sock));
     sock->abortFlag = &sharedProxyState->serviceAbortFlag;
   }
@@ -1271,8 +1407,14 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
   struct ncclProxyInitReq req = {0};
   req.transport = transport;
   req.send = send;
-  req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
-  req.tpRank = comm->topParentRanks[comm->rank];
+  if (dynamic) {
+    const auto& self = comm->peerInfo[comm->rank].fabricEndpoint;
+    req.tpRank = self.udsRank;
+    req.udsHash = self.udsHash;
+  } else {
+    req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
+    req.tpRank = comm->topParentRanks[comm->rank];
+  }
   req.sameProcess = proxyConn->sameProcess;
 
   struct ncclProxyInitResp resp = {0};
@@ -1280,6 +1422,7 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
   // However, this is part of the response and therefore is ignored
   NCCLCHECK(ncclProxyCallBlocking(comm, proxyConn, ncclProxyMsgInit, &req, sizeof(req), &resp, sizeof(resp)));
   proxyConn->connection = resp.connection;
+  proxyConn->producerSlot = resp.producerSlot;
 
   // If we need proxy progress, map progress ops
   struct ncclTransportComm* tcomm = send ? &ncclTransports[transport]->send : &ncclTransports[transport]->recv;
@@ -1291,11 +1434,16 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
     char poolPath[64];
     snprintf(poolPath, sizeof(poolPath), "Local\\nccl-shm-%s", resp.devShmPath);
 #endif
-    struct ncclProxyOps* proxyOps = sharedProxyState->proxyOps + proxyConn->tpLocalRank;
+    if (resp.producerSlot < 0 || resp.producerSlot >= NCCL_MAX_LOCAL_RANKS) return ncclInternalError;
+    struct ncclProxyOps* proxyOps = dynamic ? &client->ops : sharedProxyState->proxyOps + proxyConn->tpLocalRank;
     if (proxyOps->pool == NULL) {
       NCCLCHECK(ncclShmOpen(poolPath, sizeof(poolPath), sizeof(struct ncclProxyOpsPool), (void**)(&proxyOps->pool),
                             NULL, -1, &proxyOps->handle));
       proxyOps->nextOps = proxyOps->nextOpsEnd = proxyOps->freeOp = -1;
+      if (dynamic) {
+        client->nextActive = sharedProxyState->fabric->active.load(std::memory_order_relaxed);
+        sharedProxyState->fabric->active.store(client, std::memory_order_release);
+      }
     }
   }
   proxyConn->initialized = true;
@@ -1315,7 +1463,16 @@ ncclResult_t ncclProxyCallBlockingUDS(struct ncclComm* comm, struct ncclProxyCon
 
   int rank = comm->topParentLocalRanks[comm->localRank];
   struct ncclProxyState* sharedProxyState = comm->proxyState;
-  uint64_t pidHash = sharedProxyState->peerAddressesUDS[proxyConn->tpRank];
+  int udsRank = proxyConn->tpRank;
+  uint64_t pidHash;
+  if (sharedProxyState->dynamicPeers) {
+    auto* peer = sharedProxyState->fabric->get(proxyConn->tpRank);
+    if (!peer) return ncclInternalError;
+    udsRank = peer->endpoint.udsRank;
+    pidHash = peer->endpoint.udsHash;
+  } else {
+    pidHash = sharedProxyState->peerAddressesUDS[proxyConn->tpRank];
+  }
 
   INFO(NCCL_PROXY, "ProxyCall UDS comm %p rank %d tpRank %d(%lx) reqSize %d respSize %d respFd %p opId %p", comm, rank,
        proxyConn->tpRank, pidHash, reqSize, respSize, respFd, opId);
@@ -1344,7 +1501,7 @@ ncclResult_t ncclProxyCallBlockingUDS(struct ncclComm* comm, struct ncclProxyCon
     goto error;
   }
   memcpy(&hdr.data, reqBuff, reqSize);
-  NCCLCHECKGOTO(ncclIpcSocketSendMsg(&ipcSock, &hdr, sizeof(hdr), reqFdtmp, proxyConn->tpRank, pidHash), res, error);
+  NCCLCHECKGOTO(ncclIpcSocketSendMsg(&ipcSock, &hdr, sizeof(hdr), reqFdtmp, udsRank, pidHash), res, error);
   NCCLCHECKGOTO(ncclIpcSocketRecvMsg(&ipcSock, respBuff, respSize, respFd), res, error);
   NCCLCHECKGOTO(ncclIpcSocketClose(&ipcSock), res, error);
 
@@ -1364,6 +1521,15 @@ error:
 // The request/response is sent out-of-band using ncclIpcSocket for this specific command
 ncclResult_t ncclProxyClientGetFdBlocking(struct ncclComm* comm, int proxyRank, void* handle, ncclIpcFd* convertedFd) {
   ncclResult_t ret = ncclSuccess;
+
+  // The slot already knows the remote UDS endpoint. A TCP control connection
+  // solely for this request would keep the remote service alive past its last Comm.
+  if (comm->proxyState->dynamicPeers) {
+    ncclProxyConnector uds = {};
+    uds.tpRank = comm->peerIds[proxyRank];
+    return ncclProxyCallBlockingUDS(comm, &uds, ncclProxyMsgGetFd, handle,
+                                    sizeof(CUmemGenericAllocationHandle), NULL, 0, NULL, convertedFd);
+  }
 
   // Request the allocation of a UDS fd for the handle
   if (comm->gproxyConn[proxyRank].initialized == false) {
@@ -1427,9 +1593,10 @@ ncclResult_t ncclProxyCallAsync(struct ncclComm* comm, struct ncclProxyConnector
   ncclResult_t ret = ncclSuccess;
   struct ncclProxyState* sharedProxyState = comm->proxyState;
 
-  if (sharedProxyState->peerSocks == NULL) return ncclInternalError;
-
-  sock = sharedProxyState->peerSocks + proxyConn->tpLocalRank;
+  std::unique_lock<std::mutex> rpcLock;
+  if (sharedProxyState->dynamicPeers) rpcLock = std::unique_lock<std::mutex>(sharedProxyState->fabric->rpcMutex);
+  sock = proxyPeerSocket(sharedProxyState, proxyConn->tpLocalRank);
+  if (!sock) return ncclInternalError;
 
   NCCLCHECKGOTO(ncclSocketSend(sock, &type, sizeof(int)), ret, error);
   NCCLCHECKGOTO(ncclSocketSend(sock, &proxyConn->connection, sizeof(void*)), ret, error);
@@ -1456,14 +1623,16 @@ ncclResult_t ncclPollProxyResponse(struct ncclComm* comm, struct ncclProxyConnec
     WARN("Comm %p is in abort state", comm);
     return ncclInternalError;
   }
-  if (sharedProxyState->peerSocks == NULL) return ncclInternalError;
+  std::unique_lock<std::mutex> rpcLock;
+  if (sharedProxyState->dynamicPeers) rpcLock = std::unique_lock<std::mutex>(sharedProxyState->fabric->rpcMutex);
 
   // Check response queue
   int found = 0;
   ncclResult_t res = expectedProxyResponseDequeue(sharedProxyState, opId, respBuff, &found);
   if (found == 0) {
     // Attempt to read in a new response header from the proxy thread
-    struct ncclSocket* sock = sharedProxyState->peerSocks + proxyConn->tpLocalRank;
+    struct ncclSocket* sock = proxyPeerSocket(sharedProxyState, proxyConn->tpLocalRank);
+    if (!sock) return ncclInternalError;
     ncclProxyRpcResponseHeader resp = {0};
     int offset = 0;
     if (ncclSuccess != ncclSocketProgress(NCCL_SOCKET_RECV, sock, &resp, sizeof(resp), &offset)) {
@@ -1535,6 +1704,27 @@ fail:
   goto exit;
 }
 
+// Resolve the sender's service identity in the receiver's namespace. One
+// producer can open multiple connectors and always gets the same queue.
+static ncclProxyFabricPeer* proxyFindProducer(ncclProxyFabric* fabric, int udsRank, uint64_t udsHash) {
+  for (auto* page = fabric->pages.load(std::memory_order_acquire); page; page = page->next) {
+    uint64_t ready = page->ready.load(std::memory_order_acquire);
+    for (int i = 0; i < kProxyPeerPageSize; ++i) {
+      if (!(ready & (1ULL << i))) continue;
+      auto* peer = &page->peers[i];
+      if (peer->endpoint.udsRank == udsRank && peer->endpoint.udsHash == udsHash) return peer;
+    }
+  }
+  return nullptr;
+}
+
+static void proxyInitProducerQueue(struct ncclProxyOpsPool* pool, int slot) {
+  int first = slot * MAX_OPS_PER_PEER;
+  for (int i = first; i < first + MAX_OPS_PER_PEER - 1; ++i) pool->ops[i].next = i + 1;
+  pool->ops[first + MAX_OPS_PER_PEER - 1].next = -1;
+  COMPILER_ATOMIC_STORE(&pool->freeOps[slot], first, std::memory_order_release);
+}
+
 static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
   struct ncclProxyProgressState* state = &proxyState->progressState;
   if (state->opsPool == NULL) {
@@ -1548,16 +1738,16 @@ static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
     char shmPath[sizeof("Local\\nccl-shm-XXXXXX")];
     shmPath[0] = '\0';
 #endif
-    NCCLCHECK(ncclShmOpen(shmPath, sizeof(shmPath), size, (void**)&pool, NULL, proxyState->tpLocalnRanks,
+    // Each producer attaches at most once; reserve an owner reference so later
+    // communicators can open the file until the service closes its own handle.
+    int attachRefs = proxyState->tpLocalnRanks + (proxyState->dynamicPeers ? 1 : 0);
+    NCCLCHECK(ncclShmOpen(shmPath, sizeof(shmPath), size, (void**)&pool, NULL, attachRefs,
                           &state->handle));
     // Init pool
     pool->nextOps = -1;
 
-    for (int r = 0; r < proxyState->tpLocalnRanks; r++) {
-      pool->freeOps[r] = r * MAX_OPS_PER_PEER;
-      for (int i = 0; i < MAX_OPS_PER_PEER - 1; i++)
-        pool->ops[r * MAX_OPS_PER_PEER + i].next = r * MAX_OPS_PER_PEER + i + 1;
-      pool->ops[(r + 1) * MAX_OPS_PER_PEER - 1].next = -1;
+    if (!proxyState->dynamicPeers) {
+      for (int r = 0; r < proxyState->tpLocalnRanks; r++) proxyInitProducerQueue(pool, r);
     }
 
     ncclOsSetMutexCondShared(pool->mutex, pool->cond, &pool->syncObjectsInitialized);
@@ -1593,6 +1783,7 @@ static void proxyOpsFree(struct ncclProxyState* proxyState) {
 }
 
 ncclResult_t ncclProxyShmUnlink(struct ncclComm* comm) {
+  if (comm->proxyState->dynamicPeers) return ncclSuccess;
   struct ncclProxyProgressState* state = &comm->proxyState->progressState;
   if (state->opsPool == NULL) return ncclSuccess;
 
@@ -1613,11 +1804,13 @@ static ncclResult_t proxyConnInit(struct ncclProxyLocalPeer* peer, struct ncclPr
   (*connection)->peerId = peer->id;
   (*connection)->transport = req->transport;
   (*connection)->send = req->send;
-  (*connection)->tpLocalRank = req->tpLocalRank;
+  (*connection)->tpLocalRank = proxyState->dynamicPeers ? -1 : req->tpLocalRank;
   (*connection)->sameProcess = req->sameProcess;
   ncclIntruQueueConstruct(&(*connection)->proxyMemHandleQueue);
-  peer->tpLocalRank = req->tpLocalRank;
-  peer->tpRank = req->tpRank;
+  if (!proxyState->dynamicPeers) {
+    peer->tpLocalRank = req->tpLocalRank;
+    peer->tpRank = req->tpRank;
+  }
 
   resp->connection = *connection;
 
@@ -1627,8 +1820,24 @@ static ncclResult_t proxyConnInit(struct ncclProxyLocalPeer* peer, struct ncclPr
   if ((*connection)->tcomm->proxyProgress) {
     NCCLCHECK(proxyProgressInit(proxyState));
     struct ncclProxyProgressState* state = &proxyState->progressState;
+    if (proxyState->dynamicPeers) {
+      // Only this service thread allocates slots. Reuse the same slot for
+      // every connector from a producer, including attachments via a new Comm.
+      auto* fabric = proxyState->fabric;
+      auto* producer = proxyFindProducer(fabric, req->tpRank, req->udsHash);
+      if (!producer) return ncclInvalidArgument;
+      if (producer->producerSlot < 0) {
+        int slot = fabric->nProducers.load(std::memory_order_relaxed);
+        if (slot >= NCCL_MAX_LOCAL_RANKS) return ncclInvalidUsage;
+        proxyInitProducerQueue(state->opsPool, slot);
+        producer->producerSlot = slot;
+        fabric->nProducers.store(slot + 1, std::memory_order_release);
+      }
+      (*connection)->tpLocalRank = peer->tpLocalRank = producer->producerSlot;
+    }
     memcpy(resp->devShmPath, state->opsPoolShmSuffix, sizeof(resp->devShmPath));
   }
+  resp->producerSlot = (*connection)->tpLocalRank;
   INFO(NCCL_PROXY, "New proxy %s connection %d from local rank %d, transport %d", (*connection)->send ? "send" : "recv",
        id, (*connection)->tpLocalRank, (*connection)->transport);
   COMPILER_ATOMIC_STORE(&(*connection)->state, connInitialized, std::memory_order_release);
@@ -1789,9 +1998,11 @@ static ncclResult_t proxyServiceInitOp(int type, struct ncclProxyLocalPeer* peer
 
   if (type == ncclProxyMsgInit) {
     ncclProxyInitReq* initReq = (ncclProxyInitReq*)asyncOp->reqBuff;
-    if (initReq->transport < 0 || initReq->transport >= NTRANSPORTS || initReq->tpLocalRank < 0 ||
-        initReq->tpLocalRank >= proxyState->tpLocalnRanks || initReq->tpRank < 0 ||
-        initReq->tpRank >= proxyState->tpnRanks) {
+    bool invalidPeer = proxyState->dynamicPeers ?
+      !proxyFindProducer(proxyState->fabric, initReq->tpRank, initReq->udsHash) :
+      (initReq->tpLocalRank < 0 || initReq->tpLocalRank >= proxyState->tpLocalnRanks ||
+       initReq->tpRank < 0 || initReq->tpRank >= proxyState->tpnRanks);
+    if (initReq->transport < 0 || initReq->transport >= NTRANSPORTS || invalidPeer) {
       WARN("[Proxy Service] rejecting Init from localRank %d: transport=%d (max %d) tpLocalRank=%d (max %d) tpRank=%d "
            "(max %d)",
            peer->tpLocalRank, initReq->transport, NTRANSPORTS - 1, initReq->tpLocalRank, proxyState->tpLocalnRanks - 1,
@@ -2189,13 +2400,16 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     /* we have to make sure all following fields in comm have been initialized. */
     proxyState->comm = comm;
     proxyState->memManager = comm->memManager; // Set shared memory manager for proxy allocations
-    proxyState->tpRank = comm->rank;
+    proxyState->tpRank = proxyState->dynamicPeers ? comm->peerIds[comm->rank] : comm->rank;
     proxyState->tpnRanks = comm->nRanks;
-    proxyState->tpLocalnRanks = comm->localRanks;
+    proxyState->tpLocalnRanks = proxyState->dynamicPeers ? NCCL_MAX_LOCAL_RANKS : comm->localRanks;
     proxyState->cudaDev = comm->cudaDev;
     proxyState->abortFlag = comm->abortFlag;
     proxyState->p2pnChannels = comm->p2pnChannels;
-    proxyState->p2pChunkSize = comm->p2pChunkSize;
+    // The slot can outlive its first communicator. Each shared NET page must
+    // admit the maximum SIMPLE step, even if its first user was a small DP group.
+    proxyState->p2pChunkSize = proxyState->dynamicPeers ? comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS
+                                                       : comm->p2pChunkSize;
     proxyState->nChannels = comm->nChannels;
     proxyState->allocP2pNetLLBuffers = comm->allocP2pNetLLBuffers;
     proxyState->dmaBufSupport = comm->dmaBufSupport;
@@ -2218,6 +2432,21 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
+static ncclResult_t proxyCloseClient(ncclSocket* sock, ncclProxyOps* ops, void** mems, int nMems) {
+  ncclSocketDescriptor fd;
+  NCCLCHECK(ncclSocketGetFd(sock, &fd));
+  if (ops->pool) NCCLCHECK(ncclShmClose(ops->handle));
+  for (int p = 0; p < nMems; ++p) {
+    if (mems[p] && !ncclCuMemEnable()) CUDACHECK(cudaIpcCloseMemHandle(mems[p]));
+  }
+  if (fd != NCCL_INVALID_SOCKET) {
+    int type = ncclProxyMsgClose;
+    (void)ncclSocketSend(sock, &type, sizeof(type));
+    NCCLCHECK(ncclSocketClose(sock));
+  }
+  return ncclSuccess;
+}
+
 ncclResult_t ncclProxyStop(struct ncclComm* comm) {
   if (comm->proxyState) {
     struct ncclProxyState* sharedProxyState = comm->proxyState;
@@ -2233,32 +2462,32 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
         // We need to send a ncclProxyMsgStop message to our own proxy
         struct ncclSocket sock;
         int type = ncclProxyMsgStop;
-        NCCLCHECK(ncclSocketInit(&sock, sharedProxyState->peerAddresses + comm->topParentRanks[comm->rank],
-                                 comm->sharedRes->magic, ncclSocketTypeProxy, comm->abortFlag));
+        // Last releaser may have a completely different rank layout than the owner.
+        const auto* self = sharedProxyState->dynamicPeers ? sharedProxyState->fabric->get(sharedProxyState->tpRank)
+                                                         : nullptr;
+        if (sharedProxyState->dynamicPeers && !self) return ncclInternalError;
+        const auto* addr = self ? &self->endpoint.addr : sharedProxyState->peerAddresses + comm->topParentRanks[comm->rank];
+        uint64_t magic = self ? self->endpoint.magic : comm->sharedRes->magic;
+        NCCLCHECK(ncclSocketInit(&sock, addr, magic, ncclSocketTypeProxy, comm->abortFlag));
         if (ncclSocketConnect(&sock) == ncclSuccess) {
           (void)ncclSocketSend(&sock, &type, sizeof(int));
         }
         (void)ncclSocketClose(&sock);
       }
 
-      if (sharedProxyState->peerSocks) {
-        int peerArraySize = sharedProxyState->peerArraySize;
-        for (int i = 0; i < peerArraySize; i++) {
-          ncclSocketDescriptor fd;
-          NCCLCHECK(ncclSocketGetFd(sharedProxyState->peerSocks + i, &fd));
-          if (fd != NCCL_INVALID_SOCKET) {
-            if (sharedProxyState->proxyOps[i].pool) {
-              NCCLCHECK(ncclShmClose(sharedProxyState->proxyOps[i].handle));
-            }
-            if (sharedProxyState->sharedDevMems[i]) {
-              if (!ncclCuMemEnable()) {
-                CUDACHECK(cudaIpcCloseMemHandle(sharedProxyState->sharedDevMems[i]));
-              }
-            }
-            int type = ncclProxyMsgClose;
-            (void)ncclSocketSend(sharedProxyState->peerSocks + i, &type, sizeof(int));
-            NCCLCHECK(ncclSocketClose(sharedProxyState->peerSocks + i));
+      if (sharedProxyState->dynamicPeers) {
+        for (auto* page = sharedProxyState->fabric->pages.load(); page; page = page->next) {
+          uint64_t ready = page->ready.load();
+          for (int i = 0; i < kProxyPeerPageSize; ++i) {
+            if (!(ready & (1ULL << i))) continue;
+            auto& client = page->peers[i];
+            NCCLCHECK(proxyCloseClient(&client.sock, &client.ops, client.sharedDevMems, kProxyMemPages));
           }
+        }
+      } else if (sharedProxyState->peerSocks) {
+        for (int i = 0; i < sharedProxyState->peerArraySize; ++i) {
+          NCCLCHECK(proxyCloseClient(sharedProxyState->peerSocks + i, sharedProxyState->proxyOps + i,
+                                     sharedProxyState->sharedDevMems + i, 1));
         }
       }
       // Now we notify proxy service and UDS thread to exit.
@@ -2282,6 +2511,7 @@ ncclResult_t ncclProxyDestroy(struct ncclComm* comm) {
     free(sharedProxyState->peerSocks);
     free(sharedProxyState->proxyOps);
     free(sharedProxyState->sharedDevMems);
+    delete sharedProxyState->fabric;
     expectedProxyResponseFree(sharedProxyState);
     delete sharedProxyState;
   }

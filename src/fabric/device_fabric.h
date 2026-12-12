@@ -32,16 +32,18 @@ struct ncclPhysPeerKey {
 int ncclFabricShareEnabled();
 int ncclFabricMaxSlots();
 
-// Reserve an exclusive attachment ticket on an eligible DeviceFabric slot on
-// this context before AllGather1. Returns 0 when no eligible slot should bind.
-uint64_t ncclDeviceFabricTryReserveTicket(struct ncclComm* comm);
+// Offer a slot and its service endpoint through the existing AllGather1.
+void ncclDeviceFabricOffer(struct ncclComm* comm, struct ncclPeerInfo* info);
+void ncclDeviceFabricDestroyRegistry(struct ncclCudaContext* ctx);
+ncclResult_t ncclFabricChannelPeers(struct ncclComm* comm, int channelId, struct ncclChannelPeer** host,
+                                    struct ncclDevChannelPeer** device, cudaStream_t stream);
+void ncclFabricFreePeerPages(struct ncclComm* comm);
 
 // Release a reserved ticket if init fails before AllGather1 completes.
 void ncclDeviceFabricReleaseTicket(struct ncclComm* comm);
 
-// After AllGather1, attach an independent communicator to the reserved
-// DeviceFabric slot if and only if all ranks unanimously advertised the same
-// fabricCandidateId and all physical peers exist in the fabric table.
+// All ranks must agree on the slot and allocation policy, not on a founding communicator.
+// Each context can join an existing slot or start its own service for this slot.
 ncclResult_t ncclDeviceFabricTryBindIndependent(struct ncclComm* comm, bool cuMemHostEnabled);
 
 // Propagate boundFabric reference to a splitShare child communicator.
@@ -59,10 +61,6 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
                                      std::vector<int>* outSlotMap);
 void ncclDeviceFabricRegisterNvlsClique(struct ncclComm* comm, struct ncclNvlsSharedRes* nvlsRes);
 void ncclDeviceFabricUnregisterNvlsClique(struct ncclComm* comm, struct ncclNvlsSharedRes* nvlsRes);
-
-bool ncclDeviceFabricGetNvlsTuning(struct ncclComm* comm, int* outMaxChannels,
-                                   int* outChunkSize, int* outTreeMaxChunkSize);
-int ncclDeviceFabricMaxNvlsChannels(struct ncclComm* comm);
 
 // Retire the matching DeviceFabric slot from accepting future attachments when
 // an attached communicator aborts. Does not trigger asymmetric collective

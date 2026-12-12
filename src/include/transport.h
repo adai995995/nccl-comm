@@ -41,6 +41,14 @@ int64_t ncclParamMultiSegmentRegister();
 extern int64_t ncclParamNvlsEnable();
 int ncclPatEnable(struct ncclComm* comm);
 
+// This describes a particular service instance, not a rank in the new communicator.
+struct ncclFabricEndpoint {
+  union ncclSocketAddress addr;
+  uint64_t udsHash;
+  uint64_t magic;
+  int udsRank;
+};
+
 // ncclPeerInfo is exchanged before NCCL version validation.
 // Preserve its wire ABI by appending new fields.
 struct ncclPeerInfo {
@@ -79,7 +87,9 @@ struct ncclPeerInfo {
   bool topoCacheWarm; // True once this process retains any node/fragment snapshot.
   uint64_t rawHostHash;
   uint64_t rawPidHash;
-  uint64_t fabricCandidateId;
+  uint64_t fabricCandidateId; // one-based slot, zero when sharing is unavailable
+  struct ncclFabricEndpoint fabricEndpoint;
+  int fabricCuMemHost; // -1 for a fresh slot
 };
 
 #define CONNECT_SIZE 256

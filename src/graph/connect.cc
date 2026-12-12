@@ -407,10 +407,10 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   int symkNTreeChannels;
   int symkNTreeSearchChannels;
   int minHeadNum = INT_MAX;
-  int shared = (parent && ncclNvlsTransportEnabled(parent) && parent->shareResources) || comm->fabricBound;
-  int maxSharedNvlsChannels = (parent && ncclNvlsTransportEnabled(parent) && parent->shareResources) ?
-                                parent->nvlsResources->nChannels :
-                                ncclDeviceFabricMaxNvlsChannels(comm);
+  // Only an explicit parent constrains NVLS tuning. Independently created
+  // communicators compute their own layout before looking up compatible cliques.
+  bool shared = parent && ncclNvlsTransportEnabled(parent) && parent->shareResources;
+  int maxSharedNvlsChannels = shared ? parent->nvlsResources->nChannels : 0;
   NCCLCHECK(ncclCalloc(&ringRecv, nNodes * MAXCHANNELS));
   NCCLCHECKGOTO(ncclCalloc(&ringSend, nNodes * MAXCHANNELS), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&ringPrev, nranks * MAXCHANNELS), ret, fail);
@@ -524,7 +524,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
 
   // Honor NCCL_MIN_NRINGS/NCCL_MAX_NRINGS.
   // We permit combining max, then min, to only use the first channels, then duplicate them.
-  if (comm->sharedRes->owner != comm) {
+  if (!comm->sharedRes->dynamicPeers && comm->sharedRes->owner != comm) {
     /* child comm #channels cannot exceed top parent #channels. */
     nChannels = comm->nChannels =
       std::min(std::min(std::min(ncclMaxNchannels(), nChannels), comm->config.maxCTAs), comm->sharedRes->tpNChannels);
@@ -550,7 +550,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   }
   NCCLCHECKGOTO(connectNvls(comm, nvlsHeads, minHeadNum), ret, fail);
 #endif
-  if (shared && comm->nChannels > comm->sharedRes->tpNChannels) {
+  if (shared && !comm->sharedRes->dynamicPeers && comm->nChannels > comm->sharedRes->tpNChannels) {
     nChannels = comm->nChannels = comm->sharedRes->tpNChannels;
     symkNRingChannels = std::min(symkNRingChannels, nChannels);
     symkNTreeChannels = std::min(symkNTreeChannels, nChannels);
