@@ -539,17 +539,14 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   // Try to create a CUDA object right away. If there is something wrong with
   // the device we're on (failure cause #1) , better know it early.
   CUDACHECK(cudaGetDevice(&comm->cudaDev));
-  NCCLCHECK(ncclDeviceFactsGet(comm->cudaDev, &comm->deviceFacts));
+  NCCLCHECK(ncclCudaContextTrack(&comm->context, comm->config.launchOrderImplicit, comm->commHash,
+                                 comm->cudaDev, kernelTime));
+  comm->deviceFacts = comm->context->facts;
   comm->compCap = comm->deviceFacts->compCap;
   comm->cudaArch = comm->deviceFacts->cudaArch;
   comm->maxSharedMemOptin = comm->deviceFacts->maxSharedMemOptin;
   comm->busId = comm->deviceFacts->busId;
   comm->nvmlDev = comm->deviceFacts->nvmlDev;
-  uint64_t kernelStart = clockNano();
-  ncclResult_t contextResult = ncclCudaContextTrack(&comm->context, comm->config.launchOrderImplicit, comm->commHash,
-                                                   comm->deviceFacts);
-  *kernelTime = clockNano() - kernelStart;
-  NCCLCHECK(contextResult);
 
   if (parent == NULL || !parent->shareResources) {
     struct ncclSharedResources* sharedRes;

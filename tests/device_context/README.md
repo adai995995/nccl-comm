@@ -12,7 +12,7 @@ g++ -std=c++17 -DNCCL_OS_LINUX \
   -Ibuild/include -Isrc -Isrc/include -Isrc/include/plugin \
   -I/usr/local/cuda/include -I/usr/local/cuda/include/cccl \
   tests/device_context/env_lifecycle.cc build/lib/libnccl_static.a \
-  -Wl,--wrap=cudaEventCreateWithFlags,--wrap=cudaFuncGetAttributes,--wrap=cudaFuncSetAttribute \
+  -Wl,--wrap=cudaDeviceGetAttribute,--wrap=cudaEventCreateWithFlags,--wrap=cudaFuncGetAttributes,--wrap=cudaFuncSetAttribute \
   -L/usr/local/cuda/lib64 \
   -lcudart_static -ldl -lpthread -lrt -o build/test/device_context/env_lifecycle
 g++ -std=c++17 -DNCCL_OS_LINUX \
@@ -47,13 +47,13 @@ Match their CUDA runtime linkage to the NCCL build if changing that setting.
 The driver stub directory is used only at link time; execution uses the installed
 NVIDIA driver, so do not add the stub directory to `LD_LIBRARY_PATH`.
 
-The lifecycle test injects a CUDA event creation failure after stream creation,
-then checks retry, concurrent first initialization, per-context kernel tables,
-and last-reference teardown/recreation. An expected CUDA allocation warning is
-printed by this deliberate failure.
+The lifecycle test injects failures during device discovery and after stream
+creation. Both CUDA warnings are expected. It checks retry, concurrent first
+initialization, per-context kernel tables and last-reference teardown.
 
-With the default stack policy, each new ContextEnv queries one compatible
-device kernel to warm the CUDA module. The lifecycle test counts CUDA calls
+Each new ContextEnv warms the CUDA module before acquiring DeviceFacts.
+The lifecycle test checks the order at the first shared-memory capability
+probe. With the default stack policy, it counts CUDA calls
 to verify concurrent users share the query, first use still configures that
 kernel, and a failed warmup leaves the cache empty for retry. Setting
 `NCCL_SET_STACK_SIZE=1` retains the full kernel scan. Use the process test

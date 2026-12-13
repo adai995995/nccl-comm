@@ -25,7 +25,7 @@ struct ncclControlSlabPool;
 
 // Get a ncclCudaContext to track the currently active CUDA context.
 ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderImplicit, uint64_t commHash,
-                                  const struct ncclDeviceFacts* facts);
+                                  int cudaDev, uint64_t* kernelTime = nullptr);
 // Lookup the tracked ncclCudaContext for the calling thread's current CUcontext (or nullptr if none).
 struct ncclCudaContext* ncclCudaContextCurrent();
 // Drop reference.
@@ -141,6 +141,7 @@ struct ncclCudaContext {
   struct ncclCudaContext* next;
   CUcontext hcontext;
   int refCount;
+  int cudaDev; // Immutable registry metadata, valid even before facts are available.
   // ContextEnv: the current CUDA context remains owned by the caller/runtime.
   const struct ncclDeviceFacts* facts;
   enum InitState { Initializing, Ready, Failed } initState;

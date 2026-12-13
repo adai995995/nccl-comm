@@ -27,6 +27,19 @@ extern "C" cudaError_t __wrap_cudaFuncGetAttributes(cudaFuncAttributes* attr, co
   return __real_cudaFuncGetAttributes(attr, fn);
 }
 
+// This attribute is queried by probeDeviceFacts before NVML discovery.
+static std::atomic<int> probes{0};
+static std::atomic<bool> failProbe{false};
+extern "C" cudaError_t __real_cudaDeviceGetAttribute(int*, cudaDeviceAttr, int);
+extern "C" cudaError_t __wrap_cudaDeviceGetAttribute(int* value, cudaDeviceAttr attr, int dev) {
+  if (attr == cudaDevAttrMaxSharedMemoryPerBlockOptin) {
+    CHECK(queries > 0);
+    ++probes;
+    if (failProbe.exchange(false)) return cudaErrorInvalidDevice;
+  }
+  return __real_cudaDeviceGetAttribute(value, attr, dev);
+}
+
 extern "C" cudaError_t __real_cudaFuncSetAttribute(const void*, cudaFuncAttribute, int);
 extern "C" cudaError_t __wrap_cudaFuncSetAttribute(const void* fn, cudaFuncAttribute key, int value) {
   cudaError_t err = __real_cudaFuncSetAttribute(fn, key, value);
@@ -37,15 +50,11 @@ extern "C" cudaError_t __wrap_cudaFuncSetAttribute(const void* fn, cudaFuncAttri
 int main() {
   CHECK(cudaSetDevice(0) == cudaSuccess);
   CHECK(cudaFree(nullptr) == cudaSuccess);
-  const ncclDeviceFacts *facts, *again;
-  CHECK(ncclDeviceFactsGet(0, &facts) == ncclSuccess);
-  CHECK(ncclDeviceFactsGet(0, &again) == ncclSuccess && facts == again);
-
-  // Fail after a stream was created: no failed object may escape as Ready.
+  // Failure before facts are published must release the registry entry.
   ncclCudaContext* failed = nullptr;
-  failEvent = true;
-  CHECK(ncclCudaContextTrack(&failed, 0, 1, facts) != ncclSuccess);
-  CHECK(failed == nullptr && !failEvent.load());
+  failProbe = true;
+  CHECK(ncclCudaContextTrack(&failed, 0, 1, 0) != ncclSuccess);
+  CHECK(failed == nullptr && !failProbe && queries == 1 && probes == 1);
 
   // A cold concurrent acquire must publish a single fully initialized object.
   queries = 0;
@@ -53,24 +62,29 @@ int main() {
   std::atomic<int> arrived{0};
   std::atomic<bool> release{false};
   ncclCudaContext* contexts[n] = {};
+  uint64_t timings[n] = {};
   std::vector<std::thread> threads;
   for (int i = 0; i < n; ++i) threads.emplace_back([&, i] {
     CHECK(cudaSetDevice(0) == cudaSuccess);
     CHECK(cudaFree(nullptr) == cudaSuccess);
-    const ncclDeviceFacts* local;
-    CHECK(ncclDeviceFactsGet(0, &local) == ncclSuccess && local == facts);
-    CHECK(ncclCudaContextTrack(&contexts[i], 0, i + 2, local) == ncclSuccess);
+    CHECK(ncclCudaContextTrack(&contexts[i], 0, i + 2, 0, &timings[i]) == ncclSuccess);
     arrived.fetch_add(1);
     while (!release.load()) std::this_thread::yield();
     ncclCudaContextDrop(contexts[i]);
   });
   while (arrived.load() != n) std::this_thread::yield();
+  CHECK(probes == 2);
+  const ncclDeviceFacts* facts;
+  CHECK(ncclDeviceFactsGet(0, &facts) == ncclSuccess && probes == 2);
+  int owners = 0;
   for (int i = 0; i < n; ++i) {
+    if (timings[i]) ++owners;
+    CHECK(contexts[i]->facts == facts);
     CHECK(contexts[i] == contexts[0]);
     CHECK(contexts[i]->initState == ncclCudaContext::Ready);
     CHECK(contexts[i]->kernels.symMaxThreads != nullptr);
   }
-  CHECK(contexts[0]->refCount == n);
+  CHECK(contexts[0]->refCount == n && owners == 1);
 
   // All eight callers share one warmup. The warmed function still needs
   // configuration on first use, and the second caller must hit the cache.
@@ -87,10 +101,9 @@ int main() {
   CHECK(cudaGetDeviceCount(&deviceCount) == cudaSuccess && deviceCount >= 2);
   CHECK(cudaSetDevice(1) == cudaSuccess);
   CHECK(cudaFree(nullptr) == cudaSuccess);
-  const ncclDeviceFacts* otherFacts;
   ncclCudaContext* other;
-  CHECK(ncclDeviceFactsGet(1, &otherFacts) == ncclSuccess && otherFacts != facts);
-  CHECK(ncclCudaContextTrack(&other, 0, 20, otherFacts) == ncclSuccess);
+  CHECK(ncclCudaContextTrack(&other, 0, 20, 1) == ncclSuccess);
+  CHECK(other->facts && other->facts != facts && other->facts->cudaDev == 1 && probes == 3);
   CHECK(other != contexts[0]);
   CHECK(other->kernels.symMaxThreads != contexts[0]->kernels.symMaxThreads);
   CHECK(queries == 3 && other->kernels.configuredFnCount == 0);
@@ -102,12 +115,19 @@ int main() {
   CHECK(cudaSetDevice(0) == cudaSuccess);
   ncclCudaContext* recreated;
   failQuery = true; // A failed warmup must leave first use free to retry.
-  CHECK(ncclCudaContextTrack(&recreated, 0, 21, facts) == ncclSuccess);
+  CHECK(ncclCudaContextTrack(&recreated, 0, 21, 0) == ncclSuccess);
   CHECK(recreated->initState == ncclCudaContext::Ready && recreated->refCount == 1);
   CHECK(recreated->facts == facts);
   CHECK(!failQuery && queries == 4 && recreated->kernels.configuredFnCount == 0);
   CHECK(ncclEnsureKernelConfigured(recreated, fn) == ncclSuccess);
   CHECK(queries == 5 && configurations == 2);
   ncclCudaContextDrop(recreated);
-  puts("PASS: failure cleanup, concurrent warmup, first use, cache reuse, context isolation, release/recreate");
+  // Failure after stream creation must also allow another acquire.
+  failEvent = true;
+  CHECK(ncclCudaContextTrack(&failed, 0, 22, 0) != ncclSuccess);
+  CHECK(failed == nullptr && !failEvent);
+  CHECK(ncclCudaContextTrack(&recreated, 0, 23, 0) == ncclSuccess);
+  CHECK(recreated->facts == facts && probes == 3 && queries == 7);
+  ncclCudaContextDrop(recreated);
+  puts("PASS: warmup before discovery, failure cleanup, concurrent warmup, first use, cache reuse, context isolation, release/recreate");
 }

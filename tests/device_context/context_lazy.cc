@@ -11,20 +11,20 @@
 int main() {
   CHECK(cudaSetDevice(0) == cudaSuccess);
   CHECK(cudaFree(nullptr) == cudaSuccess);
-  const ncclDeviceFacts* facts;
-  CHECK(ncclDeviceFactsGet(0, &facts) == ncclSuccess);
   CUcontext original = nullptr;
   CHECK(cuCtxGetCurrent(&original) == CUDA_SUCCESS && original != nullptr);
   ncclCudaContext* first = nullptr;
-  CHECK(ncclCudaContextTrack(&first, 0, 1, facts) == ncclSuccess);
+  CHECK(ncclCudaContextTrack(&first, 0, 1, 0) == ncclSuccess);
   CHECK(first->hcontext == original);
+  const ncclDeviceFacts* facts = first->facts;
+  CHECK(facts && facts->cudaDev == 0);
 
   // Detach the thread without destroying its application's primary context.
   CHECK(cuCtxSetCurrent(nullptr) == CUDA_SUCCESS);
   CUcontext detached = original;
   CHECK(cuCtxGetCurrent(&detached) == CUDA_SUCCESS && detached == nullptr);
   ncclCudaContext* second = nullptr;
-  CHECK(ncclCudaContextTrack(&second, 0, 2, facts) == ncclSuccess);
+  CHECK(ncclCudaContextTrack(&second, 0, 2, 0) == ncclSuccess);
   CUcontext restored = nullptr;
   CHECK(cuCtxGetCurrent(&restored) == CUDA_SUCCESS && restored == original);
   CHECK(second == first && second->refCount == 2);
@@ -36,7 +36,7 @@ int main() {
   CHECK(cuCtxSetCurrent(nullptr) == CUDA_SUCCESS);
   CHECK(cuCtxGetCurrent(&detached) == CUDA_SUCCESS && detached == nullptr);
   ncclCudaContext* recreated = nullptr;
-  CHECK(ncclCudaContextTrack(&recreated, 0, 3, facts) == ncclSuccess);
+  CHECK(ncclCudaContextTrack(&recreated, 0, 3, 0) == ncclSuccess);
   CHECK(recreated->hcontext == original && recreated->facts == facts);
   CHECK(recreated->initState == ncclCudaContext::Ready && recreated->refCount == 1);
   ncclCudaContextDrop(recreated);

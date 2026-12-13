@@ -66,6 +66,20 @@ static void recordConfiguredFnLocked(struct ncclKernelInfo* info, void* fn) {
   }
 }
 
+// The ContextEnv owner calls this before device discovery. Only read entries
+// that the process-wide driver compatibility pass below can never invalidate.
+// A lookup loads the module but does not configure the selected function.
+void ncclWarmupKernelModule() {
+  for (int k = 0; k < ncclDevKernelCount; ++k) {
+    if (ncclDevKernelRequirements[k] != 0) continue;
+    void* fn = ncclDevKernelList[k];
+    if (fn == nullptr) continue;
+    cudaFuncAttributes attr = {};
+    CUDACHECKIGNORE(cudaFuncGetAttributes(&attr, fn));
+    break;
+  }
+}
+
 // Configure the current context and save device-dependent results in ContextEnv.
 ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelInfo* info) {
   ncclResult_t result = ncclSuccess;
@@ -121,18 +135,6 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
       WARN("cudaArch %d dynamic smem %d exceeds device maxSharedMem %d", cudaArch, ncclShmemDynamicSize(cudaArch),
            maxSharedMem);
       return ncclSystemError;
-    }
-
-    // Pay the first CUDA module lookup once per ContextEnv. Pick a kernel
-    // without a minimum driver requirement, including in filtered builds.
-    // This is best effort. Leave the configuration cache empty so first use
-    // still sets the selected kernel's shared memory attributes.
-    for (int k = 0; k < ncclDevKernelCount; ++k) {
-      void* fn = ncclDevKernelList[k];
-      if (fn == nullptr || ncclDevKernelRequirements[k] != 0) continue;
-      cudaFuncAttributes attr = {};
-      CUDACHECKIGNORE(cudaFuncGetAttributes(&attr, fn));
-      break;
     }
     return ncclSuccess;
   }

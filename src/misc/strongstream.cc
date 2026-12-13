@@ -37,13 +37,22 @@ static std::mutex cxtListMutex;
 
 int64_t ncclParamSetStackSize();
 
-static ncclResult_t contextEnvInit(ncclCudaContext* cxt) {
+static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
+  // Only the registry's initializing thread runs this sequence. Keep device
+  // discovery (including NVML startup) out of the kernel timing bucket.
+  uint64_t start = clockNano();
+  ncclWarmupKernelModule();
+  uint64_t warmupTime = clockNano() - start;
+  NCCLCHECK(ncclDeviceFactsGet(cxt->cudaDev, &cxt->facts));
+
+  start = clockNano();
   NCCLCHECK(ncclInitKernelsForDevice(cxt->facts, &cxt->kernels));
   if (cxt->kernels.maxStackBytes > 0 && ncclParamSetStackSize() == 1) {
     CUDACHECKIGNORE(cudaDeviceSetLimit(cudaLimitStackSize, cxt->kernels.maxStackBytes));
   }
+  if (kernelTime) *kernelTime = warmupTime + (clockNano() - start);
   NCCLCHECK(ncclStrongStreamConstruct(&cxt->launchOrder));
-  INFO(NCCL_INIT, "ContextEnv: initialized context %p cudaDev %d", cxt->hcontext, cxt->facts->cudaDev);
+  INFO(NCCL_INIT, "ContextEnv: initialized context %p cudaDev %d", cxt->hcontext, cxt->cudaDev);
   return ncclSuccess;
 }
 
@@ -52,8 +61,10 @@ static int launchOrderImplicitEffective(int launchOrderImplicit) {
 }
 
 ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderImplicit, uint64_t commHash,
-                                  const ncclDeviceFacts* facts) {
+                                  int cudaDev, uint64_t* kernelTime) {
   *out = nullptr;
+  if (kernelTime) *kernelTime = 0;
+  NCCLCHECK(ncclCudaLibraryInit());
   CUcontext hcontext = nullptr;
   CUCHECK(cuCtxGetCurrent(&hcontext));
   if (hcontext == nullptr) {
@@ -73,7 +84,7 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
       NEW_NOTHROW(p, ncclCudaContext);
       p->refCount = 1;
       p->hcontext = hcontext;
-      p->facts = facts;
+      p->cudaDev = cudaDev;
       p->initState = ncclCudaContext::Initializing;
       p->launchOrderImplicitEverEnabled = launchOrderImplicitEnabled;
       p->launchOrderImplicitEverDisabled = !launchOrderImplicitEnabled;
@@ -83,7 +94,7 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
       break;
     }
     if (p->hcontext == hcontext) {
-      if (p->facts != facts) return ncclInvalidUsage;
+      if (p->cudaDev != cudaDev) return ncclInvalidUsage;
       if (launchOrderImplicitEnabled ? p->launchOrderImplicitEverDisabled : p->launchOrderImplicitEverEnabled) {
         INFO(NCCL_INIT,
              "commHash 0x%lx uses config launchOrderImplicit=%d after this CUDA context used the opposite value. "
@@ -103,7 +114,7 @@ ncclResult_t ncclCudaContextTrack(struct ncclCudaContext** out, int launchOrderI
   // CUDA initialization. Independent contexts can initialize concurrently.
   ncclResult_t result;
   if (initialize) {
-    result = contextEnvInit(p);
+    result = contextEnvInit(p, kernelTime);
     {
       std::lock_guard<std::mutex> initLock(p->initMutex);
       p->initResult = result;
@@ -132,12 +143,17 @@ struct ncclCudaContext* ncclCudaContextCurrent() {
   }
   std::lock_guard<std::mutex> lock(cxtListMutex);
   for (struct ncclCudaContext* p = cxtListHead; p != nullptr; p = p->next) {
-    if (hcontext != nullptr && p->hcontext == hcontext) return p;
+    if (hcontext != nullptr && p->hcontext == hcontext) {
+      std::lock_guard<std::mutex> initLock(p->initMutex);
+      return p->initState == ncclCudaContext::Ready ? p : nullptr;
+    }
   }
   if (cudaDev < 0) (void)cudaGetDevice(&cudaDev);
   if (cudaDev >= 0) {
     for (struct ncclCudaContext* p = cxtListHead; p != nullptr; p = p->next) {
-      if (p->facts != nullptr && p->facts->cudaDev == cudaDev) return p;
+      if (p->cudaDev != cudaDev) continue;
+      std::lock_guard<std::mutex> initLock(p->initMutex);
+      if (p->initState == ncclCudaContext::Ready) return p;
     }
   }
   return nullptr;
@@ -167,7 +183,7 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     free(cxt->kernels.genMaxDynamicSmem);
     free(cxt->kernels.symConfigured);
     free(cxt->kernels.genConfigured);
-    INFO(NCCL_INIT, "ContextEnv: released context %p cudaDev %d", cxt->hcontext, cxt->facts->cudaDev);
+    INFO(NCCL_INIT, "ContextEnv: released context %p cudaDev %d", cxt->hcontext, cxt->cudaDev);
     delete cxt;
   }
 }
