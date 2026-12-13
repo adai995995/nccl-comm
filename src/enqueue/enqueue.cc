@@ -115,14 +115,24 @@ ncclResult_t ncclInitKernelsForDevice(const ncclDeviceFacts* facts, ncclKernelIn
     }
   });
 
-  // Unless NCCL_SET_STACK_SIZE=1 explicitly requests scanning all kernels upfront for maxStackBytes,
-  // defer per-kernel cudaFuncGetAttributes / cudaFuncSetAttribute until the kernel is first used.
-  // This avoids loading ~200+ MiB of unused fatbin modules and saves ~350-450 ms during first comm init.
+  // Only the explicit stack-size override needs the maximum across all kernels.
   if (ncclParamSetStackSize() != 1) {
     if (ncclShmemDynamicSize(cudaArch) > maxSharedMem) {
       WARN("cudaArch %d dynamic smem %d exceeds device maxSharedMem %d", cudaArch, ncclShmemDynamicSize(cudaArch),
            maxSharedMem);
       return ncclSystemError;
+    }
+
+    // Pay the first CUDA module lookup once per ContextEnv. Pick a kernel
+    // without a minimum driver requirement, including in filtered builds.
+    // This is best effort. Leave the configuration cache empty so first use
+    // still sets the selected kernel's shared memory attributes.
+    for (int k = 0; k < ncclDevKernelCount; ++k) {
+      void* fn = ncclDevKernelList[k];
+      if (fn == nullptr || ncclDevKernelRequirements[k] != 0) continue;
+      cudaFuncAttributes attr = {};
+      CUDACHECKIGNORE(cudaFuncGetAttributes(&attr, fn));
+      break;
     }
     return ncclSuccess;
   }

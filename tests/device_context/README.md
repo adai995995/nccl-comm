@@ -12,7 +12,8 @@ g++ -std=c++17 -DNCCL_OS_LINUX \
   -Ibuild/include -Isrc -Isrc/include -Isrc/include/plugin \
   -I/usr/local/cuda/include -I/usr/local/cuda/include/cccl \
   tests/device_context/env_lifecycle.cc build/lib/libnccl_static.a \
-  -Wl,--wrap=cudaEventCreateWithFlags -L/usr/local/cuda/lib64 \
+  -Wl,--wrap=cudaEventCreateWithFlags,--wrap=cudaFuncGetAttributes,--wrap=cudaFuncSetAttribute \
+  -L/usr/local/cuda/lib64 \
   -lcudart_static -ldl -lpthread -lrt -o build/test/device_context/env_lifecycle
 g++ -std=c++17 -DNCCL_OS_LINUX \
   -Ibuild/include -Isrc -Isrc/include -Isrc/include/plugin \
@@ -32,7 +33,7 @@ g++ -std=c++17 -DNCCL_OS_LINUX \
   tests/device_context/fabric_correctness.cc build/lib/libnccl_static.a \
   -L/usr/local/cuda/lib64 -L/usr/local/cuda/lib64/stubs \
   -lcuda -lcudart_static -ldl -lpthread -lrt -o build/test/device_context/fabric_correctness
-NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/env_lifecycle
+NCCL_SET_STACK_SIZE=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/env_lifecycle
 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/context_lazy
 python3 tests/device_context/run_multi.py build/test/device_context/multi_comm 8
 python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 4k
@@ -50,6 +51,13 @@ The lifecycle test injects a CUDA event creation failure after stream creation,
 then checks retry, concurrent first initialization, per-context kernel tables,
 and last-reference teardown/recreation. An expected CUDA allocation warning is
 printed by this deliberate failure.
+
+With the default stack policy, each new ContextEnv queries one compatible
+device kernel to warm the CUDA module. The lifecycle test counts CUDA calls
+to verify concurrent users share the query, first use still configures that
+kernel, and a failed warmup leaves the cache empty for retry. Setting
+`NCCL_SET_STACK_SIZE=1` retains the full kernel scan. Use the process test
+to exercise that policy.
 
 The current-context test first acquires an existing CUDA context, explicitly
 unbinds it from the calling thread, and checks that ContextEnv restores the same
