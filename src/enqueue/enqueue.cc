@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "enqueue.h"
+#include "fabric/ownership.h"
 #include "argcheck.h"
 #include "coll_net.h"
 #include "gdrwrap.h"
@@ -2941,6 +2942,7 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
       uint8_t base = ncclP2pChannelBaseForRound(comm, round);
       for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
         int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, c);
+        ncclFabricUse(comm, channelId, peer, isSendNotRecv, 1);
         if (isSendNotRecv) {
           if (comm->channels[channelId].peers[peer]->send[1].hasSeen == 0) {
             // P2P uses only 1 connector

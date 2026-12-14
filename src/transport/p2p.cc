@@ -551,6 +551,9 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   } else {
     NCCLCHECK(ncclProxyCallBlocking(comm, &send->proxyConn, ncclProxyMsgSetup, &req, sizeof(struct ncclP2pRequest),
                                     &info->p2pBuff, sizeof(struct ncclP2pBuff)));
+    INFO(NCCL_ALLOC, "P2P_LINK connector=%p proxyConn=%p dir=send ownerBase=%p bytes=%zu slice=%d",
+         send, send->proxyConn.connection, info->p2pBuff.directPtr, info->p2pBuff.size,
+         info->p2pBuff.headerIndex);
     NCCLCHECK(p2pMap(comm, &send->proxyConn, myInfo, comm->peerInfo + info->rank, &info->p2pBuff,
                      (void**)&resources->sendDevMem, &resources->sendMemIpc));
     if (info->p2pBuff.headerIndex) resources->sendDevMem += info->p2pBuff.headerIndex - 1;
@@ -621,6 +624,9 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   NCCLCHECK(ncclProxyCallBlocking(comm, &recv->proxyConn, ncclProxyMsgSetup, &req, sizeof(struct ncclP2pRequest),
                                   &info->p2pBuff, sizeof(struct ncclP2pBuff)));
 
+  INFO(NCCL_ALLOC, "P2P_LINK connector=%p proxyConn=%p dir=recv ownerBase=%p bytes=%zu slice=%d",
+       recv, recv->proxyConn.connection, info->p2pBuff.directPtr, info->p2pBuff.size,
+       info->p2pBuff.headerIndex);
   NCCLCHECK(p2pMap(comm, &recv->proxyConn, myInfo, comm->peerInfo + info->rank, &info->p2pBuff,
                    (void**)&resources->recvDevMem, &resources->recvMemIpc));
   resources->recvMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
@@ -714,6 +720,11 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
     }
   }
   return ncclSuccess;
+}
+
+bool ncclP2pCanRelease(ncclConnector* connector) {
+  auto* r = static_cast<p2pResources*>(connector->transportResources);
+  return !useMemcpy && r && r->type == P2P_CUMEM && !(r->sendMemSameProc && r->recvMemSameProc);
 }
 
 ncclResult_t p2pSendFree(struct ncclComm* comm, struct ncclConnector* send) {
@@ -955,6 +966,7 @@ static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, str
           *link = proxyInfo->next;
         }
         struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
+        INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
         ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
         ncclCudaFree(p2pBuff->directPtr, proxyState->memManager);
         free(proxyInfo);
@@ -979,6 +991,7 @@ static ncclResult_t p2pRecvProxyFree(struct ncclProxyConnection* connection, str
     struct p2pCuMemProxyInfo* proxyInfo = (struct p2pCuMemProxyInfo*)connection->transportResources;
     if (proxyInfo) {
       struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
+      INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
       ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
       ncclCudaFree(p2pBuff->directPtr, proxyState->memManager);
       free(proxyInfo);

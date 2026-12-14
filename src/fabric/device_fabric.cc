@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "fabric/device_fabric.h"
+#include "fabric/ownership.h"
 #include "fabric/channel_slab.h"
 #include "bootstrap.h"
 #include "channel.h"
@@ -158,6 +159,7 @@ static ncclResult_t mapPhysicalPeers(ncclComm* comm) {
   auto& registry = comm->context->fabricRegistry;
   if (!registry) NEW_NOTHROW(registry, ncclFabricRegistry);
   if (!comm->sharedRes->peerPages) NEW_NOTHROW(comm->sharedRes->peerPages, ncclFabricPeerPages);
+  NCCLCHECK(ncclFabricInitLedger(comm));
   int before = registry->nextId;
   for (int r = 0; r < comm->nRanks; r++) {
     const auto& pi = comm->peerInfo[r];
@@ -201,6 +203,7 @@ ncclResult_t ncclFabricChannelPeers(ncclComm* comm, int c, ncclChannelPeer** hos
 }
 
 void ncclFabricFreePeerPages(ncclComm* comm) {
+  ncclFabricDeleteLedger(comm->sharedRes);
   auto* pages = comm->sharedRes->peerPages;
   if (!pages) return;
   // Last slot reference. No communicator or outstanding ticket can still use these pages.
@@ -585,6 +588,7 @@ static ncclResult_t destroyTemporaryStandaloneResources(struct ncclComm* comm) {
 }
 
 void ncclDeviceFabricOffer(ncclComm* comm, ncclPeerInfo* info) {
+  ncclFabricOfferReclaim(info);
   info->fabricCuMemHost = -1;
   info->fabricCandidateId = reserveSlot(comm);
   auto* fabric = comm->reservedFabric ? comm->reservedFabric : comm->boundFabric;
@@ -783,6 +787,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     (void)cb->fn(comm, cb);
   }
   NCCLCHECK(ncclRegInvalidateTransport(comm));
+  ncclFabricForget(comm);
 
   bool chanWasInited[MAXCHANNELS] = {};
   int* savedRingUserRanks[MAXCHANNELS] = {};

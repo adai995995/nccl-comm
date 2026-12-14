@@ -35,6 +35,8 @@ extern struct ncclTransport* ncclTransports[];
 // Forward declarations
 struct ncclRing;
 struct ncclConnector;
+bool ncclP2pCanRelease(struct ncclConnector* connector);
+bool ncclNetCanRelease(struct ncclConnector* connector, bool send);
 struct ncclComm;
 
 int64_t ncclParamMultiSegmentRegister();
@@ -90,6 +92,7 @@ struct ncclPeerInfo {
   uint64_t fabricCandidateId; // one-based slot, zero when sharing is unavailable
   struct ncclFabricEndpoint fabricEndpoint;
   int fabricCuMemHost; // -1 for a fresh slot
+  bool fabricReclaim;
 };
 
 #define CONNECT_SIZE 256

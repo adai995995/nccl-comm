@@ -12,6 +12,7 @@
 #include "checks.h"
 #include "collectives.h"
 #include "comm.h"
+#include "fabric/ownership.h"
 #include "config/collconfig.h"
 #include "dev_runtime.h"
 #include "device.h"
@@ -120,6 +121,7 @@ static ncclResult_t postTuneP2pRecordPreconnect(struct ncclComm* comm, int peer,
   (isSendNotRecv ? planner->peers[peer].sendSeen : planner->peers[peer].recvSeen) = true;
   for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
     int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, c);
+    ncclFabricUse(comm, channelId, peer, isSendNotRecv, 1);
 
     // P2P uses only 1 connector. The send/recv connector is shared among split
     // shared comms, so set hasSeen to avoid duplicate connection setup if user

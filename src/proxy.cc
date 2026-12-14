@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "alloc.h"
 #include "info.h"
 #include "collectives.h"
 #include "socket.h"
@@ -232,7 +233,7 @@ static ncclResult_t expectedProxyResponseDequeue(struct ncclProxyState* state, v
       } else {
         prev->next = elem->next;
       }
-      memcpy(respBuff, elem->respBuff, elem->respSize);
+      if (elem->respSize) memcpy(respBuff, elem->respBuff, elem->respSize);
       ncclResult_t res = elem->res;
       free(elem->respBuff);
       free(elem);
@@ -1009,12 +1010,12 @@ static ncclResult_t ncclProxyGetPostedOps(struct ncclProxyState* proxyState, int
 
     if (state->active == NULL) {
       lock.lock();
-      if (pool->nextOps == -1 && state->stop.load(std::memory_order_acquire) == 0) {
+      if (pool->nextOps == -1 && state->control.load(std::memory_order_acquire) == proxyCtrlRun) {
         ncclProfilerStartProxyCtrlEvent(proxyState->profilerContext, &eHandle);
         ncclProfilerRecordProxyCtrlEventState(&eHandle, 0, ncclProfilerProxyCtrlSleep);
-        // Predicate avoids lost wakeups and guarantees we observe stop after ncclProxyProgressDestroy.
-        pool->cond.wait(lock,
-                        [&]() { return pool->nextOps != -1 || state->stop.load(std::memory_order_acquire) != 0; });
+        pool->cond.wait(lock, [&]() {
+          return pool->nextOps != -1 || state->control.load(std::memory_order_acquire) != proxyCtrlRun;
+        });
         ncclProfilerRecordProxyCtrlEventState(&eHandle, 0, ncclProfilerProxyCtrlWakeup);
         ncclProfilerStopProxyCtrlEvent(&eHandle);
       }
@@ -1121,6 +1122,25 @@ fail:
   return;
 }
 
+// Only the progress thread can inspect proxyAppend and its private pending list.
+// The service excludes shared append slots and the caller has stopped submitting
+// work on this connection. Other connections can keep making progress.
+static void proxyProgressDrain(ncclProxyProgressState* state) {
+  auto* connection = state->drainConnection;
+  if (connection->proxyAppend) return;
+  auto* pool = state->opsPool;
+  for (int i = state->nextOps; i != -1; i = pool->ops[i].next) {
+    if (pool->ops[i].connection == connection) return;
+  }
+  std::lock_guard<std::mutex> lock(pool->mutex);
+  if (state->control.load(std::memory_order_relaxed) == proxyCtrlStop) return;
+  for (int i = pool->nextOps; i != -1; i = pool->ops[i].next) {
+    if (pool->ops[i].connection == connection) return;
+  }
+  state->drainConnection = nullptr;
+  state->control.store(proxyCtrlRun, std::memory_order_release);
+}
+
 void* ncclProxyProgress(void* proxyState_) {
   struct ncclProxyState* proxyState = (struct ncclProxyState*)proxyState_;
   // This thread is created by proxyService, therefore setting the affinity is not needed.
@@ -1145,7 +1165,6 @@ void* ncclProxyProgress(void* proxyState_) {
    * ncclParamProgressAppendOpFreq(). If they are equal, we will append proxy ops. This will decrease the
    * frequency of calling ncclProxyGetPostedOps() and reduce the perf impact. */
   int proxyOpAppendCounter = 0;
-  int stopv;
   do {
     int idle = 1;
     ncclResult_t ret = progressOps(proxyState, state, state->active, &idle);
@@ -1177,9 +1196,12 @@ void* ncclProxyProgress(void* proxyState_) {
       }
     }
     lastIdle = idle;
-    stopv = state->stop.load(std::memory_order_acquire);
-  } while ((stopv == 0 || (stopv == 1 && state->active)) &&
-           COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) == 0);
+    auto control = state->control.load(std::memory_order_acquire);
+    if (control != proxyCtrlRun) {
+      if (control == proxyCtrlDrain) proxyProgressDrain(state);
+      else if (!state->active) break;
+    }
+  } while (COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) == 0);
   return NULL;
 }
 
@@ -1223,7 +1245,7 @@ ncclResult_t ncclProxyProgressDestroy(struct ncclProxyState* proxyState) {
   if (state->opsPool) {
     {
       std::lock_guard<std::mutex> lock(state->opsPool->mutex);
-      state->stop.store(1, std::memory_order_release);
+      state->control.store(proxyCtrlStop, std::memory_order_release);
 #if defined(NCCL_OS_LINUX)
       state->opsPool->cond.notify_one();
 #elif defined(NCCL_OS_WINDOWS)
@@ -1314,18 +1336,19 @@ static ncclResult_t proxyFree(struct ncclProxyConnection* connection, struct ncc
 }
 
 static ncclResult_t ncclProxyFreeConnections(struct ncclProxyConnectionPool* pool, struct ncclProxyState* proxyState) {
+  ncclResult_t result = ncclSuccess;
   for (int b = 0; b < pool->banks; b++) {
     int max = b == pool->banks - 1 ? pool->offset : NCCL_PROXY_CONN_POOL_SIZE;
     for (int i = 0; i < max; i++) {
       ncclProxyConnection* connection = pool->pools[b] + i;
       if (connection->state != connUninitialized) {
-        NCCLCHECK(proxyFree(connection, proxyState));
+        NCCLCHECKIGNORE(proxyFree(connection, proxyState), result);
       }
     }
     free(pool->pools[b]);
   }
   free(pool->pools);
-  return ncclSuccess;
+  return result;
 }
 
 #include "transport.h"
@@ -1586,7 +1609,8 @@ fail:
 }
 
 const char* ncclProxyMsgTypeStr[] = {"Unknown", "Init", "SharedInit", "Setup",   "Connect",  "Start",     "Close",
-                                     "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister"};
+                                     "Abort",   "Stop", "GetFd",      "QueryFd", "Register", "Deregister", "Drain",
+                                     "Release"};
 ncclResult_t ncclProxyCallAsync(struct ncclComm* comm, struct ncclProxyConnector* proxyConn, int type, void* reqBuff,
                                 int reqSize, int respSize, void* opId) {
   struct ncclSocket* sock;
@@ -1702,6 +1726,25 @@ exit:
   return res;
 fail:
   goto exit;
+}
+
+static ncclResult_t proxyConnectionControl(ncclComm* comm, ncclProxyConnector* connector, int type) {
+  if (!comm || !connector) return ncclInvalidArgument;
+  if (!connector->initialized && !connector->connection && type == ncclProxyMsgRelease) return ncclSuccess;
+  if (!connector->initialized || !connector->connection || !comm->proxyState || !comm->proxyState->dynamicPeers)
+    return ncclInvalidUsage;
+  if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire)) return ncclInternalError;
+  NCCLCHECK(ncclProxyCallBlocking(comm, connector, type, nullptr, 0, nullptr, 0));
+  if (type == ncclProxyMsgRelease) *connector = {};
+  return ncclSuccess;
+}
+
+ncclResult_t ncclProxyDrainConnection(ncclComm* comm, ncclProxyConnector* connector) {
+  return proxyConnectionControl(comm, connector, ncclProxyMsgDrain);
+}
+
+ncclResult_t ncclProxyReleaseConnection(ncclComm* comm, ncclProxyConnector* connector) {
+  return proxyConnectionControl(comm, connector, ncclProxyMsgRelease);
 }
 
 // Resolve the sender's service identity in the receiver's namespace. One
@@ -1886,12 +1929,71 @@ error:
 #endif
 }
 
+static ncclResult_t proxyDrainOrRelease(ncclProxyAsyncOp* op, ncclProxyState* proxyState, ncclProxyLocalPeer* peer,
+                                       int* done) {
+  auto* connection = op->connection;
+  if (!proxyState->dynamicPeers || connection->shared || !ncclIntruQueueEmpty(&connection->proxyMemHandleQueue))
+    return ncclInvalidUsage;
+  // A direct P2P setup is complete without a proxy Connect RPC.
+  if (!((connection->transport == TRANSPORT_P2P && connection->state == connSetupDone) ||
+        (connection->transport == TRANSPORT_NET && connection->state == connConnected &&
+         connection->proxyAppendPtr == &connection->proxyAppend)))
+    return ncclInvalidUsage;
+  if (!op->draining) {
+    for (auto* other = peer->asyncOps; other; other = other->next) {
+      if (other != op && other->connection == connection) return ncclInvalidUsage;
+    }
+  }
+
+  if (connection->proxyAppendPtr) {
+    auto* progress = &proxyState->progressState;
+    if (connection->proxyAppendPtr != &connection->proxyAppend || !progress->opsPool) return ncclInvalidUsage;
+    if (COMPILER_ATOMIC_LOAD(proxyState->abortFlag, std::memory_order_acquire) ||
+        COMPILER_ATOMIC_LOAD(&proxyState->asyncResult, std::memory_order_acquire) != ncclSuccess)
+      return ncclInternalError;
+    // Serialize requests on the existing progress control word. Return to the
+    // service loop while waiting so unrelated RPCs keep moving.
+    if (progress->control.load(std::memory_order_acquire) != proxyCtrlRun) {
+      *done = 0;
+      return ncclSuccess;
+    }
+    if (!op->draining) {
+      std::lock_guard<std::mutex> lock(progress->opsPool->mutex);
+      connection->draining = op->draining = true;
+      progress->drainConnection = connection;
+      progress->control.store(proxyCtrlDrain, std::memory_order_release);
+      progress->opsPool->cond.notify_one();
+      *done = 0;
+      return ncclSuccess;
+    }
+    connection->draining = false;
+  }
+
+  if (op->type == ncclProxyMsgDrain) return ncclSuccess;
+  // Callbacks need the original connection state. Retire even after a partial
+  // failure: retrying the callback at service shutdown could double-free memory.
+  ncclResult_t result = proxyFree(connection, proxyState);
+  // Pool slots are never recycled. Retain only peer ownership and the result
+  // so a duplicate release is idempotent and stale RPCs cannot hit a new slot.
+  *connection = {};
+  connection->peerId = peer->id;
+  connection->releaseResult = result;
+  return result;
+}
+
 static ncclResult_t proxyProgressAsync(struct ncclProxyAsyncOp* op, struct ncclProxyState* proxyState,
                                        int* asyncOpCount, struct ncclProxyLocalPeer* peer,
                                        struct ncclProxyConnectionPool* connectionPool) {
   int done = 1;
   ncclResult_t res = ncclInternalError;
-  if (op->type == ncclProxyMsgSetup) {
+  bool stale = op->type != ncclProxyMsgInit &&
+               (op->connection->state == connUninitialized || (op->connection->draining && !op->draining));
+  if (stale) {
+    res = op->type == ncclProxyMsgRelease && op->connection->state == connUninitialized
+            ? op->connection->releaseResult : ncclInvalidUsage;
+  } else if (op->type == ncclProxyMsgDrain || op->type == ncclProxyMsgRelease) {
+    res = proxyDrainOrRelease(op, proxyState, peer, &done);
+  } else if (op->type == ncclProxyMsgSetup) {
     TRACE(NCCL_PROXY, "proxyProgressAsync::proxySetup() opId=%p", op->opId);
     res = op->connection->tcomm->proxySetup(op->connection, proxyState, op->reqBuff, op->reqSize, op->respBuff,
                                             op->respSize, &done);
@@ -1929,10 +2031,10 @@ static ncclResult_t proxyProgressAsync(struct ncclProxyAsyncOp* op, struct ncclP
   if (done) {
     INFO(NCCL_PROXY, "proxyProgressAsync opId=%p op.type=%d op.reqBuff=%p op.respSize=%d done", op->opId, op->type,
          op->reqBuff, op->respSize);
-    if (op->type == ncclProxyMsgSetup) {
+    if (!stale && op->type == ncclProxyMsgSetup) {
       COMPILER_ATOMIC_STORE(&op->connection->state, static_cast<proxyConnectState>(connSetupDone),
                             std::memory_order_release);
-    } else if (op->type == ncclProxyMsgConnect) {
+    } else if (!stale && op->type == ncclProxyMsgConnect) {
       COMPILER_ATOMIC_STORE(&op->connection->state, static_cast<proxyConnectState>(connConnected),
                             std::memory_order_release);
     }
@@ -1944,11 +2046,11 @@ static ncclResult_t proxyProgressAsync(struct ncclProxyAsyncOp* op, struct ncclP
     ncclProxyRpcResponseHeader resp = {op->opId, res, op->respSize};
 
     // Send the opId for referencing async operation
-    NCCLCHECK(ncclSocketSend(op->connection->sock, &resp, sizeof(resp)));
+    NCCLCHECK(ncclSocketSend(&peer->sock, &resp, sizeof(resp)));
 
     if (op->respSize) {
       // Send the response
-      NCCLCHECK(ncclSocketSend(op->connection->sock, op->respBuff, op->respSize));
+      NCCLCHECK(ncclSocketSend(&peer->sock, op->respBuff, op->respSize));
     }
 
     asyncProxyOpDequeue(peer, op);
@@ -1980,6 +2082,11 @@ static ncclResult_t proxyServiceInitOp(int type, struct ncclProxyLocalPeer* peer
 
   NCCLCHECKGOTO(ncclSocketRecv(sock, &asyncOp->reqSize, sizeof(int)), ret, fail);
   NCCLCHECKGOTO(ncclSocketRecv(sock, &asyncOp->respSize, sizeof(int)), ret, fail);
+
+  if ((type == ncclProxyMsgDrain || type == ncclProxyMsgRelease) && (asyncOp->reqSize || asyncOp->respSize)) {
+    ret = ncclInvalidArgument;
+    goto fail;
+  }
 
   if (type == ncclProxyMsgInit) {
     if (asyncOp->reqSize != (int)sizeof(ncclProxyInitReq) || asyncOp->respSize != (int)sizeof(ncclProxyInitResp)) {
@@ -2039,6 +2146,8 @@ static bool proxyMatchOpType(int type) {
   case ncclProxyMsgGetFd:
   case ncclProxyMsgRegister:
   case ncclProxyMsgDeregister:
+  case ncclProxyMsgDrain:
+  case ncclProxyMsgRelease:
     return true;
   default:
     return false;
@@ -2268,7 +2377,9 @@ void* ncclProxyService(void* _args) {
   for (int s = 0; s < maxnpeers; s++) {
     (void)ncclSocketClose(&peers[s].sock);
   }
-  ncclProxyFreeConnections(&connectionPool, proxyState);
+  if (ncclProxyFreeConnections(&connectionPool, proxyState) != ncclSuccess) {
+    ATTN("[Proxy Service] one or more transport connections failed to close");
+  }
   (void)ncclSocketClose(proxyState->listenSock);
   free(proxyState->listenSock);
   proxyOpsFree(proxyState);
@@ -2432,22 +2543,30 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
   return ncclSuccess;
 }
 
-static ncclResult_t proxyCloseClient(ncclSocket* sock, ncclProxyOps* ops, void** mems, int nMems) {
+static ncclResult_t proxyCloseClient(ncclSocket* sock, ncclProxyOps* ops, void** mems, int nMems,
+                                     ncclMemManager* manager) {
+  ncclResult_t result = ncclSuccess;
   ncclSocketDescriptor fd;
   NCCLCHECK(ncclSocketGetFd(sock, &fd));
-  if (ops->pool) NCCLCHECK(ncclShmClose(ops->handle));
+  if (ops->pool) NCCLCHECKIGNORE(ncclShmClose(ops->handle), result);
   for (int p = 0; p < nMems; ++p) {
-    if (mems[p] && !ncclCuMemEnable()) CUDACHECK(cudaIpcCloseMemHandle(mems[p]));
+    if (!mems[p]) continue;
+    if (ncclCuMemEnable()) {
+      NCCLCHECKIGNORE(ncclCuMemFreeImported(mems[p], manager), result);
+    } else if (cudaIpcCloseMemHandle(mems[p]) != cudaSuccess && result == ncclSuccess) {
+      result = ncclUnhandledCudaError;
+    }
   }
   if (fd != NCCL_INVALID_SOCKET) {
     int type = ncclProxyMsgClose;
     (void)ncclSocketSend(sock, &type, sizeof(type));
-    NCCLCHECK(ncclSocketClose(sock));
+    NCCLCHECKIGNORE(ncclSocketClose(sock), result);
   }
-  return ncclSuccess;
+  return result;
 }
 
 ncclResult_t ncclProxyStop(struct ncclComm* comm) {
+  ncclResult_t result = ncclSuccess;
   if (comm->proxyState) {
     struct ncclProxyState* sharedProxyState = comm->proxyState;
     if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) {
@@ -2481,13 +2600,14 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
           for (int i = 0; i < kProxyPeerPageSize; ++i) {
             if (!(ready & (1ULL << i))) continue;
             auto& client = page->peers[i];
-            NCCLCHECK(proxyCloseClient(&client.sock, &client.ops, client.sharedDevMems, kProxyMemPages));
+            NCCLCHECKIGNORE(proxyCloseClient(&client.sock, &client.ops, client.sharedDevMems, kProxyMemPages,
+                                             sharedProxyState->memManager), result);
           }
         }
       } else if (sharedProxyState->peerSocks) {
         for (int i = 0; i < sharedProxyState->peerArraySize; ++i) {
-          NCCLCHECK(proxyCloseClient(sharedProxyState->peerSocks + i, sharedProxyState->proxyOps + i,
-                                     sharedProxyState->sharedDevMems + i, 1));
+          NCCLCHECKIGNORE(proxyCloseClient(sharedProxyState->peerSocks + i, sharedProxyState->proxyOps + i,
+                                           sharedProxyState->sharedDevMems + i, 1, sharedProxyState->memManager), result);
         }
       }
       // Now we notify proxy service and UDS thread to exit.
@@ -2495,7 +2615,7 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
     }
   }
 
-  return ncclSuccess;
+  return result;
 }
 
 ncclResult_t ncclProxyDestroy(struct ncclComm* comm) {

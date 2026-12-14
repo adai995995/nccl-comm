@@ -470,6 +470,24 @@ static inline ncclResult_t ncclCuMemGetAddressRange(CUdeviceptr userBuff, size_t
 
 #endif
 
+// Single-segment persistent IPC imports have no dynamic entry. Release the
+// imported handle without debiting the manager's locally owned allocation.
+static inline ncclResult_t ncclCuMemFreeImported(void* ptr, struct ncclMemManager* manager) {
+  if (!ptr) return ncclSuccess;
+#if CUDART_VERSION >= 11030
+  size_t bytes = 0;
+  if (manager) CUCHECK(cuMemGetAddressRange(NULL, &bytes, (CUdeviceptr)ptr));
+  NCCLCHECK(ncclCuMemFree(ptr, nullptr));
+  if (manager) {
+    (void)COMPILER_ATOMIC_SUB_FETCH(&manager->totalPersistImported, bytes, std::memory_order_relaxed);
+    TRACE(NCCL_ALLOC, "MemManager: Untrack Persistent Import ptr=%p size=%zu", ptr, bytes);
+  }
+  return ncclSuccess;
+#else
+  return ncclInternalError;
+#endif
+}
+
 template <typename T>
 ncclResult_t ncclCudaMallocDebug(T** ptr, size_t nelem, const char* file, int line, const char* callerFunc,
                                  struct ncclMemManager* manager, ncclMemType_t memType = ncclMemPersist) {

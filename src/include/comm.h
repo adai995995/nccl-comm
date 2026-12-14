@@ -140,6 +140,7 @@ struct ncclSharedResources {
   struct ncclComm* owner; /* comm which creates this shared res. */
   bool dynamicPeers;
   struct ncclFabricPeerPages* peerPages;
+  struct ncclFabricLedger* fabricLedger;
   std::mutex p2pHeaderMutex;
   struct ncclP2pHeaderImport* p2pHeaderImports;
   struct ncclChannelPeer* peers[MAXCHANNELS];
@@ -833,6 +834,8 @@ struct ncclComm {
   int reservedSlot; // one-based pending publication
   bool fabricTicketHeld;
   bool fabricBound;
+  bool fabricReclaim; // Negotiated at init. All ranks participate in opt-in collective finalize.
+  uint64_t fabricLastSubmit;
   bool rebuildRequested;
   bool topoSystemMemoHit;
   struct ncclDeviceFabric* reservedFabric;

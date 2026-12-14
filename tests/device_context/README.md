@@ -82,7 +82,7 @@ With `NCCL_FABRIC_SHARE=1` and the default `NCCL_FABRIC_SLOTS=1`, the first elig
 - Each communicator keeps its logical ranks. The context assigns local IDs using GPU UUID, host and process identity, and proxy listener generation. Peer tables grow by 64 entries per page. Existing device addresses stay valid as new pages are added.
 - The bootstrap address exchange carries slot availability. Ranks prefer a slot empty everywhere, then a slot they can extend to more GPUs. Once all common slots are populated, the communicator hash selects one of them.
 - AllGather1 carries endpoint offers. Connections use the destination listener's address and magic. The service assigns local queue slots to producers. NET setup exchanges the sender's tag so processes can enumerate peers in different orders. Shared NET P2P buffers grow in groups of four channels.
-- A slot retains ordinary connections and step counters until its last user releases it. Recreating a subgroup can reuse those connections. There is no idle eviction. NVLS reuse requires matching membership, head mapping and compatible buffer geometry.
+- By default a slot retains ordinary connections and step counters until its last user releases it. Recreating a subgroup can reuse those connections. See the connector reclamation test below for the opt-in policy. NVLS reuse requires matching membership, head mapping and compatible buffer geometry.
 - Independent groups choose their own channel counts. A subgroup may use more channels and memory than in a build that inherited the first group's limits.
 - Use the same build on all ranks. Keep host launch order consistent across ranks. Use `NCCL_FABRIC_SLOTS=2` for two slots. If participants offer different slots or incompatible allocation policies, independent initialization uses standalone resources. Use `NCCL_FABRIC_SHARE=0` for a control run. See [user-buffer tests](ub_reuse_bench.md) for NVLS and concurrent streams.
 
@@ -112,6 +112,67 @@ Start one process per GPU on two eight-GPU nodes, with ranks 0–7 and 8–15 re
 DP pairs GPUs at the same local ordinal across hosts. TP spans one host. DP2 and TP2 use fresh unique IDs. The first three tests recheck the original group after expansion and the survivors after destroying the first group. Append `--p2p` and set `NCCL_NET_SHARED_BUFFERS=1` for bidirectional Send/Recv checks. Require exit code zero and a final `PASS` on every rank.
 
 Use `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET` to check the registry. With one slot, expected totals for `dp-first` are 2, 9, 9, 9 and 16. Reduce logging for timing. The `init` measurement excludes ID exchange and file barriers. First transfers include stream synchronization. Compare `gpu_since_app_bytes` after the fifth group's `first_large` for device-wide usage above the application baseline with all five groups alive. This includes CUDA lazy loading and other allocations.
+
+### Connector reclamation with a resident TP group
+
+Both controls default to zero. `NCCL_FABRIC_TRACK=1` records each communicator's
+dependencies on physical connectors, including reuse, once per connector.
+`NCCL_FABRIC_RECLAIM=1` also enables tracking and requests reclamation.
+All members have to opt in at initialization. **Use the latter only when all
+ranks finalize overlapping communicators in a consistent order across hosts.**
+The opt-in mode adds a count exchange and, when needed, a proposal exchange
+during collective finalize, including implicit finalize in `ncclCommDestroy`.
+There is no cross-rank exchange in the final local free. Inconsistent shutdown
+orders can block. Use the same build on every rank.
+
+After streams and graph references drain, the two endpoints must agree on the
+last user, channel, direction, connector index and transport. Direct interprocess
+cuMem P2P and dedicated local-proxy NET connections are eligible. A shared
+P2P header page is released at the last slice. Shared NET, PXN, CE, active
+registrations and unconfirmed endpoints retain their existing lifetime.
+Abort and forced detach pin affected edges until slot teardown. Connection
+identities stay reserved in the host proxy pool until the service exits to
+prevent stale requests from hitting a new connection. Recreating a released
+edge pays setup costs again. No FIFO sizes or algorithm selection are changed.
+
+With `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,ALLOC`, match `FABRIC_USE` and
+`FABRIC_DROP` to `P2P_LINK` or `NET_LINK` by local connector. Follow the proxy
+connection to `NET_OWNER` for dedicated NET. Deduplicate shared pages by owner,
+base and allocation lifetime, even across address reuse. Imports are mappings
+of the owner's memory. `FABRIC_FINALIZE` reports the last host submission
+sequence for this slot, which does not track graph replay or prove completion.
+`tracked_bytes` samples the resident TP manager once, and is zero when TP is
+absent. Device-wide memory and NCCL manager totals have different scopes.
+
+Build from the repository root. Use one process per GPU and an even number of GPUs per host (at least four).
+
+```sh
+mkdir -p build/test/device_context
+g++ -O2 -std=c++17 -pthread -Ibuild/include -I/usr/local/cuda/include \
+  tests/device_context/fabric_reclaim.cc -Lbuild/lib -L/usr/local/cuda/lib64 \
+  -lnccl -lcudart -o build/test/device_context/fabric_reclaim
+export LD_LIBRARY_PATH="$PWD/build/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+export NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1 NCCL_ALGO=Ring NCCL_PROTO=Simple
+export NCCL_NVLS_ENABLE=0 NCCL_MNNVL_ENABLE=0 NCCL_P2P_READ_ENABLE=0
+export NCCL_PXN_DISABLE=1 NCCL_NET_SHARED_BUFFERS=0
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,P2P,NET,ALLOC
+for reclaim in 0 1; do
+  NCCL_FABRIC_RECLAIM="$reclaim" python3 tests/device_context/run_buffer_test.py \
+    build/test/device_context/fabric_reclaim 8
+done
+```
+
+On two hosts, set the same environment on both and launch the following command on each rank. Assign global ranks 0–7 to the first host and 8–15 to the second. Create a fresh shared directory before launch. Repeat with `NCCL_FABRIC_RECLAIM=0` in a separate directory for the control.
+
+```sh
+NCCL_FABRIC_RECLAIM=1 build/test/device_context/fabric_reclaim "$GLOBAL_RANK" 16 "$RUN_DIR" 8
+```
+
+Each TP group spans one contiguous half of a host. Independent communicators A and B both take one matching rank from each half, e.g. ranks 0 and 4 on one host or 0, 4, 8 and 12 on two hosts. Every transient Ring neighbor is outside TP. Check the logs for both communicators binding to the same fabric and for local P2P and, on two hosts, inter-host NET connections at index 0. This test uses dedicated collective connections. It does not exercise shared NET Send/Recv buffers.
+
+Each cycle uses fresh IDs, destroys A first on cycles 1 and 3 and B first on cycle 2, and checks the surviving transient communicator and TP. After the last transient user exits it rechecks TP. Require `PASS rank N cycles=3 checks=19` on every rank. Each check compares all elements of a 4 MiB FP32 AllReduce with a changing input.
+
+Every rank emits 15 `METRIC` rows. File barriers bracket each device-wide `cudaMemGetInfo` sample. Compare `a_live`, `both_live`, `after_first` and `after_last` with `tp_ready` for each cycle and across the two policies. Both destruction samples precede the next collective. Inspect the delta on the last release and the cost of recreating A in the next cycle. CUDA lazy loading, other allocations and memory pools can affect these figures, so there is no byte threshold.
 
 ### Native NCCL comparison after repeated collectives
 
@@ -158,3 +219,10 @@ done
 - The lifecycle test expects a multiple of four ranks. It checks Send/Recv, AllReduce, CUDA graph replay after subgroup teardown, surviving communicators and repeated creation. Compare the per-rank `METRIC` lines across builds. In the write case, look for `P2P control page allocated` and `P2P control page imported`. Repeat with `NCCL_P2P_READ_ENABLE=1` to check the read path.
 - The capacity test runs out-of-place FP32 AllReduce. Optional arguments after the rank count specify warmups, samples, comma-separated sizes in bytes, operations per batch and batch count. Defaults are 400, 2048, 4096/1048576/16777216/268435456 bytes, 64 and 9. Each latency sample includes one host call and stream synchronization. Each bandwidth batch uses CUDA events. The launcher takes the slowest rank per iteration or batch and reports nearest-rank percentiles and median bandwidth. Bus bandwidth uses the AllReduce factor `2*(n-1)/n`.
 - Memory is the median per-device change from the application baseline, measured after allocating the maximum payload. Test NVLS on supported hardware and repeat with automatic algorithm selection to check application behavior. Use the same benchmark binary and change the library search path when comparing builds.
+
+For the enabled cuMem run with dedicated GDR on two hosts, save each rank's
+log as `rankN.log` in the run directory. Check both the ownership transitions
+and the return of tracked memory to the TP baseline with
+`python3 tests/device_context/check_fabric_reclaim.py "$RUN_DIR" 16 2`.
+For the single-host run use the directory printed by the launcher and pass
+`8 1`. The checker expects the controlled topology and INFO subsystems above.

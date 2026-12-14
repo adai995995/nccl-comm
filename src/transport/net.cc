@@ -214,6 +214,16 @@ static void publishNetPeer(struct ncclComm* comm, int proxyRank, const setupReq&
   memcpy(info->data + netPeerOffset, &peer, sizeof(peer));
 }
 
+// The client's physical peer IDs are local to its context. Join to the
+// allocation on the selected proxy via the opaque connection, even for PXN.
+static void logNetLink(ncclComm* comm, ncclConnector* connector, int peer, const setupReq& req, bool send) {
+  const int* ids = comm->sharedRes->dynamicPeers ? comm->peerIds : comm->topParentRanks;
+  INFO(NCCL_ALLOC,
+       "NET_LINK conn=%p local=%d peer=%d proxy=%d channel=%d index=%d dir=%s shared=%d producer=%d connector=%p",
+       connector->proxyConn.connection, ids[comm->rank], ids[peer], connector->proxyConn.tpRank, req.channelId,
+       req.connIndex, send ? "send" : "recv", req.shared, req.tpLocalRank, connector);
+}
+
 // Common function to initialize network attributes from a ncclComm
 static void populateCommNetAttrs(struct ncclComm* comm, struct ncclConnector* conn, ncclNetAttr_t* netAttr) {
   *netAttr = NCCL_NET_ATTR_INIT;
@@ -347,6 +357,7 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   }
   req.sameDevice = (comm->peerInfo[proxyRank].cudaDev == comm->cudaDev);
   NCCLCHECK(ncclProxyCallBlocking(comm, &send->proxyConn, ncclProxyMsgSetup, &req, sizeof(req), NULL, 0));
+  logNetLink(comm, send, peerInfo->rank, req, true);
 
   if (proxyRank == myInfo->rank) {
     INFO(NCCL_INIT | NCCL_NET, "Channel %02d/%d : %d[%d] -> %d[%d] [send] via NET/%s/%d%s%s%s", channelId, connIndex,
@@ -419,6 +430,7 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   req.sameDevice = (comm->peerInfo[proxyRank].cudaDev == comm->cudaDev);
   NCCLCHECK(ncclProxyCallBlocking(comm, &recv->proxyConn, ncclProxyMsgSetup, &req, sizeof(req), connectInfo,
                                   sizeof(ncclNetHandle_t)));
+  logNetLink(comm, recv, peerInfo->rank, req, false);
   memcpy((uint8_t*)connectInfo + sizeof(ncclNetHandle_t), &req.useGdr, sizeof(int));
   publishNetPeer(comm, myInfo->rank, req, connectInfo);
   enum ncclTopoFlushType logFlush = req.needFlush;
@@ -681,22 +693,25 @@ static ncclResult_t recvConnect(struct ncclComm* comm, struct ncclConnect* conne
 static ncclResult_t sendFree(struct ncclComm* comm, struct ncclConnector* send) {
   struct connectMap* map = (struct connectMap*)(send->transportResources);
   if (map) {
-    int cudaDev;
-    CUDACHECK(cudaGetDevice(&cudaDev));
-    if (map->cudaDev != cudaDev && map->mems[NCCL_NET_MAP_DEVMEM].size) {
+    // sendConnect clears cpuPtr only after importing the dedicated mapping.
+    // Device ordinals may coincide across processes or differ for direct P2P.
+    auto* mem = &map->mems[NCCL_NET_MAP_DEVMEM];
+    if (mem->gpuPtr && !mem->cpuPtr) {
       if (ncclCuMemEnable()) {
         // cuMem API support
-        NCCLCHECK(ncclP2pFreeShareableBuffer(&map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
-        NCCLCHECK(ncclCuMemFree(map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, comm->memManager));
+        NCCLCHECK(ncclP2pFreeShareableBuffer(&mem->ipcDesc));
+        NCCLCHECK(ncclCuMemFreeImported(mem->gpuPtr, comm->memManager));
       } else {
         // Legacy CUDA IPC support
-        CUDACHECK(cudaIpcCloseMemHandle(map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+        CUDACHECK(cudaIpcCloseMemHandle(mem->gpuPtr));
       }
+      mem->gpuPtr = nullptr;
     }
     if (!map->sameProcess) {
       NCCLCHECK(ncclShmIpcClose(&map->mems[NCCL_NET_MAP_HOSTMEM].attachDesc));
     }
     free(map);
+    send->transportResources = nullptr;
   }
 
   return ncclSuccess;
@@ -704,7 +719,28 @@ static ncclResult_t sendFree(struct ncclComm* comm, struct ncclConnector* send) 
 
 static ncclResult_t recvFree(struct ncclComm* comm, struct ncclConnector* recv) {
   if (recv->transportResources) free(recv->transportResources);
+  recv->transportResources = nullptr;
   return ncclSuccess;
+}
+
+// The caller must exclude new users, check the physical proxy identity and
+// obtain a drain acknowledgement from the progress thread before release.
+bool ncclNetCanRelease(struct ncclConnector* connector, bool send) {
+  auto* transport = send ? &netTransport.send : &netTransport.recv;
+  if (!connector || !connector->connected || connector->transportComm != transport || !connector->transportResources ||
+      connector->conn.shared || !connector->proxyConn.initialized || !connector->proxyConn.sameProcess) return false;
+  auto* connection = connector->proxyConn.connection;
+  if (!connection || COMPILER_ATOMIC_LOAD(&connection->state, std::memory_order_acquire) != connConnected ||
+      connection->transport != TRANSPORT_NET || connection->tcomm != transport || connection->send != send ||
+      !connection->sameProcess || connection->shared || !connection->transportResources || connection->netDeviceHandle ||
+      connection->proxyAppendPtr != &connection->proxyAppend || !ncclIntruQueueEmpty(&connection->proxyMemHandleQueue))
+    return false;
+  if (send) {
+    auto* r = static_cast<sendNetResources*>(connection->transportResources);
+    return r->sameDevice && r->netSendComm && !r->peerEntry && r->netDeviceType == NCCL_NET_DEVICE_HOST;
+  }
+  auto* r = static_cast<recvNetResources*>(connection->transportResources);
+  return r->sameDevice && r->netRecvComm && !r->peerEntry && r->netDeviceType == NCCL_NET_DEVICE_HOST;
 }
 
 #define NCCL_SHARED_STEPS 16
@@ -716,6 +752,42 @@ static int sharedPageCount(const ncclProxyState* state) {
 
 static int sharedPageIndex(const ncclProxyState* state, int producer, int channel) {
   return state->dynamicPeers ? producer * sharedPageCount(state) + channel / NCCL_NET_P2P_PAGE_CHANNELS : producer;
+}
+
+// A single cuMem allocation backs each device bank or shared page. Report its
+// rounded mapping size, never the sum of protocol slices or imported aliases.
+// Legacy cudaMalloc has only a requested size here. A failed VMM query is
+// reported as unknown (zero) and must not affect the transport.
+static size_t netBufferBytes(void* ptr, size_t requested) {
+  if (!ptr || !ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask)) return 0;
+#if CUDART_VERSION >= 11030
+  if (ncclCuMemEnable()) {
+    size_t bytes = 0;
+    if (CUPFN(cuMemGetAddressRange)(nullptr, &bytes, (CUdeviceptr)ptr) != CUDA_SUCCESS) return 0;
+    return bytes;
+  }
+#endif
+  return requested;
+}
+
+static void logNetOwner(const char* event, ncclProxyState* state, ncclProxyConnection* connection,
+                        int channel, int page, void* ptr, size_t requested, size_t bytes) {
+  if (!ptr) return;
+  INFO(NCCL_ALLOC,
+       "NET_OWNER event=%s scope=%s proxy=%p owner=%d dev=%d conn=%p producer=%d channel=%d page=%d dir=%s "
+       "ptr=%p requested=%zu bytes=%zu vmm=%d",
+       event, page < 0 ? "dedicated" : "shared", state, state->tpRank, state->cudaDev, connection,
+       connection->tpLocalRank, channel, page, connection->send ? "send" : "recv", ptr, requested, bytes,
+       !!ncclCuMemEnable());
+}
+
+static ncclResult_t freeNetBuffer(ncclProxyState* state, ncclProxyConnection* connection, int channel,
+                                  int page, void* ptr, size_t requested) {
+  if (!ptr) return ncclSuccess;
+  size_t bytes = netBufferBytes(ptr, requested);
+  NCCLCHECK(ncclCudaFree(ptr, state->memManager));
+  logNetOwner("free", state, connection, channel, page, ptr, requested, bytes);
+  return ncclSuccess;
 }
 
 static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int cuda, int tpLocalRank, int type,
@@ -737,7 +809,7 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
   if (localPeers[index] == NULL) NCCLCHECK(ncclCalloc(localPeers + index, 1));
   struct ncclProxyPeer* peer = localPeers[index];
   struct ncclProxySharedP2p* state = type == 0 ? &peer->send : &peer->recv;
-  if (connection) connection->proxyAppendPtr = state->proxyAppend + channelId;
+  if (gpuPtr) connection->proxyAppendPtr = state->proxyAppend + channelId;
   if (state->size == 0) {
     state->size = (ssize_t)nChannels * NCCL_SHARED_STEPS * proxyState->p2pChunkSize;
   }
@@ -746,10 +818,13 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff));
+      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff,
+                                               -1, proxyState->memManager, ncclMemPersist));
     } else {
       NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
     }
+    logNetOwner("alloc", proxyState, connection, channelId, index, state->cudaBuff, state->size,
+                netBufferBytes(state->cudaBuff, state->size));
   }
   if (!cuda && state->hostBuff == NULL) {
     NCCLCHECK(ncclCudaHostCalloc(&state->hostBuff, state->size));
@@ -784,7 +859,7 @@ static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, i
       if (!connection->sameProcess || ncclCuMemEnable()) {
         NCCLCHECK(ncclP2pFreeShareableBuffer(&state->ipcDesc));
       }
-      NCCLCHECK(ncclCudaFree(state->cudaBuff, proxyState->memManager));
+      NCCLCHECK(freeNetBuffer(proxyState, connection, channelId, index, state->cudaBuff, state->size));
     }
     if (state->hostBuff) NCCLCHECK(ncclCudaHostFree(state->hostBuff));
   }
@@ -806,7 +881,7 @@ static ncclResult_t proxySharedInit(struct ncclProxyConnection* connection, stru
                                     int nChannels) {
   // Preconnect the first page. Dynamic peers materialize further pages on first use.
   NCCLCHECK(sharedNetBuffersInit(proxyState, 1, connection->tpLocalRank, 0, connection->sameProcess, 0, nChannels,
-                                 NULL, NULL, NULL, NULL, nullptr));
+                                 NULL, NULL, NULL, NULL, connection));
   return ncclSuccess;
 }
 
@@ -1051,12 +1126,16 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
         ALIGN_SIZE(map->mems[NCCL_NET_MAP_DEVMEM].size, CUDA_IPC_MIN);
         NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
                                                  &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr,
+                                                 -1, proxyState->memManager, ncclMemPersist));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                  proxyState->memManager));
       }
-      map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
+      auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
+      mem.cpuPtr = mem.gpuPtr;
+      logNetOwner("alloc", proxyState, connection, resources->channelId, -1, mem.gpuPtr, mem.size,
+                  netBufferBytes(mem.gpuPtr, mem.size));
     }
   }
   if (map->sameProcess) {
@@ -1226,12 +1305,16 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
       if (ncclCuMemEnable()) {
         NCCLCHECK(ncclP2pAllocateShareableBuffer(map->mems[NCCL_NET_MAP_DEVMEM].size, 0,
                                                  &map->mems[NCCL_NET_MAP_DEVMEM].ipcDesc,
-                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr));
+                                                 (void**)&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr,
+                                                 -1, proxyState->memManager, ncclMemPersist));
       } else {
         NCCLCHECK(ncclCudaCalloc(&map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr, map->mems[NCCL_NET_MAP_DEVMEM].size,
                                  proxyState->memManager));
       }
-      map->mems[NCCL_NET_MAP_DEVMEM].cpuPtr = map->mems[NCCL_NET_MAP_DEVMEM].gpuPtr;
+      auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
+      mem.cpuPtr = mem.gpuPtr;
+      logNetOwner("alloc", proxyState, connection, resources->channelId, -1, mem.gpuPtr, mem.size,
+                  netBufferBytes(mem.gpuPtr, mem.size));
     }
   }
   NCCLCHECK(ncclCudaHostCalloc(&map->mems[NCCL_NET_MAP_HOSTMEM].cpuPtr, map->mems[NCCL_NET_MAP_HOSTMEM].size));
@@ -1322,14 +1405,15 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     } else {
       NCCLCHECK(ncclShmIpcClose(&mems[NCCL_NET_MAP_HOSTMEM].createDesc));
     }
-    NCCLCHECK(ncclCudaFree(mems[NCCL_NET_MAP_DEVMEM].cpuPtr, proxyState->memManager));
+    NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
+                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size));
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {
         NCCLCHECK(ncclP2pFreeShareableBuffer(&mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
       }
     }
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    if (resources->gdrDesc) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
       NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
@@ -1353,6 +1437,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
   if (resources) {
     releaseNetPeer(proxyState, resources->peerEntry);
     free(resources);
+    connection->transportResources = nullptr;
   }
   return ncclSuccess;
 }
@@ -1379,14 +1464,15 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
     struct connectMapMem* mems = resources->map.mems;
     NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
-    NCCLCHECK(ncclCudaFree(mems[NCCL_NET_MAP_DEVMEM].cpuPtr, proxyState->memManager));
+    NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
+                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size));
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {
         NCCLCHECK(ncclP2pFreeShareableBuffer(&mems[NCCL_NET_MAP_DEVMEM].ipcDesc));
       }
     }
-    if (mems[NCCL_NET_MAP_GDCMEM].cpuPtr) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
+    if (resources->gdrDesc) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
       NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
@@ -1410,6 +1496,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
   if (resources) {
     releaseNetPeer(proxyState, resources->peerEntry);
     free(resources);
+    connection->transportResources = nullptr;
   }
   return ncclSuccess;
 }

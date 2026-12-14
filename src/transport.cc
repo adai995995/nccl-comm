@@ -11,6 +11,7 @@
 #define ENABLE_TIMER 0
 #include "timer.h"
 #include "transport.h"
+#include "fabric/ownership.h"
 
 struct ncclTransport* ncclTransports[NTRANSPORTS] = {
   &p2pTransport,
@@ -50,16 +51,16 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
   uint64_t mask = 1ULL << channel->id;
   for (int i = 0; i < nrecv; i++) {
     int peer = peerRecv[i];
-    if (peer == -1 || peer >= comm->nRanks || peer == comm->rank || channel->peers[peer]->recv[connIndex].connected) {
-      continue;
-    }
+    if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
+    ncclFabricUse(comm, channelId, peer, false, connIndex);
+    if (channel->peers[peer]->recv[connIndex].connected) continue;
     comm->connectRecv[peer] |= mask;
   }
   for (int i = 0; i < nsend; i++) {
     int peer = peerSend[i];
-    if (peer == -1 || peer >= comm->nRanks || peer == comm->rank || channel->peers[peer]->send[connIndex].connected) {
-      continue;
-    }
+    if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
+    ncclFabricUse(comm, channelId, peer, true, connIndex);
+    if (channel->peers[peer]->send[connIndex].connected) continue;
     comm->connectSend[peer] |= mask;
   }
   return ncclSuccess;

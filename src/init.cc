@@ -28,6 +28,7 @@
 #include "graph/slot_route_memo.h"
 #include "fabric/channel_slab.h"
 #include "fabric/device_fabric.h"
+#include "fabric/ownership.h"
 #include "fabric/fabric_atlas.h"
 #include "fabric/group_compiler.h"
 #include "argcheck.h"
@@ -301,6 +302,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
+  ncclFabricForget(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
@@ -1998,10 +2000,12 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
         for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
           int channelId;
           channelId = ncclP2pChannelForPart(comm->p2pnChannels, sendBase, c);
+          ncclFabricUse(comm, channelId, peer, true, 1);
           if (comm->channels[channelId].peers[peer]->send[1].connected == 0) {
             comm->connectSend[peer] |= (1ULL << channelId);
           }
           channelId = ncclP2pChannelForPart(comm->p2pnChannels, recvBase, c);
+          ncclFabricUse(comm, channelId, peer, false, 1);
           if (comm->channels[channelId].peers[peer]->recv[1].connected == 0) {
             comm->connectRecv[peer] |= (1ULL << channelId);
           }
@@ -3305,7 +3309,7 @@ fail:
 static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   struct ncclCommFinalizeAsyncJob* job = (struct ncclCommFinalizeAsyncJob*)job_;
   ncclComm_t comm = job->comm;
-  ncclResult_t ret = ncclSuccess;
+  ncclResult_t ret = ncclSuccess, drainStatus = ncclSuccess, stopStatus;
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
 
@@ -3314,10 +3318,12 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
 
   if (comm->initState == ncclSuccess) {
     if ((ret = ncclStrongStreamSynchronize(&comm->sharedRes->hostStream)) != ncclSuccess) {
+      if (drainStatus == ncclSuccess) drainStatus = ret;
       INFO(NCCL_DESTROY, "commDestroySync: comm 0x%" PRIx64 " rank %d sync hostStream error %d", comm->commHash,
            comm->rank, ret);
     }
     if ((ret = ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream)) != ncclSuccess) {
+      if (drainStatus == ncclSuccess) drainStatus = ret;
       INFO(NCCL_DESTROY, "commDestroySync: comm 0x%" PRIx64 " rank %d sync deviceStream error %d", comm->commHash,
            comm->rank, ret);
     }
@@ -3330,7 +3336,9 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
     }
     while (!ncclIntruQueueEmpty(&comm->legacyRegCleanupQueue)) {
       struct ncclCommCallback* cb = ncclIntruQueueDequeue(&comm->legacyRegCleanupQueue);
-      if (cb->fn(comm, cb) != ncclSuccess) {
+      ncclResult_t cbStatus = cb->fn(comm, cb);
+      if (cbStatus != ncclSuccess) {
+        if (drainStatus == ncclSuccess) drainStatus = cbStatus;
         INFO(NCCL_DESTROY | NCCL_REG, "Legacy IPC cleanup callback failed for comm 0x%" PRIx64 " rank %d",
              comm->commHash, comm->rank);
       }
@@ -3356,15 +3364,21 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
       if (barrierRet != ncclSuccess) {
         INFO(NCCL_DESTROY, "comm 0x%" PRIx64 " rank %d intranode barrier error %d", comm->commHash, comm->rank,
              barrierRet);
-        if (ret == ncclSuccess) ret = barrierRet;
+        if (drainStatus == ncclSuccess) drainStatus = barrierRet;
       }
       free(hostRanks);
+      // Always participate in a negotiated finalize, with zero proposals if
+      // the local drain failed. Keep the proxy alive through the last release.
+      ret = ncclFabricFinalizeEdges(comm, drainStatus == ncclSuccess);
+      if (drainStatus != ncclSuccess) ret = drainStatus;
     }
   }
 
-  if ((ret = ncclProxyStop(comm)) != ncclSuccess) {
-    INFO(NCCL_DESTROY | NCCL_PROXY, "comm 0x%" PRIx64 " rank %d proxy stop error %d", comm->commHash, comm->rank, ret);
-  } else if (comm->finalizeCalled) {
+  stopStatus = ncclProxyStop(comm);
+  if (stopStatus != ncclSuccess) {
+    INFO(NCCL_DESTROY | NCCL_PROXY, "comm 0x%" PRIx64 " rank %d proxy stop error %d", comm->commHash, comm->rank, stopStatus);
+    if (ret == ncclSuccess) ret = stopStatus;
+  } else if (comm->finalizeCalled && ret == ncclSuccess) {
     TRACE_CALL("ncclCommFinalize(%p)", comm);
     INFO(NCCL_DESTROY, "comm %p rank %d nranks %d cudaDev %d busId %lx commId 0x%" PRIx64 " - Finalize COMPLETE", comm,
          comm->rank, comm->nRanks, comm->cudaDev, comm->busId, comm->commHash);

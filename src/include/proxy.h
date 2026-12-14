@@ -276,6 +276,7 @@ struct ncclSharedNetComms {
 };
 
 struct ncclProxyPool;
+enum ncclProxyProgressControl { proxyCtrlRun, proxyCtrlDrain, proxyCtrlStop };
 struct ncclProxyProgressState {
   // Used by main threads to send work to progress thread
   struct ncclProxyOpsPool* opsPool;
@@ -283,7 +284,8 @@ struct ncclProxyProgressState {
   char opsPoolShmSuffix[16];
 
   std::thread thread;
-  std::atomic<int> stop{0};
+  std::atomic<ncclProxyProgressControl> control{proxyCtrlRun};
+  struct ncclProxyConnection* drainConnection; // Published by the service with proxyCtrlDrain.
   struct ncclProxyPeer** localPeers;
   struct ncclSharedNetComms* netComms[NCCL_MAX_NETDEVS];
   struct ncclNetPeerEntry* dynamicNetComms;
@@ -305,6 +307,7 @@ struct ncclExpectedProxyResponse {
 
 struct ncclProxyAsyncOp {
   int type;
+  bool draining;
   struct ncclProxyConnection* connection;
   int reqSize, respSize;
   char *reqBuff, *respBuff;
@@ -411,6 +414,7 @@ struct proxyMemHandle {
 struct ncclProxyConnection {
   int send, transport, shared;
   int tpLocalRank, sameProcess;
+  bool draining; // Service RPCs cannot race a pending drain or release.
   struct ncclSocket* sock;
   uint64_t peerId; // Initialized with peer->id, used for connection checks
   struct ncclTransportComm* tcomm;
@@ -422,6 +426,7 @@ struct ncclProxyConnection {
   proxyConnectState state;
   struct ncclCollNetSharedRes* collNet;
   int needsProxyProgress;
+  ncclResult_t releaseResult;
   struct ncclIntruQueue<struct proxyMemHandle, &proxyMemHandle::next> proxyMemHandleQueue;
 };
 
@@ -442,6 +447,10 @@ ncclResult_t ncclProxyRegisterFabricPeers(struct ncclComm* comm);
 void** ncclProxySharedDevMem(struct ncclProxyState* state, int index, int channelId);
 ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, int proxyRank,
                               struct ncclProxyConnector* proxyConn);
+// Dedicated fabric endpoints only. The caller must have posted all work and
+// excluded further submissions. Drain preserves the connection for a failed vote.
+ncclResult_t ncclProxyDrainConnection(struct ncclComm* comm, struct ncclProxyConnector* connector);
+ncclResult_t ncclProxyReleaseConnection(struct ncclComm* comm, struct ncclProxyConnector* connector);
 
 // NB: ncclProxyMsgTypeStr[] in proxy.cc needs to match
 enum ncclProxyMsgType {
@@ -456,7 +465,9 @@ enum ncclProxyMsgType {
   ncclProxyMsgGetFd = 9, // cuMem API support (UDS)
   ncclProxyMsgQueryFd = 10,
   ncclProxyMsgRegister = 11,
-  ncclProxyMsgDeregister = 12
+  ncclProxyMsgDeregister = 12,
+  ncclProxyMsgDrain = 13,
+  ncclProxyMsgRelease = 14
 };
 
 // This function is called by a client of the proxy that needs to invoke any of the non-progress proxyOp types

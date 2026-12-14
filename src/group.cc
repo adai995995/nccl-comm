@@ -13,6 +13,7 @@
 #include "channel.h"
 #include "bootstrap.h"
 #include "fabric/device_fabric.h"
+#include "fabric/ownership.h"
 #include "ce_coll.h"
 #include "profiler.h"
 #include "nvtx.h"
@@ -507,6 +508,7 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
           // Final round.
           CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), result, failure);
           NCCLCHECKGOTO(ncclLaunchFinish(comm), result, failure);
+          if (comm->sharedRes->fabricLedger) ncclFabricSubmitted(comm);
         }
         comm = next;
       } while (comm != reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) && comm != cliqueNextHead);
