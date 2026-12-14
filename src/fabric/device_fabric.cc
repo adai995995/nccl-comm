@@ -319,24 +319,54 @@ int ncclFabricShareEnabled() {
   return (ncclParamFabricShare() != 0 && ncclFabricMaxSlots() > 0) ? 1 : 0;
 }
 
+static bool canAttach(const ncclComm* comm, const ncclDeviceFabric* fabric) {
+  return !fabric->retired && fabric->sharedRes && fabric->ncclNet == comm->ncclNet;
+}
+
+ncclFabricSlotMasks ncclDeviceFabricSlotMasks(ncclComm* comm) {
+  static_assert(NCCL_MAX_FABRIC_SLOTS <= 8, "Fabric slot masks must cover every slot");
+  if (!ncclFabricShareEnabled() || !comm->context || comm->isGrow ||
+      !comm->sharedRes || comm->sharedRes->owner != comm) return {};
+  const int maxSlots = ncclFabricMaxSlots();
+  if (maxSlots == 1) return {1, 1}; // No choice to negotiate. reserveSlot checks availability.
+  ncclFabricSlotMasks masks = {};
+  std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
+  for (int s = 0; s < maxSlots; ++s) {
+    auto* fabric = comm->context->fabricSlots[s];
+    if (comm->context->fabricPending[s]) continue;
+    if (!fabric) masks.empty |= 1u << s;
+    else if (!canAttach(comm, fabric) || fabric->attachInFlight) continue;
+    masks.available |= 1u << s;
+  }
+  return masks;
+}
+
+uint8_t ncclDeviceFabricChooseSlot(uint64_t commHash, uint8_t available, uint8_t allEmpty, uint8_t anyEmpty) {
+  // Prefer an unused slot everywhere, then extend a slot to the remaining GPUs.
+  // Once all usable slots are populated, distribute new groups across them.
+  if (!available) return 0;
+  if (allEmpty & available) return COMPILER_FFS(allEmpty & available);
+  if (anyEmpty & available) return COMPILER_FFS(anyEmpty & available);
+  int skip = mix64(commHash) % COMPILER_POPCOUNT32(available);
+  while (skip-- > 0) available &= available - 1;
+  return COMPILER_FFS(available);
+}
+
 static uint64_t reserveSlot(ncclComm* comm) {
   if (!ncclFabricShareEnabled() || !comm->context || comm->isGrow ||
       !comm->sharedRes || comm->sharedRes->owner != comm) return 0;
-  const int maxSlots = ncclFabricMaxSlots();
+  const int index = int(comm->fabricSlotHint) - 1;
+  if (index < 0 || index >= ncclFabricMaxSlots()) return 0;
   std::lock_guard<std::mutex> lock(comm->context->fabricMutex);
-  // Fill opt-in parallel slots first. Once populated, the communicator's
-  // bootstrap hash gives all participants the same preference.
-  int index = mix64(comm->commHash) % maxSlots;
-  for (int s = 0; s < maxSlots; s++) {
-    if (!comm->context->fabricSlots[s] && !comm->context->fabricPending[s]) {
-      comm->context->fabricPending[s] = true;
-      comm->reservedSlot = s + 1;
-      return comm->reservedSlot;
-    }
-  }
+  // Never substitute a rank-local choice if the bootstrap snapshot went stale.
+  if (comm->context->fabricPending[index]) return 0;
   auto* fabric = comm->context->fabricSlots[index];
-  if (!fabric || fabric->retired || !fabric->sharedRes || fabric->ncclNet != comm->ncclNet)
-    return 0;
+  if (!fabric) {
+    comm->context->fabricPending[index] = true;
+    comm->reservedSlot = index + 1;
+    return comm->reservedSlot;
+  }
+  if (!canAttach(comm, fabric)) return 0;
   if (fabric->attachInFlight.exchange(true, std::memory_order_acq_rel)) return 0;
 
   struct ncclProxyState* proxyState = fabric->sharedRes->proxyState;

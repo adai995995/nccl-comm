@@ -32,6 +32,14 @@ struct ncclPhysPeerKey {
 int ncclFabricShareEnabled();
 int ncclFabricMaxSlots();
 
+// Bootstrap exchanges a snapshot. Only the subsequent AllGather1 offer pins a slot.
+struct ncclFabricSlotMasks {
+  uint8_t available; // empty or attachable
+  uint8_t empty;
+};
+ncclFabricSlotMasks ncclDeviceFabricSlotMasks(struct ncclComm* comm);
+uint8_t ncclDeviceFabricChooseSlot(uint64_t commHash, uint8_t available, uint8_t allEmpty, uint8_t anyEmpty);
+
 // Offer a slot and its service endpoint through the existing AllGather1.
 void ncclDeviceFabricOffer(struct ncclComm* comm, struct ncclPeerInfo* info);
 void ncclDeviceFabricDestroyRegistry(struct ncclCudaContext* ctx);

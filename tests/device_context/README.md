@@ -40,6 +40,8 @@ python3 tests/device_context/run_concurrency.py build/test/device_context/fabric
 python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 64
 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 all
 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 subfirst
+NCCL_FABRIC_SLOTS=2 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 subfirst
+python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 2 ring-socket
 ```
 
 The internal tests above use the Makefile's default `CUDARTLIB=cudart_static`.
@@ -78,10 +80,13 @@ sets NCCL debug logging and retains all logs in a fresh temporary directory.
 With `NCCL_FABRIC_SHARE=1` and the default `NCCL_FABRIC_SLOTS=1`, the first eligible communicator starts a proxy service for its CUDA context. A subsequent independent communicator can add peers to that slot. A world communicator is optional.
 
 - Each communicator keeps its logical ranks. The context assigns local IDs using GPU UUID, host and process identity, and proxy listener generation. Peer tables grow by 64 entries per page. Existing device addresses stay valid as new pages are added.
+- The bootstrap address exchange carries slot availability. Ranks prefer a slot empty everywhere, then a slot they can extend to more GPUs. Once all common slots are populated, the communicator hash selects one of them.
 - AllGather1 carries endpoint offers. Connections use the destination listener's address and magic. The service assigns local queue slots to producers. NET setup exchanges the sender's tag so processes can enumerate peers in different orders. Shared NET P2P buffers grow in groups of four channels.
 - A slot retains ordinary connections and step counters until its last user releases it. Recreating a subgroup can reuse those connections. There is no idle eviction. NVLS reuse requires matching membership, head mapping and compatible buffer geometry.
 - Independent groups choose their own channel counts. A subgroup may use more channels and memory than in a build that inherited the first group's limits.
 - Use the same build on all ranks. Keep host launch order consistent across ranks. Use `NCCL_FABRIC_SLOTS=2` for two slots. If participants offer different slots or incompatible allocation policies, independent initialization uses standalone resources. Use `NCCL_FABRIC_SHARE=0` for a control run. See [user-buffer tests](ub_reuse_bench.md) for NVLS and concurrent streams.
+
+The two-slot `subfirst` check creates a subgroup on half of the GPUs, then checks that the first two world communicators use distinct slots and the third reuses one of them. The `ring-socket` check assigns distinct host IDs to two local ranks, registers both buffers and verifies that reusing the same Socket connector keeps GDR disabled. This exercises the NET path on one host. Hardware PXN validation requires an appropriate multi-node topology.
 
 ### Order and lifetime test
 

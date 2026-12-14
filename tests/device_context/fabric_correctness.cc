@@ -98,12 +98,18 @@ static void waitStreams(const char* phase, int rank, const std::vector<cudaStrea
   }
 }
 
-static void verifyAllReduce(ncclComm_t comm, int rank, size_t count, float scale, cudaStream_t stream, const char* phase) {
+static void verifyAllReduce(ncclComm_t comm, int rank, size_t count, float scale, cudaStream_t stream,
+                            const char* phase, bool registerBuffers = false) {
   int n = 0;
   NCCL(ncclCommCount(comm, &n));
   float *send = nullptr, *recv = nullptr;
   CUDA(cudaMalloc(&send, count * sizeof(float)));
   CUDA(cudaMalloc(&recv, count * sizeof(float)));
+  void *sendHandle = nullptr, *recvHandle = nullptr;
+  if (registerBuffers) {
+    NCCL(ncclCommRegister(comm, send, count * sizeof(float), &sendHandle));
+    NCCL(ncclCommRegister(comm, recv, count * sizeof(float), &recvHandle));
+  }
   std::vector<float> hSend(count, scale), hRecv(count, -1.0f);
   CUDA(cudaMemcpyAsync(send, hSend.data(), count * sizeof(float), cudaMemcpyHostToDevice, stream));
   NCCL(ncclAllReduce(send, recv, count, ncclFloat, ncclSum, comm, stream));
@@ -118,6 +124,10 @@ static void verifyAllReduce(ncclComm_t comm, int rank, size_t count, float scale
       _exit(4);
     }
   }
+  if (registerBuffers) {
+    NCCL(ncclCommDeregister(comm, recvHandle));
+    NCCL(ncclCommDeregister(comm, sendHandle));
+  }
   CUDA(cudaFree(send));
   CUDA(cudaFree(recv));
 }
@@ -129,7 +139,7 @@ int main(int argc, char** argv) {
   int nranks = std::atoi(argv[2]);
   std::string dir = argv[3];
   std::string mode = argc > 4 ? argv[4] : "all";
-  CHECK(nranks >= 4 && (nranks % 2 == 0));
+  CHECK(mode == "ring-socket" ? nranks == 2 : nranks >= 4 && (nranks % 2 == 0));
 
   int localGpus = 0;
   CUDA(cudaGetDeviceCount(&localGpus));
@@ -140,6 +150,25 @@ int main(int argc, char** argv) {
   cudaStream_t s0, s1;
   CUDA(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
   CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
+
+  // Force a non-GDR NET link on one host using a distinct NCCL_HOSTID per process.
+  if (mode == "ring-socket") {
+    ncclComm_t first = nullptr, second = nullptr;
+    NCCL(ncclCommInitRank(&first, nranks, getId(dir, rank, 0, "ring-first"), rank));
+    verifyAllReduce(first, rank, 262144, 1.0f, s0, "first-ring", true);
+    CHECK(first->nNodes == 2 && !first->useNetPXN && !first->useGdr);
+    NCCL(ncclCommInitRank(&second, nranks, getId(dir, rank, 0, "ring-second"), rank));
+    verifyAllReduce(second, rank, 262144, 2.0f, s1, "reused-ring", true);
+    CHECK(second->fabricBound && second->sharedRes == first->sharedRes);
+    CHECK(second->channels[0].peers[1 - rank] == first->channels[0].peers[1 - rank]);
+    CHECK(!second->useNetPXN && !second->useGdr);
+    NCCL(ncclCommDestroy(second));
+    NCCL(ncclCommDestroy(first));
+    CUDA(cudaStreamDestroy(s1));
+    CUDA(cudaStreamDestroy(s0));
+    printf("PASS rank %d mode ring-socket\n", rank);
+    return 0;
+  }
 
   // ---------------------------------------------------------------------------
   // Phase 4A (runs first on cold context when mode == "subfirst"):
@@ -160,7 +189,12 @@ int main(int argc, char** argv) {
     NCCL(ncclCommInitRank(&w1, nranks, getId(dir, rank, 0, "subfirst-w1"), rank));
     NCCL(ncclCommInitRank(&w2, nranks, getId(dir, rank, 0, "subfirst-w2"), rank));
     if (ncclFabricShareEnabled()) {
-      CHECK(w2->fabricBound);
+      if (ncclFabricMaxSlots() <= 2) CHECK(w2->fabricBound);
+      if (ncclFabricMaxSlots() == 2) {
+        CHECK(w0->boundFabric && w1->boundFabric && w0->sharedRes != w1->sharedRes);
+        CHECK(w2->sharedRes == w0->sharedRes || w2->sharedRes == w1->sharedRes);
+        if (subFirst) CHECK(subFirst->sharedRes == w1->sharedRes);
+      }
     }
     verifyAllReduce(w0, rank, 1024, 1.0f, s0, "subfirst-w0-ar");
     verifyAllReduce(w1, rank, 1024, 2.0f, s1, "subfirst-w1-ar");

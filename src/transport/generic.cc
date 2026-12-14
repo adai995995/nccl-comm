@@ -19,13 +19,25 @@ ncclResult_t ncclTransportRingConnect(struct ncclComm* comm) {
   struct ringConnInfo* ringInfo = NULL;
   ncclResult_t ret = ncclSuccess;
   if (comm && comm->nRanks > 1) {
-    comm->useGdr = true;
-    comm->useNetPXN = false;
     for (int c = 0; c < comm->nChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
       NCCLCHECKGOTO(ncclTransportP2pConnect(comm, c, 1, &channel->ring.prev, 1, &channel->ring.next, 0), ret, fail);
     }
     NCCLCHECKGOTO(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_RING], 0), ret, fail);
+    // Reused connectors skip NET setup. Collect registration capabilities from the final ring edges.
+    comm->useGdr = true;
+    comm->useNetPXN = false;
+    for (int c = 0; c < comm->nChannels; c++) {
+      const ncclChannel& channel = comm->channels[c];
+      const ncclConnector& recv = channel.peers[channel.ring.prev]->recv[0];
+      const ncclConnector& send = channel.peers[channel.ring.next]->send[0];
+      if (recv.transportComm == &netTransport.recv && !(recv.conn.flags & NCCL_DIRECT_NIC)) comm->useGdr = false;
+      if (send.transportComm == &netTransport.send) {
+        if (!(send.conn.flags & NCCL_DIRECT_NIC)) comm->useGdr = false;
+        // Proxy IDs remain stable when another communicator numbers its ranks differently.
+        if (send.proxyConn.tpRank != comm->proxyState->tpRank) comm->useNetPXN = true;
+      }
+    }
     if (ncclParamLocalRegister() || ncclParamGraphRegister()) {
       NCCLCHECK(ncclCalloc(&ringInfo, comm->nRanks));
       ringInfo[comm->rank].useGdr = comm->useGdr;

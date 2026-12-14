@@ -18,6 +18,10 @@ env.setdefault("NCCL_DEBUG", "WARN")
 processes, logs, codes = [], [], []
 try:
     for rank in range(nranks):
+        if mode == "ring-socket":
+            env.update(NCCL_HOSTID=f"ring-test-{rank}", NCCL_NET="Socket", NCCL_ALGO="Ring",
+                       NCCL_PROTO="Simple", NCCL_NVLS_ENABLE="0", NCCL_MNNVL_ENABLE="0",
+                       NCCL_LOCAL_REGISTER="1", NCCL_FABRIC_SHARE="1", NCCL_FABRIC_SLOTS="1")
         log = (directory / f"rank-{rank}.log").open("w")
         logs.append(log)
         processes.append(subprocess.Popen([binary, str(rank), str(nranks), str(directory), mode],

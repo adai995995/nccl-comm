@@ -827,6 +827,7 @@ struct ncclComm {
 
   // Flag indicating if this communicator shares resources with parent or children
   bool shareResources;
+  uint8_t fabricSlotHint; // one-based bootstrap preference, not a reservation
   int reservedSlot; // one-based pending publication
   bool fabricTicketHeld;
   bool fabricBound;
