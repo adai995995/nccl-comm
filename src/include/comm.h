@@ -140,6 +140,8 @@ struct ncclSharedResources {
   struct ncclComm* owner; /* comm which creates this shared res. */
   bool dynamicPeers;
   struct ncclFabricPeerPages* peerPages;
+  std::mutex p2pHeaderMutex;
+  struct ncclP2pHeaderImport* p2pHeaderImports;
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;

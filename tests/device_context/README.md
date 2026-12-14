@@ -128,3 +128,33 @@ The test keeps all five communicators alive on a single stream and reuses the sa
 - `all_live` follows one small and one large AllReduce per group.
 - `mixed_20`, `mixed_200`, `mixed_1000` and `mixed_2000` count additional operations per process. In each checkpoint round the test verifies every output element on all five groups, then samples memory after synchronization. Each process must report `STEADY` with 2000 operations and 80 checked outputs, followed by `PASS`.
 - `all_destroyed` follows the survivor checks and group teardown. Application buffers are still allocated. The remaining delta can include CUDA runtime state. These snapshots do not measure transient peaks or steady-state bandwidth.
+
+### P2P control pages and buffer capacity
+
+For direct inter-process cuMem writes on one host, the sender allocates a 2 MiB page per peer and assigns a separate 4 KiB control header to each connection. The receiver imports the page once. Page addresses and slice indices stay fixed for the lifetime of the connections. P2P reads with a SIMPLE payload, same-process pointers, indirect transfers, CE copies, MNNVL and legacy IPC keep their original layouts. Use the same build on every rank.
+
+Build the tests from the repository root. The launcher uses a fresh local directory for each run and prints its location.
+
+```sh
+mkdir -p build/test/device_context
+for test in p2p_header_pages buffer_capacity; do
+  g++ -O3 -std=c++17 -Ibuild/include -I/usr/local/cuda/include "tests/device_context/$test.cc" \
+    -Lbuild/lib -L/usr/local/cuda/lib64 -lnccl -lcudart -pthread -o "build/test/device_context/$test"
+done
+export LD_LIBRARY_PATH="$PWD/build/lib:/usr/local/cuda/lib64:$LD_LIBRARY_PATH"
+runner=tests/device_context/run_buffer_test.py
+tests=build/test/device_context
+
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,P2P NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 \
+  NCCL_P2P_READ_ENABLE=0 python3 "$runner" "$tests/p2p_header_pages" 8
+NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0 \
+  python3 "$runner" "$tests/buffer_capacity" 8
+for chunk in 131072 65536 32768; do
+  NCCL_NVLS_ENABLE=1 NCCL_ALGO=NVLS NCCL_PROTO=Simple NCCL_NVLS_CHUNKSIZE="$chunk" \
+    python3 "$runner" "$tests/buffer_capacity" 8
+done
+```
+
+- The lifecycle test expects a multiple of four ranks. It checks Send/Recv, AllReduce, CUDA graph replay after subgroup teardown, surviving communicators and repeated creation. Compare the per-rank `METRIC` lines across builds. In the write case, look for `P2P control page allocated` and `P2P control page imported`. Repeat with `NCCL_P2P_READ_ENABLE=1` to check the read path.
+- The capacity test runs out-of-place FP32 AllReduce. Optional arguments after the rank count specify warmups, samples, comma-separated sizes in bytes, operations per batch and batch count. Defaults are 400, 2048, 4096/1048576/16777216/268435456 bytes, 64 and 9. Each latency sample includes one host call and stream synchronization. Each bandwidth batch uses CUDA events. The launcher takes the slowest rank per iteration or batch and reports nearest-rank percentiles and median bandwidth. Bus bandwidth uses the AllReduce factor `2*(n-1)/n`.
+- Memory is the median per-device change from the application baseline, measured after allocating the maximum payload. Test NVLS on supported hardware and repeat with automatic algorithm selection to check application behavior. Use the same benchmark binary and change the library search path when comparing builds.

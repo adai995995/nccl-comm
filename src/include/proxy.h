@@ -375,6 +375,7 @@ struct ncclProxyState {
   int peerArraySize;  // Size of peerSocks/proxyOps/sharedDevMems arrays (tpNRanks)
   bool dynamicPeers;
   struct ncclProxyFabric* fabric;
+  struct p2pCuMemProxyInfo* p2pHeaderPages; // Owned by the proxy service.
   struct ncclIpcSocket peerIpcSock; // cuMEM API support (UDS)
   uint64_t* peerAddressesUDS; // cuMem API support (UDS)
 
