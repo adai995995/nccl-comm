@@ -145,6 +145,14 @@ NVLDFLAGS  := -L${CUDA_LIB} -lcudart -lrt
 NVCUFLAGS_SYM :=
 NVCUFLAGS_GENK :=
 
+# Diagnostic structures are shared by host and device translation units.
+ifeq ($(BUFFER_PLAN_TRACE),1)
+  CXXFLAGS += -DNCCL_BUFFER_PLAN_TRACE -DNCCL_NET_RECV_TRACE
+  NVCUFLAGS += -DNCCL_BUFFER_PLAN_TRACE
+  NVCUFLAGS_SYM += -DNCCL_BUFFER_PLAN_TRACE
+  NVCUFLAGS_GENK += -DNCCL_BUFFER_PLAN_TRACE
+endif
+
 ########## GCOV ##########
 GCOV ?= 0 # disable by default.
 GCOV_FLAGS := $(if $(filter 0,${GCOV} ${DEBUG}),,--coverage) # only gcov=1 and debug =1

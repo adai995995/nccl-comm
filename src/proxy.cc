@@ -7,6 +7,7 @@
 
 #include "comm.h"
 #include "fabric/net_recv_trace.h"
+#include "fabric/buffer_plan.h"
 #include "alloc.h"
 #include "info.h"
 #include "collectives.h"
@@ -724,6 +725,10 @@ static ncclResult_t SaveProxy(struct ncclComm* comm, struct ncclChannel* channel
          peer, channel->id, connIndex);
     return ncclInternalError;
   }
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  // Inspect only the initial query. Direct GPU peers have no progress callback.
+  if (justInquire) ncclBufferPlanObserve(comm, connector, op, peer, type == proxySend, connIndex);
+#endif
   if (connector->proxyConn.proxyProgress == NULL) return ncclSuccess;
 
   if (justInquire) {

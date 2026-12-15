@@ -7,6 +7,7 @@
 
 #include "enqueue.h"
 #include "fabric/ownership.h"
+#include "fabric/buffer_plan.h"
 #include "argcheck.h"
 #include "coll_net.h"
 #include "gdrwrap.h"
@@ -408,6 +409,9 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     (struct ncclDevKernelArgs*)ncclMemoryStackAlloc(&comm->memScoped, plan->kernelArgsSize, /*align=*/16);
   plan->kernelArgs->comm = comm->devComm;
   plan->kernelArgs->channelMask = plan->channelMask;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  plan->kernelArgs->bufferPlanId = plan->bufferPlanId;
+#endif
   plan->kernelArgs->workStorageType = plan->workStorageType;
 
   // Put batches into the kernel arguments. The first batch for each channel
@@ -1923,6 +1927,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+      ncclBufferPlanBegin(comm, plan);
+#endif
       // finishPlan() promotes ncclDevWorkStorageType[Fifo|Persistent]->Args if the work can fit.
       plan->workStorageType = persistent ? ncclDevWorkStorageTypePersistent : ncclDevWorkStorageTypeFifo;
       plan->cgaClusterSize = comm->config.cgaClusterSize;
@@ -1970,6 +1977,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
           nPlans += 1;
         }
       }
+#ifdef NCCL_BUFFER_PLAN_TRACE
+      ncclBufferPlanEnd(comm, plan);
+#endif
     } while (planner->nTasksColl + planner->nTasksP2p + planner->nTasksBcast != 0 ||
              !ncclIntruQueueEmpty(&planner->collSymTaskQueue) || !ncclIntruQueueEmpty(&planner->collCeTaskQueue) ||
              planner->nTasksRma != 0);

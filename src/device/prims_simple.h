@@ -45,6 +45,11 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   uint32_t connStepSize; // Connection step size in elements
   void* netDeviceHandle;
   uint64_t accSize;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  uint64_t bufferFirst = 0;
+  int bufferPeer = -1;
+  uint8_t bufferIndex = 0, bufferPaths = 0;
+#endif
 
   // Don't use barrier 0 as it's used by the final sync
   __device__ void barrier() {
@@ -157,6 +162,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
         // coverity[dead_error_line]
         ptrs[index] = connEltsFifo + (step % NCCL_STEPS) * connStepSize;
       }
+#ifdef NCCL_BUFFER_PLAN_TRACE
+      // Direct operations can still fall back to the FIFO. Inspect the selected address.
+      if (bufferPeer >= 0 && nelts > 0 && !(flags & Aborted)) {
+        if (!bufferFirst) bufferFirst = globaltimer();
+        bufferPaths |= ptrs[index] == connEltsFifo + (step % NCCL_STEPS) * connStepSize ? 1 : 2;
+      }
+#endif
       if (flags & NetDeviceUnpack) {
         ncclNetDeviceIncrementHead(group, index);
       }
@@ -700,6 +712,13 @@ public:
       if (flags & (RoleWaitSend | RolePostSend))
         loadSendConn(ncclShmem.channel.peers[peer], connIndexSend, collWork ? collWork->direct : 0, sendIpcReg,
                      sendNetReg);
+#ifdef NCCL_BUFFER_PLAN_TRACE
+      if (ncclShmem.args.bufferPlanId && (flags & (RoleWaitRecv | RoleWaitSend)) &&
+          (conn->flags & NCCL_P2P_WRITE) && conn->ptrExchange && !connFifo && connEltsFifo) {
+        bufferPeer = peer;
+        bufferIndex = (flags & RoleWaitSend) ? connIndexSend : connIndexRecv;
+      }
+#endif
 
       // coverity[negative_returns:FALSE] => coverity thinks that index could be -1 but that's not actually the case
       // coverity[var_deref_model] => coverity thinks work can dereferenced if NULL but this is not the case
@@ -818,6 +837,18 @@ public:
     // Make sure all threads are done writing back conn->step and done using
     // ncclShmem.groups[group]
     barrier();
+#ifdef NCCL_BUFFER_PLAN_TRACE
+    // Emit one event per participating wait role, after the existing completion barrier.
+    if (bufferFirst && !(flags & Aborted)) {
+      ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
+      uint64_t last = globaltimer();
+      unsigned pos = atomicAdd(&trace->count, 1u);
+      if (pos < ncclBufferGpuTrace::capacity) {
+        trace->events[pos] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
+                              uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)), bufferPaths};
+      }
+    }
+#endif
 
     if ((flags & DirectRead) && (flags & RoleWaitSend) && P2p) {
       // For sendrecv DirectRead, sender needs to wait for receiver reading data from src.

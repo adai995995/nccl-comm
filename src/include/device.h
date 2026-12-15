@@ -450,6 +450,21 @@ struct ncclProgressCountersBlock {
   uint64_t collOpActive[MAXCHANNELS];
 };
 
+#ifdef NCCL_BUFFER_PLAN_TRACE
+// Local primitive observations, not a grant to write a remote buffer.
+struct ncclBufferAccess {
+  uint64_t first, last;
+  int peer;
+  uint16_t plan;
+  uint8_t channel, index, send, paths;
+};
+struct ncclBufferGpuTrace {
+  static constexpr unsigned capacity = 1u << 17;
+  unsigned count;
+  ncclBufferAccess events[capacity];
+};
+#endif
+
 struct ncclKernelComm {
   int rank;
   int nRanks;
@@ -475,6 +490,9 @@ struct ncclKernelComm {
 
   // GPU-resident progress-counter block; null when GPU progress counters are disabled.
   struct ncclProgressCountersBlock* progressCounters;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  ncclBufferGpuTrace* bufferTrace;
+#endif
 };
 
 struct alignas(16) ncclKernelCommAndChannels {
@@ -492,6 +510,9 @@ struct alignas(16) ncclDevKernelArgs {
   struct ncclKernelComm* comm;
   uint64_t channelMask;
   enum ncclDevWorkStorageType workStorageType;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  uint16_t bufferPlanId; // Use existing padding. Zero disables device recording.
+#endif
   uint32_t workMask;
   void* workBuf;
   // A channel's first batch is at `blockIdx.x`. Use `nextJump` to follow rest of list.

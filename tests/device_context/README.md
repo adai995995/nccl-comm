@@ -295,3 +295,60 @@ least one measured receive outstanding as denominator. Group peaks preserve
 proxy, NIC, channel and capacity boundaries. They describe the observed run
 only. Changing the lifetime or aliasing any buffers requires separate checks
 for flow control, ordering and forward progress.
+
+### Buffer plans and shadow pool replay (Linux)
+
+Use a clean build tree. The following switch enables host and GPU tracing and
+the dedicated NET receive trace described above. Build every translation unit
+with the same switch. For CMake, configure with `-DBUFFER_PLAN_TRACE=ON`.
+
+```sh
+make -j src.build BUFFER_PLAN_TRACE=1
+```
+
+Compile and run the same benchmark as above, setting the following variables
+before each rank starts. Use a new directory for each process and invocation.
+
+```sh
+unset NCCL_NET_RECV_TRACE_DIR
+export NCCL_BUFFER_PLAN_TRACE_DIR="$RUN_DIR/trace-$GLOBAL_RANK"
+mkdir -p "$NCCL_BUFFER_PLAN_TRACE_DIR"
+```
+
+Wait for all ranks to exit normally. Check benchmark correctness, the expected
+number of communicators, and warnings about missing files or incomplete traces.
+Run the analyzer once per process on a single GPU. It checks record counts,
+the candidate layout and the NET replay against the raw receive trace.
+
+```sh
+python3 tests/device_context/analyze_buffer_plan.py "$NCCL_BUFFER_PLAN_TRACE_DIR"
+python3 tests/device_context/test_analyze_buffer_plan.py
+c++ -std=c++11 -O2 -Isrc/fabric tests/device_context/test_buffer_shadow.cc -o build/test_buffer_shadow
+build/test_buffer_shadow
+```
+
+- Stage 3.1 records plan metadata (P), queried connections (E) and observed
+  SIMPLE primitive accesses (G) in one `plan-*` file per communicator. The
+  header M includes record counts, drops and the SIMPLE slice size. A local
+  candidate block identifies one P2P Write SIMPLE receive connector within a
+  plan. The sum of candidates across plans counts repeated requests. Compare
+  `max_plan_blocks` with actual FIFO, bypass-only and unknown observations.
+  CE, RMA and symmetric plans have no guaranteed connector coverage.
+- Stage 3.2 replays NET receives when the progress thread exits. Each
+  `shadow-*` pairs with a `recv-*` file. Blocks are interchangeable in this
+  simulation only within the same proxy, GPU, NIC and byte size. Each accepted
+  receive borrows a block until the proxy observes the last GPU acknowledgement
+  and completes any receive-consumed callback. `shadow_peak_blocks` sums the
+  separate class peaks. `peak_buffers` measures simultaneous occupancy across
+  all classes. These statistics include warmup and teardown checks.
+- For local P2P the analyzer replays receive-side FIFO windows per GPU and
+  size. `local_peak_blocks` and `local_reuses` count hypothetical slots and
+  repeat borrows. The window starts when a wait thread selects its address and
+  ends after the primitive barrier. A remote write may start earlier. Missing
+  observations, graph replays sharing a plan ID, and unobserved paths limit
+  interpretation. Do not infer safe reuse or size a real pool from these peaks.
+- The trace holds up to 32,768 plans, 262,144 edges and 131,072 GPU records
+  per communicator. Device scratch alone uses about 4 MiB per traced communicator
+  before allocation rounding. The analyzer rejects dropped records. Use a normal
+  build for latency, bandwidth and footprint measurements. Both stages leave
+  the actual transport buffers, credits and address mappings unchanged.

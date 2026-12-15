@@ -29,6 +29,7 @@
 #include "fabric/channel_slab.h"
 #include "fabric/device_fabric.h"
 #include "fabric/ownership.h"
+#include "fabric/buffer_plan.h"
 #include "fabric/fabric_atlas.h"
 #include "fabric/group_compiler.h"
 #include "argcheck.h"
@@ -302,6 +303,9 @@ static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  ncclBufferTraceFree(comm);
+#endif
   ncclFabricForget(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));
@@ -762,6 +766,9 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   tmpCommAndChans.comm.p2pChunkSize = comm->p2pChunkSize;
   tmpCommAndChans.comm.p2pCrossClique = comm->p2pCrossClique;
   tmpCommAndChans.comm.channels = &devCommAndChans->channels[0];
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  ncclBufferTraceInit(comm, &tmpCommAndChans.comm, deviceStream);
+#endif
 
   comm->workArgsBytes = std::min<size_t>(ncclParamWorkArgsBytes(), ncclMaxKernelArgsSize(comm->cudaArch));
 
@@ -3334,6 +3341,10 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
     while (comm->localPersistentRefs != 0) {
       NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/true), ret, fail);
     }
+#ifdef NCCL_BUFFER_PLAN_TRACE
+    if (drainStatus == ncclSuccess && !COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire))
+      ncclBufferTraceDump(comm);
+#endif
     while (!ncclIntruQueueEmpty(&comm->legacyRegCleanupQueue)) {
       struct ncclCommCallback* cb = ncclIntruQueueDequeue(&comm->legacyRegCleanupQueue);
       ncclResult_t cbStatus = cb->fn(comm, cb);

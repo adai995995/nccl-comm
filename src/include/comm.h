@@ -365,6 +365,10 @@ struct ncclKernelPlan {
   // be the first member.
   struct ncclCommCallback reclaimer;
 
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  uint16_t bufferPlanId;
+#endif
+
   struct ncclComm* comm;
   struct ncclKernelPlan* next;
 
@@ -861,6 +865,9 @@ struct ncclComm {
   struct ncclProgressCountersBlock* hostCountersBlock;
   // Device counters written by kernels.
   struct ncclProgressCountersBlock* deviceCountersBlock;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  struct ncclBufferTrace* bufferTrace;
+#endif
   // CPU/GPU timer offset cached per device.
   int64_t gpuTimerOffsetNs;
   // Intrusive link in the per-device progress-counter registration list.
