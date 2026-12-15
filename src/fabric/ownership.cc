@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  *************************************************************************/
 #include "fabric/ownership.h"
+#include "fabric/buffer_manager.h"
+#include <cinttypes>
 #include "bootstrap.h"
 #include "comm.h"
 #include "param.h"
@@ -107,6 +109,12 @@ void drop(ncclComm* comm, std::vector<Candidate>* candidates) {
   for (const auto& item : it->second) {
     auto* conn = item.first;
     auto& u = ledger->users.at(conn);
+    if (comm->context && comm->context->bufferManager && conn->proxyConn.sameProcess &&
+        ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask)) {
+      uint64_t id = ncclBufferConnectionId(comm->context->bufferManager, conn->proxyConn.connection);
+      if (id) INFO(NCCL_ALLOC, "BUFFER_USER comm=%" PRIu64 " allocation=%" PRIu64 " channel=%d peer=%d send=%d",
+                   comm->commHash, id, item.second.channel, item.second.peer, int(item.second.send));
+    }
     if (!candidates) u.pinned = true;
     --u.count;
     INFO(NCCL_ALLOC, "FABRIC_DROP comm=%p connector=%p proxyConn=%p users=%u pinned=%d",

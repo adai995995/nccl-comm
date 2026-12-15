@@ -352,3 +352,59 @@ build/test_buffer_shadow
   before allocation rounding. The analyzer rejects dropped records. Use a normal
   build for latency, bandwidth and footprint measurements. Both stages leave
   the actual transport buffers, credits and address mappings unchanged.
+
+### Context buffer registry and live receive leases (Stage 3.3 A/B)
+
+Use a regular build to enable accounting at runtime. It defaults to off.
+Set these variables for each rank before launching the benchmark.
+
+```sh
+export NCCL_BUFFER_MANAGER=1
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC
+export NCCL_FABRIC_TRACK=1
+```
+
+One registry lives in each CUDA context. Only the allocating transport registers
+device storage. Dedicated NET banks, shared NET pages, P2P send and receive
+storage and packed P2P headers count once. Imported mappings add no bytes.
+Protocol and control ranges describe parts of the same allocation. Sizes use
+the mapped extent where available and fall back to the requested size. Counts
+track ownership across suspend and resume. They exclude driver memory, NVLS,
+user buffers and other resources outside these transports.
+
+- `BUFFER_USAGE` samples the context totals during communicator teardown.
+- `BUFFER_USER` associates a communicator with a locally owned allocation when
+  the Fabric connector ledger drops that user. Enable Fabric sharing and either
+  tracking or reclaim to obtain these lines. A shared page may serve many
+  connectors without a one-to-one allocation ID. Missing lines do not imply
+  that a communicator never used a buffer.
+- `BUFFER_MANAGER` summarizes one context lifetime. `peakBytes` covers registered
+  allocations. `peakLeaseBytes` covers only single-sub, dedicated, unregistered
+  GDR SIMPLE receives at connector index zero. Their difference cannot measure
+  waste. P2P and NET send storage currently have no online leases.
+
+A lease records the existing SIMPLE slice just before the initial receive post.
+An unaccepted post cancels it. The final GPU acknowledgement and completion
+of any receive-consumed callback allow retirement. An unfinished lease at
+unregister counts as abandoned. Missing observations and invalid retirements
+increment errors. Communication always uses the original pointers and credits.
+The registry neither moves storage nor limits concurrency.
+
+Run the CPU-only checks from the repository root.
+
+```sh
+c++ -std=c++11 -O2 -pthread -DNCCL_TEST_COUNT_NEW -Isrc/fabric \
+  tests/device_context/test_buffer_manager.cc src/fabric/buffer_manager.cc \
+  -o /tmp/test_buffer_manager
+/tmp/test_buffer_manager
+```
+
+For one GPU per process, save a separate complete log including the final
+`PASS rank` line for each rank. Check each log after normal exit. The optional
+second command uses a trace build and the per-rank trace directory described
+above to cross-check accepted receive counts and peak occupancy.
+
+```sh
+python3 tests/device_context/check_buffer_manager.py "$RANK_LOG"
+python3 tests/device_context/check_buffer_manager.py "$RANK_LOG" --trace "$NCCL_BUFFER_PLAN_TRACE_DIR"
+```

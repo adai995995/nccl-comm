@@ -2,7 +2,7 @@
 #ifndef NCCL_FABRIC_BUFFER_SHADOW_H_
 #define NCCL_FABRIC_BUFFER_SHADOW_H_
 
-#include <stdint.h>
+#include "buffer_lease.h"
 #include <memory>
 #include <new>
 
@@ -10,17 +10,13 @@
 // lifetime a distinct epoch, including after a reset or resize.
 class ncclBufferShadowPool {
  public:
-  struct Lease {
-    uint64_t epoch;
-    uint32_t block;
-    uint64_t generation;
-  };
+  using Lease = ncclBufferTicket;
 
   ncclBufferShadowPool(uint64_t epoch, uint32_t capacity) noexcept
       : epoch_(epoch), capacity_(capacity),
         blocks_(capacity ? new (std::nothrow) Block[capacity] : nullptr) {
     if (blocks_) {
-      for (uint32_t i = 0; i < capacity_; ++i) blocks_[i] = Block{0, i + 1};
+      for (uint32_t i = 0; i < capacity_; ++i) blocks_[i] = Block{{0}, i + 1};
     }
   }
 
@@ -41,8 +37,7 @@ class ncclBufferShadowPool {
       const uint32_t id = firstFree_;
       Block& block = blocks_[id];
       firstFree_ = block.next;
-      block.generation = ++lastGeneration_;
-      out[i] = Lease{epoch_, id, block.generation};
+      out[i] = block.slot.issue(epoch_, id, ++lastGeneration_);
     }
     active_ += n;
     if (active_ > peak_) peak_ = active_;
@@ -51,10 +46,9 @@ class ncclBufferShadowPool {
 
   // The transport must establish that all accesses have completed first.
   bool retire(const Lease& lease) noexcept {
-    if (!valid() || lease.epoch != epoch_ || lease.block >= capacity_ || !lease.generation) return false;
+    if (!valid() || lease.block >= capacity_) return false;
     Block& block = blocks_[lease.block];
-    if (block.generation != lease.generation) return false;
-    block.generation = 0;
+    if (!block.slot.retire(epoch_, lease)) return false;
     block.next = firstFree_;
     firstFree_ = lease.block;
     --active_;
@@ -63,7 +57,7 @@ class ncclBufferShadowPool {
 
  private:
   struct Block {
-    uint64_t generation; // Zero while free.
+    ncclBufferLeaseSlot slot;
     uint32_t next;       // Free list ends at capacity_.
   };
 

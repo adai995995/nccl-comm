@@ -12,6 +12,7 @@
 #include "shmutils.h"
 #include "p2p.h"
 #include "transport.h"
+#include "fabric/buffer_manager.h"
 #include "mem_manager.h"
 #include "shm.h"
 #include "register_inline.h"
@@ -110,6 +111,7 @@ struct p2pResources {
 struct p2pCuMemProxyInfo {
   struct ncclP2pBuff p2pBuff;
   p2pCuMemProxyInfo* next;
+  ncclBufferRecord* headerPage;
   int headerPeer;
   int refs;
 };
@@ -429,6 +431,31 @@ static int headerPeerId(ncclComm* comm, int rank) {
   return comm->sharedRes->dynamicPeers ? comm->peerIds[rank] : comm->topParentRanks[rank];
 }
 
+// Only the allocating proxy owns a record. The setup RPC carries an aligned size,
+// so the read/write layout cannot in general be reconstructed from its request.
+// Fill in the actual slices for a local owner once the service publishes setup.
+static void describeP2pBuffer(ncclComm* comm, ncclProxyConnector* proxy, p2pConnectInfo* info,
+                              int channel, int peer, int index) {
+  if (!comm->proxyState->bufferManager || !proxy->initialized || !proxy->sameProcess || proxy->rank != comm->rank)
+    return;
+  ncclProxyConnection* connection = proxy->connection;
+  if (!connection || COMPILER_ATOMIC_LOAD(&connection->state, std::memory_order_acquire) != connSetupDone ||
+      !connection->sameProcess || connection->transport != TRANSPORT_P2P)
+    return;
+  auto* record = connection->p2pBuffer;
+  if (!record) return; // Includes slices of an already registered control page.
+  ncclBufferEndpoint(record, channel, headerPeerId(comm, peer), index);
+  if (connection->send && useMemcpy) return; // CE staging layout is known to the proxy.
+  char* base = static_cast<char*>(info->p2pBuff.directPtr);
+  char* cursor = base + (connection->send ? sizeof(ncclSendMem) : sizeof(ncclRecvMem));
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
+    // P2P Read places SIMPLE on the sender. All other slices belong to the receiver.
+    if (bool(connection->send) != (info->read && p == NCCL_PROTO_SIMPLE)) continue;
+    ncclBufferRange(record, p, cursor, comm->buffSizes[p]);
+    cursor += comm->buffSizes[p];
+  }
+}
+
 static ncclResult_t importHeader(ncclComm* comm, int rank, ncclP2pBuff* buff, p2pResources* resources,
                                  ncclSendMem** header) {
   if (buff->size != CUDA_IPC_MIN || buff->headerIndex < 1 || buff->headerIndex > headersPerPage)
@@ -559,6 +586,7 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     if (info->p2pBuff.headerIndex) resources->sendDevMem += info->p2pBuff.headerIndex - 1;
     resources->sendMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
   }
+  describeP2pBuffer(comm, &send->proxyConn, info, channelId, peerInfo->rank, connIndex);
 
   return ncclSuccess;
 }
@@ -630,6 +658,7 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   NCCLCHECK(p2pMap(comm, &recv->proxyConn, myInfo, comm->peerInfo + info->rank, &info->p2pBuff,
                    (void**)&resources->recvDevMem, &resources->recvMemIpc));
   resources->recvMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
+  describeP2pBuffer(comm, &recv->proxyConn, info, channelId, peerInfo->rank, connIndex);
   return ncclSuccess;
 }
 
@@ -789,6 +818,33 @@ ncclResult_t p2pRecvFree(struct ncclComm* comm, struct ncclConnector* recv) {
   return ncclSuccess;
 }
 
+// Match the mapped size for cuMem, including any device-specific rounding.
+// For legacy allocations only the requested extent is known.
+static size_t p2pBufferBytes(void* ptr, size_t requested) {
+#if CUDART_VERSION >= 11030
+  if (ncclCuMemEnable()) {
+    size_t bytes = 0;
+    if (CUPFN(cuMemGetAddressRange)(nullptr, &bytes, (CUdeviceptr)ptr) != CUDA_SUCCESS) return requested;
+    return bytes;
+  }
+#endif
+  return requested;
+}
+
+static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connection, void* ptr, size_t requested) {
+  if (!state->bufferManager || !ptr) return;
+  auto kind = connection->send ? ncclBufferP2pSend : ncclBufferP2pRecv;
+  connection->p2pBuffer = ncclBufferRegister(state->bufferManager, ptr, p2pBufferBytes(ptr, requested),
+                                             kind, -1, -1, -1, -1, connection);
+  if (!connection->p2pBuffer) return;
+  if (connection->send && useMemcpy) {
+    ncclBufferRange(connection->p2pBuffer, NCCL_PROTO_SIMPLE, ptr, requested);
+  } else {
+    ncclBufferRange(connection->p2pBuffer, ncclBufferControl, ptr,
+                    connection->send ? sizeof(ncclSendMem) : sizeof(ncclRecvMem));
+  }
+}
+
 // The proxy service serializes setup and teardown. Never recycle a slice while
 // the page is live: other connectors and captured graphs keep their addresses.
 static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* connection, ncclP2pRequest* req,
@@ -811,6 +867,12 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
     page->headerPeer = req->headerPeer;
     page->next = state->p2pHeaderPages;
     state->p2pHeaderPages = page;
+    if (state->bufferManager) {
+      size_t bytes = p2pBufferBytes(buf.directPtr, buf.size);
+      page->headerPage = ncclBufferRegister(state->bufferManager, buf.directPtr, bytes, ncclBufferP2pHeader,
+                                            -1, req->headerPeer - 1, -1, -1);
+      if (page->headerPage) ncclBufferRange(page->headerPage, ncclBufferControl, buf.directPtr, buf.size);
+    }
     INFO(NCCL_P2P, "P2P control page allocated for peer %d size %zu", req->headerPeer - 1, buf.size);
   } else {
 #if CUDART_VERSION >= 11030
@@ -842,6 +904,7 @@ static ncclResult_t p2pSendProxySetup(struct ncclProxyConnection* connection, st
     connection->transportResources = proxyInfo;
 
     NCCLCHECK(ncclCudaCalloc(&proxyInfo->ceDevBuff, proxyState->buffSizes[NCCL_PROTO_SIMPLE], proxyState->memManager));
+    registerP2pBuffer(proxyState, connection, proxyInfo->ceDevBuff, proxyState->buffSizes[NCCL_PROTO_SIMPLE]);
 
     // Create a SHM segment for the peer to attach to
     shmSize = sizeof(struct ncclSendMem) + sizeof(struct ncclRecvMem);
@@ -874,6 +937,7 @@ static ncclResult_t p2pSendProxySetup(struct ncclProxyConnection* connection, st
     } else {
       connection->transportResources = p2pBuff->directPtr;
     }
+    registerP2pBuffer(proxyState, connection, p2pBuff->directPtr, p2pBuff->size);
   }
   *done = 1;
   return ncclSuccess;
@@ -899,6 +963,7 @@ static ncclResult_t p2pRecvProxySetup(struct ncclProxyConnection* connection, st
   } else {
     connection->transportResources = p2pBuff->directPtr;
   }
+  registerP2pBuffer(proxyState, connection, p2pBuff->directPtr, p2pBuff->size);
   *done = 1;
   return ncclSuccess;
 }
@@ -933,6 +998,11 @@ static ncclResult_t p2pDeregisterMemHandle(struct ncclProxyConnection* connectio
   return ncclSuccess;
 }
 
+// Preserve best-effort transport teardown if CUDA has already shut down.
+static void freeP2pBuffer(ncclProxyState* state, void* ptr, ncclBufferRecord*& record) {
+  if (ncclCudaFree(ptr, state->memManager) == ncclSuccess) ncclBufferUnregister(record);
+}
+
 static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
     struct proxyMemHandle* memHandle = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
@@ -948,6 +1018,7 @@ static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, str
       NCCLCHECK(ncclShmIpcClose(&proxyInfo->desc));
       NCCLCHECK(ncclCudaHostFree(proxyInfo->ceRecvMem));
       NCCLCHECK(ncclCudaFree(proxyInfo->ceDevBuff, proxyState->memManager));
+      ncclBufferUnregister(connection->p2pBuffer);
       CUDACHECK(cudaStreamDestroy(proxyInfo->stream));
       for (int i = 0; i < NCCL_STEPS; i++) {
         CUDACHECK(cudaEventDestroy(proxyInfo->events[i]));
@@ -968,12 +1039,12 @@ static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, str
         struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
         INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
         ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
-        ncclCudaFree(p2pBuff->directPtr, proxyState->memManager);
+        auto& record = proxyInfo->headerPeer ? proxyInfo->headerPage : connection->p2pBuffer;
+        freeP2pBuffer(proxyState, p2pBuff->directPtr, record);
         free(proxyInfo);
       }
     } else {
-      // Do not check return code as CUDA may have already shut down
-      ncclCudaFree(connection->transportResources, proxyState->memManager);
+      freeP2pBuffer(proxyState, connection->transportResources, connection->p2pBuffer);
     }
   }
   return ncclSuccess;
@@ -993,12 +1064,11 @@ static ncclResult_t p2pRecvProxyFree(struct ncclProxyConnection* connection, str
       struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
       INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
       ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
-      ncclCudaFree(p2pBuff->directPtr, proxyState->memManager);
+      freeP2pBuffer(proxyState, p2pBuff->directPtr, connection->p2pBuffer);
       free(proxyInfo);
     }
   } else {
-    // Do not check return code as CUDA may have already shut down
-    ncclCudaFree(connection->transportResources, proxyState->memManager);
+    freeP2pBuffer(proxyState, connection->transportResources, connection->p2pBuffer);
   }
   return ncclSuccess;
 }

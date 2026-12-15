@@ -11,7 +11,9 @@
 #include "param.h"
 #include "enqueue.h"
 #include "fabric/channel_slab.h"
+#include "fabric/buffer_manager.h"
 #include "fabric/device_fabric.h"
+#include <cinttypes>
 #include <mutex>
 #include <memory>
 
@@ -36,6 +38,8 @@ static ncclCudaContext* cxtListHead = nullptr;
 static std::mutex cxtListMutex;
 
 int64_t ncclParamSetStackSize();
+NCCL_PARAM(BufferManager, "BUFFER_MANAGER", 0);
+static_assert(NCCL_NUM_PROTOCOLS == ncclBufferProtocolCount, "Update the buffer range layout for new protocols");
 
 static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   // Only the registry's initializing thread runs this sequence. Keep device
@@ -52,6 +56,10 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   }
   if (kernelTime) *kernelTime = warmupTime + (clockNano() - start);
   NCCLCHECK(ncclStrongStreamConstruct(&cxt->launchOrder));
+  if (ncclParamBufferManager() == 1) {
+    cxt->bufferManager = ncclBufferManagerCreate(cxt->cudaDev);
+    if (!cxt->bufferManager) WARN("Could not create the context buffer registry");
+  }
   INFO(NCCL_INIT, "ContextEnv: initialized context %p cudaDev %d", cxt->hcontext, cxt->cudaDev);
   return ncclSuccess;
 }
@@ -169,6 +177,15 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     // Destroy resources held in cxt
     ncclDeviceFabricDestroyRegistry(cxt);
     ncclControlSlabPoolDestroy(cxt);
+    if (cxt->bufferManager) {
+      const auto s = ncclBufferSummary(cxt->bufferManager);
+      INFO(NCCL_ALLOC, "BUFFER_MANAGER device=%d registered=%" PRIu64 " unregistered=%" PRIu64
+           " remaining=%" PRIu64 " peakBytes=%" PRIu64 " issued=%" PRIu64 " canceled=%" PRIu64
+           " released=%" PRIu64 " abandoned=%" PRIu64 " active=%" PRIu64 " peakLeaseBytes=%" PRIu64
+           " errors=%" PRIu64, cxt->cudaDev, s.registered, s.unregistered, s.residentBytes, s.peakBytes,
+           s.issued, s.canceled, s.released, s.abandoned, s.active, s.peakActiveBytes, s.errors);
+      ncclBufferManagerDestroy(cxt->bufferManager);
+    }
     if (cxt->initState == ncclCudaContext::Ready) {
       ncclStrongStreamDestruct(&cxt->launchOrder);
     } else {

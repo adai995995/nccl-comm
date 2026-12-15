@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "fabric/buffer_manager.h"
 #include "fabric/net_recv_trace.h"
 #include "net.h"
 #include "graph.h"
@@ -106,6 +107,7 @@ struct ncclNetPeerEntry {
 
 struct sendNetResources {
   struct connectMap map;
+  ncclBufferRecord* bufferRecord;
   struct ncclNetPeerEntry* peerEntry;
   void* netSendComm;
   struct ncclSendMem* sendMem;
@@ -137,6 +139,7 @@ struct sendNetResources {
 
 struct recvNetResources {
   struct connectMap map;
+  ncclBufferRecord* bufferRecord;
   struct ncclNetPeerEntry* peerEntry;
   void* netListenComm;
   void* netRecvComm;
@@ -769,8 +772,8 @@ static int sharedPageIndex(const ncclProxyState* state, int producer, int channe
 // rounded mapping size, never the sum of protocol slices or imported aliases.
 // Legacy cudaMalloc has only a requested size here. A failed VMM query is
 // reported as unknown (zero) and must not affect the transport.
-static size_t netBufferBytes(void* ptr, size_t requested) {
-  if (!ptr || !ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask)) return 0;
+static size_t netBufferBytes(void* ptr, size_t requested, bool managed = false) {
+  if (!ptr || (!managed && !ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask))) return 0;
 #if CUDART_VERSION >= 11030
   if (ncclCuMemEnable()) {
     size_t bytes = 0;
@@ -792,11 +795,35 @@ static void logNetOwner(const char* event, ncclProxyState* state, ncclProxyConne
        !!ncclCuMemEnable());
 }
 
+// The proxy owns the bank. Imported aliases and individual MR handles do not
+// own additional memory. A dynamic sender tag is not an owner-local peer ID.
+template <typename Resources>
+static void recordNetBank(ncclProxyState* state, ncclProxyConnection* connection, Resources* resources) {
+  auto* map = &resources->map;
+  auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
+  const size_t bytes = netBufferBytes(mem.gpuPtr, mem.size, state->bufferManager != nullptr);
+  logNetOwner("alloc", state, connection, resources->channelId, -1, mem.gpuPtr, mem.size, bytes);
+  if (!state->bufferManager) return;
+  const auto kind = connection->send ? ncclBufferNetSend : ncclBufferNetRecv;
+  const int peer = state->dynamicPeers ? -1 : resources->tpRemoteRank;
+  resources->bufferRecord = ncclBufferRegister(state->bufferManager, mem.gpuPtr, bytes ? bytes : mem.size, kind,
+                                               resources->channelId, peer, resources->connIndex, resources->netDev,
+                                               connection);
+  if (!resources->bufferRecord) return;
+  for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
+    if (NCCL_NET_MAP_DEV_MEM(map, buffs[p])) {
+      ncclBufferRange(resources->bufferRecord, p, NCCL_NET_MAP_GET_POINTER(map, gpu, buffs[p]),
+                      resources->buffSizes[p]);
+    }
+  }
+}
+
 static ncclResult_t freeNetBuffer(ncclProxyState* state, ncclProxyConnection* connection, int channel,
-                                  int page, void* ptr, size_t requested) {
+                                  int page, void* ptr, size_t requested, ncclBufferRecord*& record) {
   if (!ptr) return ncclSuccess;
   size_t bytes = netBufferBytes(ptr, requested);
   NCCLCHECK(ncclCudaFree(ptr, state->memManager));
+  if (record) ncclBufferUnregister(record);
   logNetOwner("free", state, connection, channel, page, ptr, requested, bytes);
   return ncclSuccess;
 }
@@ -834,8 +861,15 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
     } else {
       NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
     }
-    logNetOwner("alloc", proxyState, connection, channelId, index, state->cudaBuff, state->size,
-                netBufferBytes(state->cudaBuff, state->size));
+    const size_t bytes = netBufferBytes(state->cudaBuff, state->size, proxyState->bufferManager != nullptr);
+    logNetOwner("alloc", proxyState, connection, channelId, index, state->cudaBuff, state->size, bytes);
+    if (proxyState->bufferManager) {
+      // The same page can service many channels, peers and network devices.
+      const auto kind = type == 0 ? ncclBufferNetSharedSend : ncclBufferNetSharedRecv;
+      state->bufferRecord = ncclBufferRegister(proxyState->bufferManager, state->cudaBuff, bytes ? bytes : state->size,
+                                               kind, -1, -1, -1, -1);
+      if (state->bufferRecord) ncclBufferRange(state->bufferRecord, NCCL_PROTO_SIMPLE, state->cudaBuff, state->size);
+    }
   }
   if (!cuda && state->hostBuff == NULL) {
     NCCLCHECK(ncclCudaHostCalloc(&state->hostBuff, state->size));
@@ -870,7 +904,8 @@ static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, i
       if (!connection->sameProcess || ncclCuMemEnable()) {
         NCCLCHECK(ncclP2pFreeShareableBuffer(&state->ipcDesc));
       }
-      NCCLCHECK(freeNetBuffer(proxyState, connection, channelId, index, state->cudaBuff, state->size));
+      NCCLCHECK(freeNetBuffer(proxyState, connection, channelId, index, state->cudaBuff, state->size,
+                              state->bufferRecord));
     }
     if (state->hostBuff) NCCLCHECK(ncclCudaHostFree(state->hostBuff));
   }
@@ -1150,8 +1185,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
       }
       auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
       mem.cpuPtr = mem.gpuPtr;
-      logNetOwner("alloc", proxyState, connection, resources->channelId, -1, mem.gpuPtr, mem.size,
-                  netBufferBytes(mem.gpuPtr, mem.size));
+      recordNetBank(proxyState, connection, resources);
     }
   }
   if (map->sameProcess) {
@@ -1329,8 +1363,7 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
       }
       auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
       mem.cpuPtr = mem.gpuPtr;
-      logNetOwner("alloc", proxyState, connection, resources->channelId, -1, mem.gpuPtr, mem.size,
-                  netBufferBytes(mem.gpuPtr, mem.size));
+      recordNetBank(proxyState, connection, resources);
     }
   }
   NCCLCHECK(ncclCudaHostCalloc(&map->mems[NCCL_NET_MAP_HOSTMEM].cpuPtr, map->mems[NCCL_NET_MAP_HOSTMEM].size));
@@ -1422,7 +1455,8 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
       NCCLCHECK(ncclShmIpcClose(&mems[NCCL_NET_MAP_HOSTMEM].createDesc));
     }
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
-                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size));
+                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size,
+                            resources->bufferRecord));
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {
@@ -1481,7 +1515,8 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     struct connectMapMem* mems = resources->map.mems;
     NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
-                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size));
+                            mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size,
+                            resources->bufferRecord));
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {
@@ -1688,14 +1723,14 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
   return ncclSuccess;
 }
 
-#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
 // Only a dedicated GDR SIMPLE receive owns one independent device slice.
 // Shared and registered transfers can refer to a different physical buffer.
-static bool traceDedicatedRecv(ncclProxyArgs* args, ncclProxySubArgs* sub, recvNetResources* res) {
+static bool isDedicatedRecv(ncclProxyArgs* args, ncclProxySubArgs* sub, recvNetResources* res) {
   return args->protocol == NCCL_PROTO_SIMPLE && args->nsubs == 1 && !sub->reg && !res->shared &&
          res->useGdr && res->connIndex == 0;
 }
 
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
 static void recordRecv(ncclProxyState* state, ncclProxyArgs* args, recvNetResources* res, uint64_t ns, char kind) {
   ncclNetRecvTrace::record(ns, kind, res->traceId, args->commHash, args->opCount, res->channelId,
                            res->tracePeer, state->cudaDev, res->netDev, res->buffSizes[NCCL_PROTO_SIMPLE]);
@@ -1828,12 +1863,24 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
                                 (subCount == 1);
         if (!checkedNetAttr++) setXferNetAttrs(proxyState, args, 0);
         if (ignoreCompletion) *requestPtr = (void*)NCCL_NET_OPTIONAL_RECV_COMPLETION;
+        // Keep using the original address even if tracking fails. A null
+        // request at step zero means that the plugin will be polled again.
+        bool reserved = false;
+        if (step == 0 && proxyState->bufferManager && isDedicatedRecv(args, subGroup, resources)) {
+          reserved = ncclBufferTryAcquire(resources->bufferRecord, p, args->commHash, args->opCount,
+                                          &args->bufferLease);
+          if (!reserved) ncclBufferRecordError(proxyState->bufferManager);
+        }
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
         // Failed posts do not start ownership. Include time inside the successful irecv.
-        uint64_t startNs = step == 0 && traceDedicatedRecv(args, subGroup, resources) ? ncclNetRecvTrace::now() : 0;
+        uint64_t startNs = step == 0 && isDedicatedRecv(args, subGroup, resources) ? ncclNetRecvTrace::now() : 0;
 #endif
-        NCCLCHECK(proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles, phandles,
-                                             requestPtr));
+        ncclResult_t post = proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles,
+                                                        phandles, requestPtr);
+        if (reserved && ((post != ncclSuccess && post != ncclInProgress) || !*requestPtr) &&
+            !ncclBufferCancel(&args->bufferLease))
+          ncclBufferRecordError(proxyState->bufferManager);
+        NCCLCHECK(post);
         if (*requestPtr) {
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
           if (startNs) recordRecv(proxyState, args, resources, startNs, 'B');
@@ -1989,11 +2036,13 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             ncclProfilerStopProxyStepEvent(s + i, args, doneStepId);
             args->idle = 0;
             if (sub->done == sub->nsteps) {
-#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
               // The GPU acknowledged the last slice and irecvConsumed has returned.
-              if (traceDedicatedRecv(args, sub, resources))
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+              if (isDedicatedRecv(args, sub, resources))
                 recordRecv(proxyState, args, resources, ncclNetRecvTrace::now(), 'E');
 #endif
+              if (args->bufferLease.record && !ncclBufferRelease(&args->bufferLease))
+                ncclBufferRecordError(proxyState->bufferManager);
               args->done++;
               if (sub->ringAlgo && sub->ringAlgo->decRefCount() == 0) delete sub->ringAlgo;
               sub->ringAlgo = NULL;

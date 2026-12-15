@@ -30,6 +30,8 @@
 #include "fabric/device_fabric.h"
 #include "fabric/ownership.h"
 #include "fabric/buffer_plan.h"
+#include "fabric/buffer_manager.h"
+#include <cinttypes>
 #include "fabric/fabric_atlas.h"
 #include "fabric/group_compiler.h"
 #include "argcheck.h"
@@ -306,6 +308,16 @@ static ncclResult_t commFree(ncclComm_t comm) {
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceFree(comm);
 #endif
+  if (comm->context && comm->context->bufferManager && ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask)) {
+    const auto s = ncclBufferSummary(comm->context->bufferManager);
+    INFO(NCCL_ALLOC, "BUFFER_USAGE device=%d owned=%" PRIu64 " netRecv=%" PRIu64 " netSend=%" PRIu64
+         " sharedRecv=%" PRIu64 " sharedSend=%" PRIu64 " p2pRecv=%" PRIu64 " p2pSend=%" PRIu64
+         " headers=%" PRIu64 " simple=%" PRIu64 " ll=%" PRIu64 " ll128=%" PRIu64 " control=%" PRIu64,
+         comm->cudaDev, s.residentBytes, s.byKind[ncclBufferNetRecv], s.byKind[ncclBufferNetSend],
+         s.byKind[ncclBufferNetSharedRecv], s.byKind[ncclBufferNetSharedSend], s.byKind[ncclBufferP2pRecv],
+         s.byKind[ncclBufferP2pSend], s.byKind[ncclBufferP2pHeader], s.ranges[NCCL_PROTO_SIMPLE],
+         s.ranges[NCCL_PROTO_LL], s.ranges[NCCL_PROTO_LL128], s.ranges[ncclBufferControl]);
+  }
   ncclFabricForget(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));

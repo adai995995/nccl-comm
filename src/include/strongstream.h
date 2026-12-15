@@ -155,6 +155,7 @@ struct ncclCudaContext {
   struct ncclFabricRegistry* fabricRegistry = nullptr;
   bool fabricPending[NCCL_MAX_FABRIC_SLOTS] = {};
   struct ncclControlSlabPool* controlSlabPool;
+  struct ncclBufferManager* bufferManager = nullptr;
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;
   struct ncclStrongStream launchOrder;

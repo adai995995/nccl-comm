@@ -23,6 +23,7 @@
 #endif
 #include "os.h"
 #include "profiler_event.h"
+#include "fabric/buffer_lease.h"
 
 #include <atomic>
 #include <mutex>
@@ -176,6 +177,7 @@ struct ncclProxySubArgs {
 
 struct ncclProxyArgs {
   struct ncclProxySubArgs subs[NCCL_PROXY_MAX_SUBS];
+  ncclBufferLease bufferLease; // Only a single dedicated receive can hold this ticket.
   proxyProgressFunc_t progress;
   int nsubs;
   int done;
@@ -252,6 +254,7 @@ struct ncclProxyOps {
 };
 
 struct ncclProxySharedP2p {
+  struct ncclBufferRecord* bufferRecord;
   int refcount;
   ssize_t size;
   char* cudaBuff;
@@ -362,6 +365,7 @@ struct ncclProxyState {
   uint32_t serviceAbortFlag;
   bool directMode;
   struct ncclMemManager* memManager;  // Shared memory manager for proxy allocations
+  struct ncclBufferManager* bufferManager;  // Owned by the allocating CUDA context.
   // Service threads
   std::thread thread;
   std::thread threadUDS;
@@ -412,6 +416,7 @@ struct proxyMemHandle {
 };
 
 struct ncclProxyConnection {
+  struct ncclBufferRecord* p2pBuffer;
   int send, transport, shared;
   int tpLocalRank, sameProcess;
   bool draining; // Service RPCs cannot race a pending drain or release.

@@ -519,6 +519,7 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
     return ncclInternalError;
   }
   // memset(sub, 0, sizeof(struct ncclProxySubArgs));
+  if (!subIndex) args->bufferLease.record = nullptr;
   sub->connection = op->connection;
   sub->channelId = op->channelId;
   sub->nsteps = op->nsteps;
@@ -2520,6 +2521,7 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     /* we have to make sure all following fields in comm have been initialized. */
     proxyState->comm = comm;
     proxyState->memManager = comm->memManager; // Set shared memory manager for proxy allocations
+    proxyState->bufferManager = comm->context ? comm->context->bufferManager : nullptr;
     proxyState->tpRank = proxyState->dynamicPeers ? comm->peerIds[comm->rank] : comm->rank;
     proxyState->tpnRanks = comm->nRanks;
     proxyState->tpLocalnRanks = proxyState->dynamicPeers ? NCCL_MAX_LOCAL_RANKS : comm->localRanks;

@@ -1,5 +1,6 @@
 # Fabric sources
 set(FABRIC_SOURCES
+    ${CMAKE_CURRENT_SOURCE_DIR}/buffer_manager.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/buffer_plan.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/channel_slab.cc
     ${CMAKE_CURRENT_SOURCE_DIR}/device_fabric.cc
