@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "fabric/net_recv_trace.h"
 #include "alloc.h"
 #include "info.h"
 #include "collectives.h"
@@ -1158,6 +1159,9 @@ void* ncclProxyProgress(void* proxyState_) {
   snprintf(threadName, NCCL_THREAD_NAMELEN, "NCCL Progress%2d", proxyState->cudaDev);
   nvtxNameOsThreadA(ncclOsGetTid(), threadName);
 
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+  ncclNetRecvTrace recvTrace;
+#endif
   int lastIdle = 0;
   /* Too frequent call of ncclProxyGetPostedOps() will result in perf regression for small message
    * communication. proxyOpAppendCounter is a counter that helps us decide if we need to append proxy ops.

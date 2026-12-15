@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "comm.h"
+#include "fabric/net_recv_trace.h"
 #include "net.h"
 #include "graph.h"
 #include "proxy.h"
@@ -167,6 +168,10 @@ struct recvNetResources {
   ncclNetDeviceType netDeviceType;
   ncclNetDeviceHandle_t* netDeviceHandle;
   size_t maxP2pBytes;
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+  uint64_t traceId;
+  int tracePeer;
+#endif
 };
 
 struct netRegInfo {
@@ -191,6 +196,9 @@ NCCL_PARAM(NetSharedBuffers, "NET_SHARED_BUFFERS", -2);
 NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 
 struct setupReq {
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+  int tracePeer;
+#endif
   int tpRank;
   int tpLocalRank;
   int tpRemoteRank;
@@ -399,6 +407,9 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
                               struct ncclConnector* recv, int channelId, int connIndex) {
   struct setupReq req = {0};
 
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+  req.tracePeer = (comm->sharedRes->dynamicPeers ? comm->peerIds : comm->topParentRanks)[peerInfo->rank];
+#endif
   recv->conn.shared = req.shared = graph || connIndex == 0           ? 0 :
                                    ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() :
                                                                        1;
@@ -942,6 +953,11 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->shared = connection->shared = req->shared;
   resources->useGdr = req->useGdr;
   resources->needFlush = req->needFlush;
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+  static std::atomic<uint64_t> nextId{1};
+  resources->traceId = nextId.fetch_add(1, std::memory_order_relaxed);
+  resources->tracePeer = req->tracePeer;
+#endif
   resources->channelId = req->channelId;
   resources->connIndex = req->connIndex;
   resources->sameDevice = req->sameDevice;
@@ -1672,6 +1688,20 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
   return ncclSuccess;
 }
 
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+// Only a dedicated GDR SIMPLE receive owns one independent device slice.
+// Shared and registered transfers can refer to a different physical buffer.
+static bool traceDedicatedRecv(ncclProxyArgs* args, ncclProxySubArgs* sub, recvNetResources* res) {
+  return args->protocol == NCCL_PROTO_SIMPLE && args->nsubs == 1 && !sub->reg && !res->shared &&
+         res->useGdr && res->connIndex == 0;
+}
+
+static void recordRecv(ncclProxyState* state, ncclProxyArgs* args, recvNetResources* res, uint64_t ns, char kind) {
+  ncclNetRecvTrace::record(ns, kind, res->traceId, args->commHash, args->opCount, res->channelId,
+                           res->tracePeer, state->cudaDev, res->netDev, res->buffSizes[NCCL_PROTO_SIMPLE]);
+}
+#endif
+
 static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
   int checkedNetAttr = 0;
   if (args->state == ncclProxyOpReady) {
@@ -1798,9 +1828,16 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
                                 (subCount == 1);
         if (!checkedNetAttr++) setXferNetAttrs(proxyState, args, 0);
         if (ignoreCompletion) *requestPtr = (void*)NCCL_NET_OPTIONAL_RECV_COMPLETION;
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+        // Failed posts do not start ownership. Include time inside the successful irecv.
+        uint64_t startNs = step == 0 && traceDedicatedRecv(args, subGroup, resources) ? ncclNetRecvTrace::now() : 0;
+#endif
         NCCLCHECK(proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles, phandles,
                                              requestPtr));
         if (*requestPtr) {
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+          if (startNs) recordRecv(proxyState, args, resources, startNs, 'B');
+#endif
           subGroup->recvRequestsCache[step % NCCL_STEPS] = *requestPtr;
           subGroup->recvRequestsSubCount = subCount;
           for (int i = 0; i < subGroup->groupSize; i++) {
@@ -1952,6 +1989,11 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             ncclProfilerStopProxyStepEvent(s + i, args, doneStepId);
             args->idle = 0;
             if (sub->done == sub->nsteps) {
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+              // The GPU acknowledged the last slice and irecvConsumed has returned.
+              if (traceDedicatedRecv(args, sub, resources))
+                recordRecv(proxyState, args, resources, ncclNetRecvTrace::now(), 'E');
+#endif
               args->done++;
               if (sub->ringAlgo && sub->ringAlgo->decRefCount() == 0) delete sub->ringAlgo;
               sub->ringAlgo = NULL;

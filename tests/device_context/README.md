@@ -226,3 +226,72 @@ and the return of tracked memory to the TP baseline with
 `python3 tests/device_context/check_fabric_reclaim.py "$RUN_DIR" 16 2`.
 For the single-host run use the directory printed by the launcher and pass
 `8 1`. The checker expects the controlled topology and INFO subsystems above.
+
+### Concurrent NET receive buffer use
+
+This diagnostic counts dedicated GDR SIMPLE receive buffers on connector index
+zero. Each interval starts at entry to the first successful network receive post
+and ends after the progress thread observes the last GPU acknowledgement and
+completes any required receive-consumed callback. It counts the entire SIMPLE
+slice once per active connector. Registered transfers, shared NET, sends, host
+staging, LL, LL128, NVLS and intra-node P2P buffers are outside this measurement.
+
+Build on Linux from a clean tree, with the same NCCL version on all ranks.
+The trace code is compiled out of normal builds. Use a separate build directory
+for performance runs. The example uses the Makefile and a CUDA installation
+under CUDA_HOME.
+
+```sh
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+CXXFLAGS=-DNCCL_NET_RECV_TRACE make -j src.build
+g++ -std=c++17 -O2 -Ibuild/include -I"$CUDA_HOME/include" \
+    tests/device_context/fabric_pairs.cc -Lbuild/lib -L"$CUDA_HOME/lib64" \
+    -lnccl -lcudart -pthread -o build/fabric_pairs
+export LD_LIBRARY_PATH="$PWD/build/lib:$CUDA_HOME/lib64:${LD_LIBRARY_PATH:-}"
+```
+
+Give every process a unique GLOBAL_RANK in host-major order, starting at zero.
+Use a new shared RUN_DIR per invocation and create its parent before launch.
+For two eight-GPU hosts run this once per rank, concurrently.
+
+```sh
+export NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1
+export NCCL_NET_RECV_TRACE_DIR="$RUN_DIR/trace-$GLOBAL_RANK"
+mkdir -p "$NCCL_NET_RECV_TRACE_DIR"
+build/fabric_pairs "$RUN_DIR" "$GLOBAL_RANK" 8 shift queued 16 400 512 \
+    > "$RUN_DIR/rank$GLOBAL_RANK.log" 2>&1
+```
+
+- Layouts: `single` connects matching local GPU indices across hosts.
+  `same` adds a second independent group with that same partner. `shift`
+  pairs local GPU i with GPU (i + shift) modulo the local size on the other
+  host for the second group. The optional final shift argument defaults to 1.
+- Modes: `sync` drains after each AllReduce, `queued` queues both groups
+  on one stream, and `dual` uses two streams. Compare one and two fabric slots
+  for dual streams. Each rank calls group A then group B in every round.
+- The last three required arguments are MiB, warmup rounds and measured rounds.
+  The benchmark validates every output element at phase boundaries, including
+  the surviving group after teardown. The timing window excludes these checks.
+  CUDA events include waits. Their intersection does not establish GPU kernel
+  overlap. For a one-group World control, run `fabric_order` with
+  `world-only` and `--steady` for the same 2,000 mixed operations as `dp-first`.
+
+Each progress thread reserves space for 262,144 events at startup and emits one
+private CSV on exit. Use a fresh trace directory per process. Check for
+`PASS` on all ranks and wait for exit before reading. Pass all the files for
+**one process on one GPU** to the analyzer. For steady-state results, copy
+the two monotonic timestamps from that rank's `METRIC` window line.
+
+```sh
+python3 tests/device_context/analyze_net_recv.py \
+    --start-ns "$START_NS" --end-ns "$END_NS" "$NCCL_NET_RECV_TRACE_DIR"/recv-*
+python3 tests/device_context/test_analyze_net_recv.py
+```
+
+The analyzer rejects dropped, truncated and unpaired events. An empty trace can
+also mean the workload used an unobserved path. Verify the transport and
+protocol before interpreting it. The overlap percentage uses the time with at
+least one measured receive outstanding as denominator. Group peaks preserve
+proxy, NIC, channel and capacity boundaries. They describe the observed run
+only. Changing the lifetime or aliasing any buffers requires separate checks
+for flow control, ordering and forward progress.

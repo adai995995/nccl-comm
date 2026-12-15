@@ -1,7 +1,7 @@
 // One process per GPU, contiguous ranks per host. Use a NEW shared directory for each run.
 // g++ -std=c++17 -Ibuild/include -I/usr/local/cuda/include tests/device_context/fabric_order.cc
 //     -Lbuild/lib -L/usr/local/cuda/lib64 -lnccl -lcudart -pthread -o fabric_order
-// ./fabric_order DIR GLOBAL_RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB=16] [--p2p|--steady]
+// ./fabric_order DIR GLOBAL_RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|world-only|recreate [MiB=16] [--p2p|--steady]
 // --steady samples memory after 20, 200, 1000 and 2000 additional mixed collectives.
 // --p2p adds bidirectional checks on two hosts. Use NCCL_NET_SHARED_BUFFERS=1 for shared NET.
 // Two hosts: 16 8 gives DP2 and TP8. One host: 8 8 simulates two TP4 groups and four DP2 groups.
@@ -133,7 +133,8 @@ static void steadyState(const std::vector<Group>& groups, std::vector<float>& ho
   int checked = 0;
   barrier("all-live");
   metric("all_live", nullptr, 0);
-  for (int target : {1, 10, 50, 100}) {
+  for (int operations : {20, 200, 1000, 2000}) {
+    const int target = operations / (4 * int(groups.size()));
     for (size_t i = 0; i < n; ++i) host[i] = float(rank + 1 + target + int(i % 251));
     CHECK(cudaMemcpy(send, host.data(), bytes, cudaMemcpyHostToDevice));
     for (; rounds < target; ++rounds) {
@@ -183,7 +184,7 @@ int main(int argc, char** argv) {
   const bool steady = argc > 1 && std::string(argv[argc - 1]) == "--steady";
   const int positional = argc - int(p2p || steady);
   if (positional != 6 && positional != 7)
-    fail("usage: fabric_order DIR RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|recreate [MiB] [--p2p|--steady]", __LINE__);
+    fail("usage: fabric_order DIR RANK NRANKS LOCAL_SIZE dp-first|tp-first|world-first|world-only|recreate [MiB] [--p2p|--steady]", __LINE__);
   directory = argv[1];
   rank = number(argv[2]);
   nranks = number(argv[3]);
@@ -195,12 +196,13 @@ int main(int argc, char** argv) {
     fail("check rank, host layout and message size", __LINE__);
   if (p2p && nranks != 2 * local) fail("--p2p requires exactly two hosts", __LINE__);
   if (steady && (order == "recreate" || (size_t(mib) << 20) / sizeof(float) % nranks))
-    fail("--steady requires five live groups and an evenly divisible element count", __LINE__);
+    fail("--steady requires persistent groups and an evenly divisible element count", __LINE__);
   width = nranks == local ? local / 2 : local;
   std::vector<std::string> labels;
   if (order == "dp-first") labels = {"DP", "TP", "DP2", "TP2", "World"};
   else if (order == "tp-first") labels = {"TP", "DP", "TP2", "DP2", "World"};
   else if (order == "world-first") labels = {"World", "DP", "TP", "DP2", "TP2"};
+  else if (order == "world-only") labels = {"World"};
   else if (order == "recreate") labels = {"DP", "TP", "TP2", "TP3"};
   else fail("unknown order", __LINE__);
 
