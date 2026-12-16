@@ -74,6 +74,7 @@ NCCL_PARAM(CheckPointers, "CHECK_POINTERS", 0);
 NCCL_PARAM(CommBlocking, "COMM_BLOCKING", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
 NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
+NCCL_PARAM(P2pSimplePool, "P2P_SIMPLE_POOL", 0);
 NCCL_PARAM(WinEnable, "WIN_ENABLE", 1);
 NCCL_PARAM(CollnetEnable, "COLLNET_ENABLE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(NvlsChannels, "NVLS_NCHANNELS", NCCL_CONFIG_UNDEF_INT);
@@ -951,7 +952,8 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
   ncclDeviceFabricOffer(comm, info);
-  info->p2pSimpleDefer = ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect();
+  info->p2pSimplePool = ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect();
+  info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
   info->fabricHandleSupport = facts->fabricHandleSupport;
@@ -2046,6 +2048,9 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   // Initialize tuning subsystem
   NCCLCHECKGOTO(ncclTuningInit(comm), ret, fail);
+  // Ring routes, the permitted protocols and the IPC service are ready.
+  if (comm->p2pSimpleDefer && comm->peerInfo[rank].p2pSimplePool)
+    NCCLCHECKGOTO(ncclP2pPoolPrepare(comm), ret, fail);
 
   INFO(NCCL_INIT, "%d coll channels, %d collnet channels, %d nvls channels, %d p2p channels, %d p2p channels per peer",
        comm->nChannels, comm->nChannels, comm->nvlsChannels, comm->p2pnChannels, comm->p2pnChannelsPerPeer);

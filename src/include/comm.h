@@ -143,6 +143,10 @@ struct ncclSharedResources {
   struct ncclFabricLedger* fabricLedger;
   std::mutex p2pHeaderMutex;
   struct ncclP2pHeaderImport* p2pHeaderImports;
+  // The Fabric slot owns one reference per prepared mapping. Protected by
+  // p2pHeaderMutex, never held during allocation or peer exchange.
+  struct ncclP2pSimplePage* p2pPoolPages = nullptr;
+  bool p2pPoolPreparing = false;
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;

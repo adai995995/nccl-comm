@@ -204,6 +204,8 @@ ncclResult_t ncclFabricChannelPeers(ncclComm* comm, int c, ncclChannelPeer** hos
 
 void ncclFabricFreePeerPages(ncclComm* comm) {
   ncclFabricDeleteLedger(comm->sharedRes);
+  // Drop the slot reference. Bound connectors still have their own references.
+  ncclP2pPoolDestroy(comm);
   auto* pages = comm->sharedRes->peerPages;
   if (!pages) return;
   // Last slot reference. No communicator or outstanding ticket can still use these pages.

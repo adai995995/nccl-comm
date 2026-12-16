@@ -240,7 +240,19 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
                                                     : ncclTransportTreeConnect(comm);
           comm->p2pSetupDefer = false;
           NCCLCHECK(result);
-          if (defer) comm->p2pDeferredAlgos |= bit;
+          // A fully prepared Ring needs no future upgrade job or stream
+          // acquisition. Check both directions: another receiver can have
+          // a different capacity. An actual upgrade only involves its peers.
+          bool pending = defer;
+          if (defer && i == NCCL_ALGO_RING && comm->nRanks > 1 && comm->peerInfo[comm->rank].p2pSimplePool) {
+            pending = false;
+            for (int c = 0; c < comm->nChannels && !pending; ++c) {
+              auto& ch = comm->channels[c];
+              pending = ncclP2pMissingSimple(&ch.peers[ch.ring.prev]->recv[0]) ||
+                        ncclP2pMissingSimple(&ch.peers[ch.ring.next]->send[0]);
+            }
+          }
+          if (pending) comm->p2pDeferredAlgos |= bit;
           else comm->p2pDeferredAlgos &= ~bit;
           break;
         }

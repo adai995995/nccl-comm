@@ -462,3 +462,58 @@ Cold measurements include stream synchronization. Steady GPU quantiles use
 the maximum rank duration at each operation index. Bandwidth uses a separate
 batch without per-call events. The test also checks a surviving communicator
 and a newly created one after destroying a peer communicator.
+
+### Pre-mapped P2P Write SIMPLE pages (Stage 3.4 B)
+
+Set `NCCL_P2P_SIMPLE_POOL=1` on all ranks to prepare receiver-owned SIMPLE
+storage during communicator initialization. This option is off by default.
+It implies `NCCL_P2P_SIMPLE_DEFER=1` for eligible connections outside the
+pool. Existing runtime connection setup for the control area, LL and LL128
+is unchanged.
+
+After tuning, the receiver counts local direct interprocess cuMem P2P Write
+Ring inputs at connector index zero. If Ring/SIMPLE is disabled across all
+functions, it requests no storage. Within a Fabric slot, existing compatible
+slices count toward this demand. Only the shortfall can grow the pool. Each
+neighbour gets at most one new page per setup, with disjoint slices in channel
+order. The receiver waits for the sender to import and acknowledge a page
+before offering the corresponding layout at connection setup. No new device
+protocol or per-step check is required.
+
+The key includes the Fabric slot, physical peer, direction, channel and slice
+size. The slot keeps a reference until its final teardown, including when
+an individual connector gets reclaimed. An unrelated connection cannot use
+a reserved slice even if it is currently idle. A later route requiring other
+peers, a Tree-only edge or a failed reservation may therefore need additional
+private storage. This limits preallocation, not total memory. Workloads that
+never reach SIMPLE may pay for unused capacity.
+
+To check the fully covered route, use the preceding benchmark with the
+following settings on every process. Run a fresh set of ranks with at least
+two local communicators and save all output in the same run directory.
+Choose a large message that exercises SIMPLE on the test hardware.
+
+```sh
+export NCCL_P2P_SIMPLE_POOL=1 NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1
+export NCCL_ALGO=Ring NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC
+export NCCL_BUFFER_MANAGER=1 NCCL_FABRIC_TRACK=1 NCCL_FABRIC_RECLAIM=0
+build/p2p_protocol "$RUN_DIR" "$GLOBAL_RANK" "$NRANKS" "$LOCAL_SIZE" \
+  local 2 0 0 128 > "$RUN_DIR/rank$GLOBAL_RANK.log" 2>&1
+# Run once after every process exits
+python3 tests/device_context/check_p2p_pool.py "$RUN_DIR"
+```
+
+The audit checks the initial import, slice correspondence, repeated use,
+recreation and total SIMPLE bytes. Use the separate endpoint checker on a
+trace build to check actual FIFO accesses. Measure latency with the normal
+library and tracing disabled. Compare initialization, first small message,
+first large message, steady state and footprint after the same work.
+
+CPU-only checks from the source root
+
+```sh
+c++ -std=c++11 -Wall -Wextra -Isrc/fabric tests/device_context/test_p2p_pool.cc -o /tmp/test_p2p_pool
+/tmp/test_p2p_pool
+python3 tests/device_context/test_check_p2p_pool.py
+```

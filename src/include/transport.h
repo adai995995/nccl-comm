@@ -94,6 +94,7 @@ struct ncclPeerInfo {
   int fabricCuMemHost; // -1 for a fresh slot
   bool fabricReclaim;
   bool p2pSimpleDefer;
+  bool p2pSimplePool;
 };
 
 #define CONNECT_SIZE 256
@@ -187,6 +188,8 @@ ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP
 bool ncclP2pUsesMemcpy();
 bool ncclP2pMissingSimple(const ncclConnector* connector);
 struct ncclP2pSimplePage;
+ncclResult_t ncclP2pPoolPrepare(ncclComm* comm);
+void ncclP2pPoolDestroy(ncclComm* comm);
 const void* ncclP2pSimpleOwner(const ncclConnector* connector);
 ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
 ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
