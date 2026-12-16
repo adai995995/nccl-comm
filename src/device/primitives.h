@@ -11,6 +11,7 @@
 #include <type_traits>
 #include "reduce_kernel.h" // for reduction funcs
 #include "common_kernel.h"
+#include "p2p_credit.h"
 #include "common.h"
 
 #define NCCL_SPINS_BEFORE_CHECK_ABORT 10000
@@ -110,12 +111,6 @@ struct FanSymmetric {
   __device__ int nsend() const {
     return n;
   }
-};
-
-// Only active directions may publish or consume a ticket. In a rooted
-// collective a primitive can have neighbours that never advance their step.
-struct ncclRingTraffic {
-  bool recv, send;
 };
 
 // The primitives class. Specialized per protocol in the other headers.

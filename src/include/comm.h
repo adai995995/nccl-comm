@@ -60,7 +60,7 @@ struct ncclSendMem {
   union {
     struct {
       uint64_t head;
-      uint64_t simpleGrant; // One receiver-issued ticket per nonempty pooled Ring work.
+      uint64_t simpleGrant; // Exclusive step limit for pooled Ring SIMPLE work.
       char pad1[CACHE_LINE_SIZE - 2 * sizeof(uint64_t)];
       void* ptrExchange;
       uint64_t redOpArgExchange[2];

@@ -41,6 +41,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   T* connEltsFifo;
   T* directBuff = NULL;
   uint64_t* connStepPtr;
+  uint64_t creditEnd = UINT64_MAX; // Exclusive write limit. Unbounded outside pooled Ring SIMPLE.
   uint64_t connStepCache; // Cache last seen value of (*connStepPtr)
   uint32_t connStepSize; // Connection step size in elements
   void* netDeviceHandle;
@@ -124,7 +125,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
       while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
+        // A bounded sender starts with zero credit. Refresh its limit inside
+        // the ordinary FIFO wait, then reuse the capped cache across slices.
+        if (isSendNotRecv && creditEnd < step + StepPerSlice) {
+          creditEnd = ld_acquire_sys_global((uint64_t*)((char*)connStepPtr + conn->simpleGrantOffset));
+        }
         connStepCache = loadStepValue(connStepPtr);
+        if (isSendNotRecv) connStepCache = ncclP2pBoundHead(connStepCache, creditEnd, NCCL_STEPS);
         if (checkAbort(flags, Aborted, spins)) break;
         // if (spins == 0) {
         //   printf("r=%d b=%d t=%d SPUN OUT got=%d want=%d\n", ncclShmem.comm.rank, blockIdx.x, threadIdx.x,
@@ -750,14 +757,20 @@ public:
       setDataPtrs(inputBuf, outputBuf, redOpArg, (struct ncclDevWorkCollReg*)collWork, sendIpcReg || recvIpcReg, peer);
       // coverity[uninit_member] => coverity thinks fan.n is not initialized
 
-      // One permission per nonempty Ring work. The private control header
-      // identifies the physical connection. Its absolute, rounded start step
-      // advances even through empty tail slices. Never use a modulo FIFO index.
-      // Publish ALL incoming permissions before waiting on any outgoing one:
-      // a Ring can start with every rank sending. Reuse the constructor barrier.
+      // Publish inbound credit before any rank starts its first send. Keep
+      // head and tail unchanged for other protocols sharing this connector.
       if (ring.recv && ncclShmem.comm.p2pSimpleGrant && (flags & RoleWaitRecv) && conn->simpleGrantOffset) {
-        uint64_t* grant = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
-        st_release_sys_global(grant, step + 1);
+        creditEnd = ring.endStep(step, SlicePerChunk * StepPerSlice);
+        st_release_sys_global((uint64_t*)((char*)conn->head + conn->simpleGrantOffset), creditEnd);
+#ifdef NCCL_BUFFER_PLAN_TRACE
+        bufferGrant = step + 1;
+#endif
+      }
+      if (ring.send && ncclShmem.comm.p2pSimpleGrant && (flags & RoleWaitSend) && conn->simpleGrantOffset) {
+        // Do not spend the implicit first eight credits until the receiver
+        // publishes this work's exclusive end. Old limits are <= start.
+        creditEnd = 0;
+        connStepCache = step - NCCL_STEPS;
 #ifdef NCCL_BUFFER_PLAN_TRACE
         bufferGrant = step + 1;
 #endif
@@ -770,16 +783,6 @@ public:
         if (tid == 0) {
           ncclShmem.groups[this->group].devicePlugin.unpack.unpackNetDeviceIndexMask = mask;
         }
-      }
-      if (ring.send && ncclShmem.comm.p2pSimpleGrant && (flags & RoleWaitSend) && conn->simpleGrantOffset) {
-        uint64_t* grant = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
-        int spins = 0;
-        while (ld_acquire_sys_global(grant) != step + 1) {
-          if (checkAbort(flags, Aborted, spins)) break;
-        }
-#ifdef NCCL_BUFFER_PLAN_TRACE
-        if (!(flags & Aborted)) bufferGrant = step + 1;
-#endif
       }
     } else if (mode == primsModePatRs || mode == primsModePatAg) {
       // Connect to all ranks that are at nodes +/- 2^n
@@ -893,7 +896,8 @@ public:
       if (bufferEvent < ncclBufferGpuTrace::capacity) {
         trace->events[bufferEvent] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
                                       uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)),
-                                      bufferPaths, bufferGrant, bufferGrant ? step : 0};
+                                      bufferPaths, bufferGrant, bufferGrant ? step : 0,
+                                      bufferGrant ? creditEnd : 0};
       }
     }
 #endif

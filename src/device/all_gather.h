@@ -42,7 +42,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0, isNetOffload> prims(
       tid, workNthreads, &ring->prev, &ring->next, inputBuf, outputBuf, work->redOpArg, 0, 0, 0, work, NULL,
       isNetOffload ? NCCL_MAX_NET_SIZE : 0, primsModeDefault,
-      {partCount > 0, partCount > 0});
+      {partCount > 0, partCount > 0, uint64_t(partCount), uint64_t(chunkCount), uint64_t(nranks - 1)});
     for (size_t elemOffset = 0; elemOffset < partCount; elemOffset += chunkCount) {
       /////////////// begin AllGather steps ///////////////
       nelem = min(chunkCount, partCount - elemOffset);

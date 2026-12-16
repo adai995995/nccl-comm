@@ -115,7 +115,7 @@ def read_plan(path, out, groups, windows, on_steps=None, on_grants=None):
                 else:
                     check(block == -1 and length == 0, path, "unexpected candidate")
             else:
-                check(len(row) == 9 or (extended and len(row) == 11), path, "invalid GPU record")
+                check(len(row) == 9 or (extended and len(row) in (11, 12)), path, "invalid GPU record")
                 pid, ch, peer, send, index, paths, first, last = map(int, row[1:9])
                 check(paths in (1, 2, 3) and 0 < first < last, path, "invalid GPU interval")
                 gpu[pid, ch, peer, send, index].append((paths, first, last))
@@ -123,8 +123,14 @@ def read_plan(path, out, groups, windows, on_steps=None, on_grants=None):
                     check(peer < nranks, path, "invalid GPU peer")
                     # A nonzero ticket encodes the absolute start plus one.
                     # Empty slices and direct accesses can leave gaps in S.
-                    grant, stop = map(int, row[9:]) if len(row) == 11 else (0, 0)
+                    grant, stop = map(int, row[9:11]) if len(row) >= 11 else (0, 0)
                     check((grant == stop == 0) or 0 < grant <= stop < 2**64, path, "invalid grant range")
+                    if len(row) == 12:
+                        # Compare the published limit with the actual exit step, including empty slices.
+                        limit = int(row[11])
+                        check(0 <= limit < 2**64, path, "invalid credit limit")
+                        check(limit <= stop, path, "overgrant: credit extends past the final step")
+                        check(limit >= stop, path, "undergrant: credit ends before the final step")
                     events.append(((ch, peer, send, index), paths, grant, stop, []))
             check(min(pid, ch, peer, index) >= 0 and ch < 64 and send in (0, 1), path, "invalid endpoint")
             channels[pid] |= 1 << ch

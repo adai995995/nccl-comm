@@ -518,7 +518,7 @@ c++ -std=c++11 -Wall -Wextra -Isrc/fabric tests/device_context/test_p2p_pool.cc 
 python3 tests/device_context/test_check_p2p_pool.py
 ```
 
-### Receiver-issued grants for pooled P2P Write (Stage 3.4 C1)
+### Bounded credit for pooled P2P Write (Stage 3.4 C2)
 
 This experiment measures the synchronization cost while different physical
 connections still have disjoint SIMPLE slices. It does not reduce pool capacity
@@ -530,29 +530,40 @@ communicator. If a rank opts out, grants are disabled for the entire group.
 Use the same build with the pool enabled and the grant flag cleared as the
 control for device code generation and host layout changes.
 
-For each nonempty Ring work on a prepared P2P Write edge, the receiver writes
-the rounded absolute starting step plus one to a reserved word of the sender's
-control header. This header belongs to one physical connection. The sender
-checks its local copy for an exact match. The incoming grant is published before
-the existing constructor barrier and the outgoing check follows that barrier.
-The wait observes the normal abort flag. There is no host rendezvous, allocation
-or extra barrier at launch, and no check in the per-slice loop. An early sender
-can still stall until the receiver starts its work.
+On each active, prepared Ring SIMPLE edge the receiver publishes the exclusive
+end step before the existing constructor barrier. Each direction starts at its
+rounded connection step. Count full Ring iterations including the final partial
+one. Per iteration, AllReduce advances by 2 × (ranks − 1) chunks, AllGather and
+ReduceScatter by ranks − 1, and active Broadcast and Reduce directions by one.
+Every chunk advances all its slices, including empty ones. Unused directions
+at a root receive no credit.
 
-One ticket is scoped to one matched Ring primitive. The original head and tail
-credits govern the work and the existing completion barrier retires it. The
-next nonempty work advances the starting step even when some slices contain no
-payload. Do not grant a direction that never transfers, such as the unused
-edge at a Broadcast or Reduce root. Direct user-buffer accesses may bypass the
-FIFO and are distinguished in the trace. AllReduce, AllGather, ReduceScatter,
-Broadcast and Reduce are covered on this path. Other algorithms, protocols,
-unprepared edges and point-to-point operations retain their existing paths.
+The sender starts with zero cached credit. The existing waitPeer loop reads
+the limit with system-scope acquire and caps its cached writable end at
+`min(head + NCCL_STEPS, creditEnd)`. It reuses that limit across slices.
+C1 polled a separate start ticket in the constructor. C2 removes that loop,
+but an early sender can still stall until the receiver publishes the limit.
+The ordinary head and tail counters retain their original meaning.
 
-In a trace build, the last two columns of a GPU event are the ticket and the
-observed exclusive ending step. They are zero for work outside this experiment.
-The ending step is diagnostic. It is not an online release to another endpoint.
-The checker compares tickets and absolute FIFO ranges across ranks, independent
-of local plan IDs and device clocks. It also accepts older traces.
+The experiment covers prepared Ring SIMPLE edges only. A direct user-buffer
+transfer may bypass the FIFO. Other algorithms, unprepared connections and
+point-to-point calls use their ordinary paths. Keep distinct physical edges
+on separate slices, including when Ring and Tree use the same connector.
+The limit alone does not authorize handing storage to a different connection.
+
+In a trace build, each GPU event ends with the rounded start plus one, the
+observed exclusive exit step, and the credit limit issued or read. All three
+are zero for unguarded work. The checker requires the limit to match the
+exit step and compares the two endpoints' windows and FIFO ranges. It also
+accepts older records without an advance prediction.
+
+Run the CPU-only credit and trace checks from the repository root.
+
+```sh
+c++ -std=c++11 -Wall -Wextra -Isrc/device tests/device_context/test_p2p_credit.cc -o /tmp/test_p2p_credit
+/tmp/test_p2p_credit
+python3 tests/device_context/test_check_p2p_endpoints.py
+```
 
 Use the preceding multi-rank launch with the following additions. Rebuild
 `p2p_protocol` before using the optional rotating-root check. Use a fresh

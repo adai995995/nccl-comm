@@ -37,7 +37,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(
       tid, workNthreads, &ring->prev, &ring->next, inputBuf, outputBuf, work->redOpArg, 0, 0, 0, work, 0, 0,
       primsModeDefault,
-      {channelCount && rank != root, channelCount && nextRank != root});
+      {channelCount && rank != root, channelCount && nextRank != root,
+       uint64_t(channelCount), uint64_t(chunkCount), 1});
 
     for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
       offset = gridOffset + elemOffset;

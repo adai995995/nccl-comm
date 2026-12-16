@@ -31,7 +31,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(
     tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg, 0, 0, 0, work, 0, 0,
     primsModeDefault,
-    {channelCount > 0, channelCount > 0});
+    {channelCount > 0, channelCount > 0, uint64_t(channelCount), uint64_t(loopCount), 2ull * (nranks - 1)});
 
   for (ssize_t elemOffset = 0; elemOffset < channelCount; elemOffset += loopCount) {
     ssize_t remCount = channelCount - elemOffset;

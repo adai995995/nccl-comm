@@ -458,7 +458,7 @@ struct ncclBufferAccess {
   int peer;
   uint16_t plan;
   uint8_t channel, index, send, paths;
-  uint64_t grant, grantEnd; // First step + 1 and observed exclusive end. Both zero for unguarded work.
+  uint64_t grant, grantEnd, creditEnd; // Start + 1, observed end and receiver-issued end (all zero if unguarded).
 };
 // One nonempty run of FIFO steps. Event indexes the local primitive record.
 struct ncclBufferFifoSteps {

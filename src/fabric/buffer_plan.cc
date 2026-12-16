@@ -158,8 +158,9 @@ void ncclBufferTraceDump(ncclComm* comm) {
   }
   for (unsigned i = 0; i < events; ++i) {
     const ncclBufferAccess& e = gpu->events[i];
-    fprintf(out, "G,%u,%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-            unsigned(e.plan), e.channel, e.peer, e.send, e.index, e.paths, e.first, e.last, e.grant, e.grantEnd);
+    fprintf(out, "G,%u,%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+            unsigned(e.plan), e.channel, e.peer, e.send, e.index, e.paths, e.first, e.last, e.grant, e.grantEnd,
+            e.creditEnd);
   }
   for (unsigned i = 0; i < runs; ++i) {
     const ncclBufferFifoSteps& s = gpu->steps[i];

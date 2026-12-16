@@ -75,6 +75,25 @@ class EndpointsTest(unittest.TestCase):
         result = verify(self.dirs, require_grant=True)
         self.assertEqual((result["matched_grants"], result["granted_steps"]), (2, 8))
 
+    def test_bounded_credit(self):
+        for rank in (0, 1):
+            self.tickets(rank, "1,8,8", "9,22,22")
+        result = verify(self.dirs, require_grant=True)
+        self.assertEqual((result["matched_grants"], result["granted_steps"]), (2, 8))
+        for rank in (0, 1):
+            self.tickets(rank, "0,0,0", "9,22,22")
+        self.assertEqual(verify(self.dirs)["matched_grants"], 1)
+
+    def test_credit_limit_must_match_exit(self):
+        # Even with identical records at both endpoints, a bad limit is unsafe.
+        # The second FIFO run ends at 20 but the primitive advances through 22.
+        for ticket, reason in [("9,22,23", "overgrant"), ("9,22,20", "undergrant"),
+                               ("0,0,1", "overgrant"), ("9,22,0", "undergrant")]:
+            for rank in (0, 1):
+                self.tickets(rank, "1,8,8", ticket)
+            with self.subTest(ticket=ticket), self.assertRaisesRegex(ValueError, reason):
+                verify(self.dirs)
+
     def test_bad_grants(self):
         self.tickets(0, "1,8", "9,22")
         for first, second in [

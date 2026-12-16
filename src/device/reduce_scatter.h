@@ -31,7 +31,7 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(
     tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg, 0, 0, 0, nullptr, 0,
     0, primsModeDefault,
-    {channelCount > 0, channelCount > 0});
+    {channelCount > 0, channelCount > 0, channelCount, chunkCount, uint64_t(nranks - 1)});
 
   for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
     nelem = min(chunkCount, channelCount - elemOffset);
