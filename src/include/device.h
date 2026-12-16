@@ -460,6 +460,14 @@ struct ncclProgressCountersBlock {
 };
 
 #ifdef NCCL_BUFFER_PLAN_TRACE
+#ifdef NCCL_P2P_CREDITS
+// One wait role per SIMPLE access. A miss means the cached counter
+// required a refresh, even when the first refresh was already sufficient.
+struct ncclBufferWait {
+  uint64_t firstNs, laterNs;
+  uint32_t checks, firstMiss, laterMisses, firstPolls, laterPolls;
+};
+#endif
 // Local primitive observations, not a grant to write a remote buffer.
 struct ncclBufferAccess {
   uint64_t first, last;
@@ -487,6 +495,7 @@ struct ncclBufferGpuTrace {
 #ifdef NCCL_P2P_CREDITS
   unsigned aliasCount;
   ncclBufferAliasSpan aliasSpans[capacity];
+  ncclBufferWait waits[capacity];
 #endif
   ncclBufferAccess events[capacity];
   ncclBufferFifoSteps steps[capacity];

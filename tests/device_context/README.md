@@ -697,3 +697,32 @@ and with the previous pool and grant switches enabled without aliasing.
 Use `128 2 --paired --bench` to issue AABB instead of ABAB in each complete
 block of four. The total work per group is unchanged. Repeat both orders
 with and without disjoint pages to control for scheduling effects.
+
+### SIMPLE sender credit and receiver data waits
+
+Build with both `P2P_CREDITS=1` and `BUFFER_PLAN_TRACE=1`. Use the per-rank
+trace settings above. Give each probe a fresh directory and specify one
+message size in KiB, followed by the number of pairs to sample after 400
+warmup pairs. Keep the rank zero log for the sample boundaries.
+
+```sh
+build/p2p_alias "$RUN_DIR" "$RANK" "$NRANKS" 4 128 --probe > "$RUN_DIR/rank$RANK.log" 2>&1
+# After all ranks exit
+python3 tests/device_context/summarize_p2p_waits.py "$RUN_DIR"
+```
+
+Each `wait-*` file joins a plan by communicator hash and local rank. A
+`W` row references a zero-based `G` index and records checks, first cache
+miss, first poll attempts, first wait in ns, later misses, later attempts
+and cumulative later wait in ns. Timing starts on a stale cached counter
+in `waitPeer`. It excludes the initial connection load. A single refresh
+can suffice. Hits count as zero and empty slices can advance the window.
+Only roles with a recorded data access emit a row.
+
+The common rank belongs to both groups. A sender targeting it may wait
+while the other group runs. Inspect the first and subsequent checks on
+that edge separately from the receiver's tail waits. The roles can overlap
+and share a warp. Compare operator latency only with tracing disabled.
+Check the fraction of granted FIFO steps with `check_p2p_endpoints.py`.
+An independent pool can fall back to ordinary credit on uncovered edges
+even when `NCCL_P2P_SIMPLE_GRANT=1`.

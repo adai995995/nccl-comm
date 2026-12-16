@@ -174,6 +174,27 @@ void ncclBufferTraceDump(ncclComm* comm) {
   int failed = ferror(out);
   if (fclose(out) || failed || dropped) WARN("Incomplete buffer plan trace");
 #ifdef NCCL_P2P_CREDITS
+  // Preserve the existing plan schema. W.event indexes the zero-based G
+  // records in the plan with this communicator hash and rank.
+  if (events) {
+    n = snprintf(path, sizeof(path), "%s/wait-XXXXXX", dir);
+    if (n < 0 || size_t(n) >= sizeof(path)) return;
+    fd = mkstemp(path);
+    out = fd < 0 ? nullptr : fdopen(fd, "w");
+    if (!out) {
+      if (fd >= 0) close(fd);
+      WARN("Could not open buffer wait trace");
+      return;
+    }
+    fprintf(out, "M,%" PRIu64 ",%d,%u,%u\n", comm->commHash, comm->rank, events, dropped);
+    for (unsigned i = 0; i < events; ++i) {
+      const auto& w = gpu->waits[i];
+      fprintf(out, "W,%u,%u,%u,%u,%" PRIu64 ",%u,%u,%" PRIu64 "\n", i, w.checks, w.firstMiss,
+              w.firstPolls, w.firstNs, w.laterMisses, w.laterPolls, w.laterNs);
+    }
+    failed = ferror(out);
+    if (fclose(out) || failed || dropped) WARN("Incomplete buffer wait trace");
+  }
   if (gpu->aliasCount) {
     // Keep the historical plan format unchanged. Join on communicator,
     // receiver, plan, channel and logical step, never on a virtual address.

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Build like p2p_protocol.cc. One process per GPU on one host, fresh shared DIR.
 // p2p_alias DIR RANK NRANKS [MiB=8] [ROUNDS=16] [--reverse] [--paired] [--bench|--graph|--streams]
+// p2p_alias DIR RANK NRANKS KiB SAMPLES [--paired] --probe
 // Use NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_P2P_READ_ENABLE=0 NCCL_NVLS_ENABLE=0.
 // Set NCCL_P2P_SIMPLE_ALIAS=1 on every rank. Verify actual FIFO and alias hits
 // from the matching trace build separately. Correct output alone permits fallback.
@@ -39,7 +40,7 @@ static void check(ncclResult_t e, int line) {
 static int number(const char* arg) {
   char* end;
   long n = std::strtol(arg, &end, 10);
-  if (arg == end || *end || n < 0 || n > 65535) fail("invalid integer", __LINE__);
+  if (arg == end || *end || n < 0 || n > 131072) fail("invalid integer", __LINE__);
   return int(n);
 }
 
@@ -190,6 +191,27 @@ static void burst(Group* groups, std::vector<float>& host, int first, int rounds
   }
 }
 
+// Keep diagnostic runs to one size. The initial checked burst is plan 1
+// on each communicator. No barriers between warmup and the sampled work.
+static void probe(Group* groups, std::vector<float>& host, int samples) {
+  const int warm = 400;
+  barrier();
+  for (int i = 0; i < 2 * (warm + samples); ++i) {
+    Group& g = groups[schedule(i, warm + samples) % 2];
+    if (g.comm) CHECK(ncclAllReduce(g.send, g.recv, host.size(), ncclFloat, ncclSum, g.comm, stream));
+  }
+  CHECK(cudaStreamSynchronize(stream));
+  for (int j = 0; j < 2; ++j) {
+    Group& g = groups[j];
+    if (!g.comm) continue;
+    CHECK(cudaMemcpy(host.data(), g.recv, host.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < host.size(); ++i)
+      if (host[i] != float(g.sign * (g.size * value(i, 0) + 17 * g.sumRanks))) fail("probe result", __LINE__);
+  }
+  if (!rank) printf("METRIC {\"kind\":\"probe\",\"first_plan\":%d,\"samples\":%d,\"bytes\":%zu}\n",
+                    warm + 2, samples, host.size() * sizeof(float));
+}
+
 // Only the common receiver timestamps all operations. Peers do not
 // synchronize per call, so consecutive senders can queue far ahead.
 static void bench(Group* groups, size_t bytes) {
@@ -240,7 +262,8 @@ int main(int argc, char** argv) {
   replay = argc > 1 && std::string(argv[argc - 1]) == "--graph";
   bool streams = argc > 1 && std::string(argv[argc - 1]) == "--streams";
   bool timing = argc > 1 && std::string(argv[argc - 1]) == "--bench";
-  if (timing || replay || streams) --argc;
+  bool probing = argc > 1 && std::string(argv[argc - 1]) == "--probe";
+  if (timing || replay || streams || probing) --argc;
   paired = argc > 1 && std::string(argv[argc - 1]) == "--paired";
   if (paired) --argc;
   bool reverse = argc > 1 && std::string(argv[argc - 1]) == "--reverse";
@@ -249,11 +272,13 @@ int main(int argc, char** argv) {
   dir = argv[1];
   rank = number(argv[2]);
   nranks = number(argv[3]);
-  int mib = argc > 4 ? number(argv[4]) : 8;
+  if (probing && argc != 6) fail("usage: p2p_alias DIR RANK NRANKS KiB SAMPLES [--paired] --probe", __LINE__);
+  int units = argc > 4 ? number(argv[4]) : 8;
   int rounds = argc > 5 ? number(argv[5]) : 16;
   // Bound all intermediate integer sums to the exact range of FP32.
-  if (rank >= nranks || nranks < 3 || nranks > 512 || !mib || mib > 128 || rounds < 2 || rounds > 4096)
-    fail("expected 3..512 ranks, 1..128 MiB and 2..4096 rounds", __LINE__);
+  if (rank >= nranks || nranks < 3 || nranks > 512 || !units || units > (probing ? 131072 : 128) ||
+      rounds < 2 || rounds > (probing ? 256 : 4096))
+    fail("expected 3..512 ranks, 1..128 MiB and 2..4096 rounds (probe: 1..131072 KiB and 2..256 samples)", __LINE__);
   if (mkdir((dir + "/rank-" + std::to_string(rank)).c_str(), 0700)) fail("use a fresh shared directory", __LINE__);
   alarm(240);
   int devices;
@@ -261,8 +286,8 @@ int main(int argc, char** argv) {
   CHECK(cudaSetDevice(devices == 1 ? 0 : rank));
   CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
   if (streams) CHECK(cudaStreamCreateWithFlags(&secondStream, cudaStreamNonBlocking));
-  const size_t bytes = size_t(mib) << 20;
-  const int slots = std::min(rounds, std::max(2, 128 / mib));
+  const size_t bytes = size_t(units) << (probing ? 10 : 20);
+  const int slots = probing ? 1 : std::min(rounds, std::max(2, 128 / units));
   std::vector<float> host(bytes / sizeof(float));
   Group groups[2];
   for (int i = 0; i < 2; ++i) groups[i].prepare(i, slots * bytes);
@@ -274,7 +299,11 @@ int main(int argc, char** argv) {
   snapshot("second_init");
   burst(groups, host, 0, 1);
   snapshot("first_use");
-  for (int r = 1; r <= rounds; r += slots) burst(groups, host, r, std::min(slots, rounds - r + 1));
+  if (probing) {
+    probe(groups, host, rounds);
+  } else {
+    for (int r = 1; r <= rounds; r += slots) burst(groups, host, r, std::min(slots, rounds - r + 1));
+  }
   if (timing) {
     for (size_t n : {4096u, 1u << 20, 8u << 20, 128u << 20}) {
       if (n <= bytes) bench(groups, n);

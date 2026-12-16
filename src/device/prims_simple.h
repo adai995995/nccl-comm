@@ -56,6 +56,15 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
 #ifdef NCCL_P2P_CREDITS
   uint64_t bufferGrant = 0, bufferRecvEnd = 0;
   uint64_t aliasBegin = 0, aliasStep = 0;
+  ncclBufferWait bufferWait = {};
+
+  // Keep counter loads between the diagnostic timestamps. GPUs have
+  // independent time bases. Never subtract a remote timestamp here.
+  __device__ __forceinline__ uint64_t waitClock() const {
+    uint64_t ns;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(ns) :: "memory");
+    return ns;
+  }
 
   __device__ __forceinline__ uint64_t bufferStepBias() const {
     return bufferGrant && (flags & RoleWaitSend) ? NCCL_STEPS : 0;
@@ -146,6 +155,13 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
+#if defined(NCCL_BUFFER_PLAN_TRACE) && defined(NCCL_P2P_CREDITS)
+      // A bounded send already biases step by NCCL_STEPS. Apply the same
+      // test to all paths, including unguarded reference connections.
+      const bool miss = bufferPeer >= 0 && connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice;
+      uint32_t polls = 0;
+      const uint64_t waitStart = miss ? waitClock() : 0;
+#endif
 #ifdef NCCL_P2P_CREDITS
       if (RingCredits && (flags & SharedSlice)) {
         // Shared send cursors include NCCL_STEPS. The grant word holds the
@@ -154,8 +170,14 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
         const uint64_t required = step + StepPerSlice - (isSendNotRecv ? NCCL_STEPS : 0);
         if (connStepCache < required) {
           // A short wait normally needs just one more observation.
+#ifdef NCCL_BUFFER_PLAN_TRACE
+          ++polls;
+#endif
           connStepCache = ld_acquire_sys_global(connStepPtr);
           while (connStepCache < required) {
+#ifdef NCCL_BUFFER_PLAN_TRACE
+            ++polls;
+#endif
             if (ld_relaxed_sys_global(connStepPtr) >= required)
               connStepCache = ld_acquire_sys_global(connStepPtr);
             if (checkAbort(flags, Aborted, spins)) break;
@@ -165,10 +187,28 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
 #endif
       {
         while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
+#if defined(NCCL_BUFFER_PLAN_TRACE) && defined(NCCL_P2P_CREDITS)
+          ++polls;
+#endif
           connStepCache = loadStepValue(connStepPtr);
           if (checkAbort(flags, Aborted, spins)) break;
         }
       }
+#if defined(NCCL_BUFFER_PLAN_TRACE) && defined(NCCL_P2P_CREDITS)
+      const uint64_t elapsed = miss ? waitClock() - waitStart : 0;
+      // Count the first check even for a cache hit or an empty slice.
+      if (bufferPeer >= 0) {
+        if (bufferWait.checks++ == 0) {
+          bufferWait.firstMiss = miss;
+          bufferWait.firstNs = elapsed;
+          bufferWait.firstPolls = polls;
+        } else {
+          bufferWait.laterMisses += miss;
+          bufferWait.laterNs += elapsed;
+          bufferWait.laterPolls += polls;
+        }
+      }
+#endif
     }
 
     if (flags & (Recv * RoleWaitRecv | Send * RoleWaitSend)) {
@@ -989,6 +1029,9 @@ public:
       uint64_t last = globaltimer();
       if (bufferStepCount) flushBufferSteps();
       if (bufferEvent < ncclBufferGpuTrace::capacity) {
+#ifdef NCCL_P2P_CREDITS
+        trace->waits[bufferEvent] = bufferWait;
+#endif
         trace->events[bufferEvent] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
                                       uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)),
                                       bufferPaths NCCL_RING_CREDIT_ARG(
