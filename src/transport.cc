@@ -259,7 +259,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
           uint64_t sendMask = comm->connectSend[sendPeer];
 
           int p = j - (done + 1);
-          ncclP2pSimplePage* imported = nullptr;
+          ncclP2pSimpleImport imported = {};
           int sendDataOffset = 0;
           int recvDataOffset = 0;
           for (int c = 0; c < MAXCHANNELS; c++) {

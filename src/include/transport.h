@@ -189,13 +189,18 @@ ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP
                                        bool* isAllCudaP2p);
 bool ncclP2pUsesMemcpy();
 bool ncclP2pMissingSimple(const ncclConnector* connector);
-struct ncclP2pSimplePage;
+// One compact sequence per peer during a deferred SIMPLE upgrade.
+// Slice order is independent of pool and connector reference counts.
+struct ncclP2pSimpleImport {
+  struct ncclP2pSimplePage* page;
+  size_t nextOffset;
+};
 ncclResult_t ncclP2pPoolPrepare(ncclComm* comm);
 void ncclP2pPoolDestroy(ncclComm* comm);
 const void* ncclP2pSimpleOwner(const ncclConnector* connector);
 ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
 ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
-                                  int peer, ncclP2pSimplePage** imported, cudaStream_t stream);
+                                  int peer, ncclP2pSimpleImport* imported, cudaStream_t stream);
 
 ncclResult_t ncclNvlsInit(struct ncclComm* comm);
 ncclResult_t ncclNvlsChannels(struct ncclComm* comm, int* nChannels, int* chunkSize, int* treeMaxChunkSize);

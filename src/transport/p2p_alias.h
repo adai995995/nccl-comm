@@ -114,7 +114,7 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
       static std::atomic<uint64_t> nextId{1};
       ncclP2pAliasPool::Page p = {};
       const unsigned extra = demand - resident;
-      if (allocateSimplePage(comm, -1, bytes, extra, 1, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
+      if (allocateSimplePage(comm, -1, bytes, extra, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
         INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
         return ncclSuccess;
       }
