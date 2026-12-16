@@ -111,6 +111,7 @@ struct ncclConnInfo {
   int flags;          // Direct communication / other flags
   int shared;         // Buffers are shared
   uint32_t stepSize;  // Step size in bytes for the SIMPLE buffer
+  uint32_t simpleGrantOffset; // Byte offset from head in a pooled P2P send header, zero otherwise
   void** ptrExchange; // Pointer exchange for direct communication
   uint64_t* redOpArgExchange; // PreOp scaler exchange for direct pull case
 
@@ -457,6 +458,7 @@ struct ncclBufferAccess {
   int peer;
   uint16_t plan;
   uint8_t channel, index, send, paths;
+  uint64_t grant, grantEnd; // First step + 1 and observed exclusive end. Both zero for unguarded work.
 };
 // One nonempty run of FIFO steps. Event indexes the local primitive record.
 struct ncclBufferFifoSteps {
@@ -479,6 +481,7 @@ struct ncclKernelComm {
   int buffSizes[NCCL_NUM_PROTOCOLS];
   int p2pChunkSize;
   bool p2pCrossClique;
+  bool p2pSimpleGrant;
   int isAllNvlink;
 
   int* denseToUserRank;

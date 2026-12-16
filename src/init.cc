@@ -75,6 +75,7 @@ NCCL_PARAM(CommBlocking, "COMM_BLOCKING", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
 NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
 NCCL_PARAM(P2pSimplePool, "P2P_SIMPLE_POOL", 0);
+NCCL_PARAM(P2pSimpleGrant, "P2P_SIMPLE_GRANT", 0);
 NCCL_PARAM(WinEnable, "WIN_ENABLE", 1);
 NCCL_PARAM(CollnetEnable, "COLLNET_ENABLE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(NvlsChannels, "NVLS_NCHANNELS", NCCL_CONFIG_UNDEF_INT);
@@ -779,6 +780,13 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   }
   tmpCommAndChans.comm.p2pChunkSize = comm->p2pChunkSize;
   tmpCommAndChans.comm.p2pCrossClique = comm->p2pCrossClique;
+  // Negotiate per communicator using the initial peer exchange. A physical
+  // connector may also be used by a communicator that did not opt in.
+  {
+    bool grant = comm->p2pSimpleDefer && comm->sharedRes->dynamicPeers && comm->peerInfo;
+    for (int r = 0; grant && r < nRanks; r++) grant = comm->peerInfo[r].p2pSimpleGrant;
+    tmpCommAndChans.comm.p2pSimpleGrant = grant;
+  }
   tmpCommAndChans.comm.channels = &devCommAndChans->channels[0];
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceInit(comm, &tmpCommAndChans.comm, deviceStream);
@@ -953,6 +961,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->pidHash = info->rawPidHash + commHash;
   ncclDeviceFabricOffer(comm, info);
   info->p2pSimplePool = ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect();
+  info->p2pSimpleGrant = info->p2pSimplePool && ncclParamP2pSimpleGrant() == 1;
   info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();

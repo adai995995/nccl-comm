@@ -447,6 +447,8 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
   return ncclSuccess;
 }
 
+static_assert(offsetof(ncclSendMem, head) == 0 && offsetof(ncclSendMem, simpleGrant) == sizeof(uint64_t),
+              "P2P grant must occupy the send header padding");
 static constexpr int headersPerPage = CUDA_IPC_MIN / sizeof(ncclSendMem);
 static_assert(CUDA_IPC_MIN % sizeof(ncclSendMem) == 0, "Invalid P2P control page layout");
 
@@ -763,6 +765,7 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
   } else {
     send->conn.tail = &remDevMem->tail;
     send->conn.head = &resources->sendDevMem->head;
+    send->conn.simpleGrantOffset = info->poolChannel ? offsetof(ncclSendMem, simpleGrant) : 0;
     send->conn.ptrExchange = &resources->sendDevMem->ptrExchange;
     send->conn.redOpArgExchange = resources->sendDevMem->redOpArgExchange;
   }
@@ -798,6 +801,7 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
     struct ncclRecvMem* devMem = resources->recvDevMem;
     recv->conn.tail = &devMem->tail;
     recv->conn.head = &remDevMem->head;
+    recv->conn.simpleGrantOffset = resources->simple ? offsetof(ncclSendMem, simpleGrant) : 0;
     recv->conn.ptrExchange = &remDevMem->ptrExchange;
     recv->conn.redOpArgExchange = remDevMem->redOpArgExchange;
   }

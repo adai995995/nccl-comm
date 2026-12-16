@@ -339,7 +339,8 @@ public:
   __device__ Primitives(const int tid, const int nthreads, int const* recvPeers, int const* sendPeers,
                         void const* inputBuf, void* outputBuf, uint64_t redOpArg, uint8_t group = 0,
                         uint8_t connIndexRecv = 0, uint8_t connIndexSend = 0, struct ncclDevWorkColl* e = nullptr,
-                        bool ipcReg = false, bool netReg = false, int stepSize_ = 0)
+                        bool ipcReg = false, bool netReg = false, int stepSize_ = 0,
+                        ncclRingTraffic = {})
     : redOp(redOpArg), tid(tid), nthreads(nthreads), wid(tid % WARP_SIZE), group(group),
       stepLines(ncclShmem.comm.buffSizes[NCCL_PROTO_LL] / NCCL_STEPS / sizeof(ncclLLFifoLine)) {
     auto* channel = &ncclShmem.channel;

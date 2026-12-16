@@ -112,6 +112,12 @@ struct FanSymmetric {
   }
 };
 
+// Only active directions may publish or consume a ticket. In a rooted
+// collective a primitive can have neighbours that never advance their step.
+struct ncclRingTraffic {
+  bool recv, send;
+};
+
 // The primitives class. Specialized per protocol in the other headers.
 template <typename T, typename RedOp, typename Fan, int Direct, typename Proto, int P2p, bool isNetOffload = false>
 class Primitives;

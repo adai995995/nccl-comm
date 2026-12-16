@@ -517,3 +517,60 @@ c++ -std=c++11 -Wall -Wextra -Isrc/fabric tests/device_context/test_p2p_pool.cc 
 /tmp/test_p2p_pool
 python3 tests/device_context/test_check_p2p_pool.py
 ```
+
+### Receiver-issued grants for pooled P2P Write (Stage 3.4 C1)
+
+This experiment measures the synchronization cost while different physical
+connections still have disjoint SIMPLE slices. It does not reduce pool capacity
+or allow two live connectors to alias the same bytes.
+
+Set `NCCL_P2P_SIMPLE_POOL=1` and `NCCL_P2P_SIMPLE_GRANT=1` on every rank.
+Both default to zero. The initial peer exchange negotiates grants per
+communicator. If a rank opts out, grants are disabled for the entire group.
+Use the same build with the pool enabled and the grant flag cleared as the
+control for device code generation and host layout changes.
+
+For each nonempty Ring work on a prepared P2P Write edge, the receiver writes
+the rounded absolute starting step plus one to a reserved word of the sender's
+control header. This header belongs to one physical connection. The sender
+checks its local copy for an exact match. The incoming grant is published before
+the existing constructor barrier and the outgoing check follows that barrier.
+The wait observes the normal abort flag. There is no host rendezvous, allocation
+or extra barrier at launch, and no check in the per-slice loop. An early sender
+can still stall until the receiver starts its work.
+
+One ticket is scoped to one matched Ring primitive. The original head and tail
+credits govern the work and the existing completion barrier retires it. The
+next nonempty work advances the starting step even when some slices contain no
+payload. Do not grant a direction that never transfers, such as the unused
+edge at a Broadcast or Reduce root. Direct user-buffer accesses may bypass the
+FIFO and are distinguished in the trace. AllReduce, AllGather, ReduceScatter,
+Broadcast and Reduce are covered on this path. Other algorithms, protocols,
+unprepared edges and point-to-point operations retain their existing paths.
+
+In a trace build, the last two columns of a GPU event are the ticket and the
+observed exclusive ending step. They are zero for work outside this experiment.
+The ending step is diagnostic. It is not an online release to another endpoint.
+The checker compares tickets and absolute FIFO ranges across ranks, independent
+of local plan IDs and device clocks. It also accepts older traces.
+
+Use the preceding multi-rank launch with the following additions. Rebuild
+`p2p_protocol` before using the optional rotating-root check. Use a fresh
+directory per run and save logs outside the source tree.
+
+```sh
+export NCCL_P2P_SIMPLE_POOL=1 NCCL_P2P_SIMPLE_GRANT=1
+export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0
+export NCCL_BUFFER_PLAN_TRACE_DIR="$RUN_DIR/trace$GLOBAL_RANK"
+mkdir -p "$NCCL_BUFFER_PLAN_TRACE_DIR"
+build/p2p_protocol "$RUN_DIR" "$GLOBAL_RANK" "$NRANKS" "$LOCAL_SIZE" \
+  local 2 0 0 8 --check-roots > "$RUN_DIR/rank$GLOBAL_RANK.log" 2>&1
+# Once all ranks have exited
+python3 tests/device_context/check_p2p_endpoints.py --require-grant "$RUN_DIR"/trace*
+```
+
+For timing, use a normal build without tracing or the rotating-root check.
+Measure automatic selection and forced Ring/SIMPLE separately. A workload with
+no observed grants measures the unaffected path. Compare per-size GPU P50,
+P99 and event-free bus bandwidth against the same binary with grants disabled,
+the preceding pool version and upstream NCCL.

@@ -46,6 +46,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   void* netDeviceHandle;
   uint64_t accSize;
 #ifdef NCCL_BUFFER_PLAN_TRACE
+  uint64_t bufferGrant = 0;
   uint64_t bufferFirst = 0, bufferFirstStep = 0;
   unsigned bufferEvent = 0, bufferStepCount = 0;
   int bufferPeer = -1;
@@ -657,7 +658,8 @@ public:
   __device__ Primitives(int tid, int nthreads, int const* recvPeers, int const* sendPeers, void const* inputBuf,
                         void* outputBuf, uint64_t redOpArg, uint8_t group = 0, uint8_t connIndexRecv = 0,
                         uint8_t connIndexSend = 0, struct ncclDevWorkColl* collWork = nullptr,
-                        struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault)
+                        struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault,
+                        ncclRingTraffic ring = {})
     : tid(tid), nthreads(nthreads), tidInBlock(threadIdx.x), group(group),
       stepSize(stepSize_ == 0 ? ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS / sizeof(T) : stepSize_) {
     int peer = -1;
@@ -748,6 +750,18 @@ public:
       setDataPtrs(inputBuf, outputBuf, redOpArg, (struct ncclDevWorkCollReg*)collWork, sendIpcReg || recvIpcReg, peer);
       // coverity[uninit_member] => coverity thinks fan.n is not initialized
 
+      // One permission per nonempty Ring work. The private control header
+      // identifies the physical connection. Its absolute, rounded start step
+      // advances even through empty tail slices. Never use a modulo FIFO index.
+      // Publish ALL incoming permissions before waiting on any outgoing one:
+      // a Ring can start with every rank sending. Reuse the constructor barrier.
+      if (ring.recv && ncclShmem.comm.p2pSimpleGrant && (flags & RoleWaitRecv) && conn->simpleGrantOffset) {
+        uint64_t* grant = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
+        st_release_sys_global(grant, step + 1);
+#ifdef NCCL_BUFFER_PLAN_TRACE
+        bufferGrant = step + 1;
+#endif
+      }
       if (barrierAny(flags & NetDeviceUnpack)) {
         flags |= AnyNetDeviceUnpack;
         // RoleWaitRecv starts at tid=0, so this creates the bitmask of which recv peers
@@ -756,6 +770,16 @@ public:
         if (tid == 0) {
           ncclShmem.groups[this->group].devicePlugin.unpack.unpackNetDeviceIndexMask = mask;
         }
+      }
+      if (ring.send && ncclShmem.comm.p2pSimpleGrant && (flags & RoleWaitSend) && conn->simpleGrantOffset) {
+        uint64_t* grant = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
+        int spins = 0;
+        while (ld_acquire_sys_global(grant) != step + 1) {
+          if (checkAbort(flags, Aborted, spins)) break;
+        }
+#ifdef NCCL_BUFFER_PLAN_TRACE
+        if (!(flags & Aborted)) bufferGrant = step + 1;
+#endif
       }
     } else if (mode == primsModePatRs || mode == primsModePatAg) {
       // Connect to all ranks that are at nodes +/- 2^n
@@ -869,7 +893,7 @@ public:
       if (bufferEvent < ncclBufferGpuTrace::capacity) {
         trace->events[bufferEvent] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
                                       uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)),
-                                      bufferPaths};
+                                      bufferPaths, bufferGrant, bufferGrant ? step : 0};
       }
     }
 #endif

@@ -95,6 +95,7 @@ struct ncclPeerInfo {
   bool fabricReclaim;
   bool p2pSimpleDefer;
   bool p2pSimplePool;
+  bool p2pSimpleGrant;
 };
 
 #define CONNECT_SIZE 256

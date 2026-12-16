@@ -2,7 +2,7 @@
 // One rank per GPU, contiguous ranks per host, a new shared directory per run.
 // g++ -O2 -std=c++17 -Ibuild/include -I/usr/local/cuda/include tests/device_context/p2p_protocol.cc
 //     -Lbuild/lib -L/usr/local/cuda/lib64 -lnccl -lcudart -pthread -o p2p_protocol
-// p2p_protocol DIR GLOBAL_RANK NRANKS LOCAL_SIZE local|global NCOMMS WARMUP ITERS [BIG_MiB=16]
+// p2p_protocol DIR GLOBAL_RANK NRANKS LOCAL_SIZE local|global NCOMMS WARMUP ITERS [BIG_MiB=16] [--check-roots]
 // All groups have independent IDs. "local" runs an independent set on each host.
 // Leave NCCL_ALGO/PROTO unset for automatic selection. Sizes do not force a protocol.
 // Use 0 0 for WARMUP ITERS to limit diagnostics to cold and lifecycle checks.
@@ -152,6 +152,36 @@ struct Group {
       }
     }
   }
+  // Each root leaves a different Ring edge idle. Follow with an operation
+  // using every edge to catch spurious grants and incorrect step advancement.
+  void checkRoots() {
+    const size_t count = (1u << 18) + 3;
+    const size_t bytes = count * sizeof(float);
+    for (int root = 0; root < groupSize; ++root) {
+      const int phase = 15 + root % 17;
+      prepare(bytes, phase);
+      // prepare() uses the default stream. Complete its copies and memset
+      // before starting work on the nonblocking test stream.
+      CHECK(cudaDeviceSynchronize());
+      CHECK(ncclBroadcast(send, recv, count, ncclFloat, root, comm, stream));
+      CHECK(cudaStreamSynchronize(stream));
+      CHECK(cudaMemcpy(host.data(), recv, bytes, cudaMemcpyDeviceToHost));
+      for (size_t i = 0; i < count; ++i)
+        if (host[i] != value(i, phase) + root) {
+          fprintf(stderr, "BADDATA rank=%d comm=%d root=%d i=%zu got=%g expected=%g\n",
+                  rank, index, root, i, host[i], value(i, phase) + root);
+          _exit(3);
+        }
+      CHECK(ncclReduce(send, recv, count, ncclFloat, ncclSum, root, comm, stream));
+      CHECK(cudaStreamSynchronize(stream));
+      if (root == groupRank) verify(bytes, phase);
+      prepare(bytes, phase + 1);
+      CHECK(cudaDeviceSynchronize());
+      reduce(bytes);
+      CHECK(cudaStreamSynchronize(stream));
+      verify(bytes, phase + 1);
+    }
+  }
   void first(const char* stage, size_t bytes, int phase) {
     prepare(bytes, phase);
     CHECK(cudaDeviceSynchronize());
@@ -224,8 +254,10 @@ static void steady(std::vector<Group>& groups, size_t bytes, int phase, int warm
 }
 
 int main(int argc, char** argv) {
+  const bool roots = argc > 1 && std::string(argv[argc - 1]) == "--check-roots";
+  if (roots) --argc;
   if (argc != 9 && argc != 10)
-    fail("usage: p2p_protocol DIR RANK NRANKS LOCAL_SIZE local|global NCOMMS WARMUP ITERS [BIG_MiB]", __LINE__);
+    fail("usage: p2p_protocol DIR RANK NRANKS LOCAL_SIZE local|global NCOMMS WARMUP ITERS [BIG_MiB] [--check-roots]", __LINE__);
   dir = argv[1];
   rank = number(argv[2]);
   nranks = number(argv[3]);
@@ -271,6 +303,7 @@ int main(int argc, char** argv) {
     steady(groups, mid, 6, warm, iters, samples);
     steady(groups, big, 9, warm, iters, samples);
   }
+  if (roots) for (auto& g : groups) g.checkRoots();
   int last = ncomms - 1;
   auto destroy = [&](int i) {
     alignRanks();

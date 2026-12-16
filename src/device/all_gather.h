@@ -39,10 +39,10 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     // Coverity reports that the callee treats &ring->next as an array.  However, due to the use of
     // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
     // coverity[callee_ptr_arith:FALSE]
-    Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0, isNetOffload> prims(tid, workNthreads, &ring->prev, &ring->next,
-                                                                           inputBuf, outputBuf, work->redOpArg, 0, 0, 0,
-                                                                           work, NULL,
-                                                                           isNetOffload ? NCCL_MAX_NET_SIZE : 0);
+    Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0, isNetOffload> prims(
+      tid, workNthreads, &ring->prev, &ring->next, inputBuf, outputBuf, work->redOpArg, 0, 0, 0, work, NULL,
+      isNetOffload ? NCCL_MAX_NET_SIZE : 0, primsModeDefault,
+      {partCount > 0, partCount > 0});
     for (size_t elemOffset = 0; elemOffset < partCount; elemOffset += chunkCount) {
       /////////////// begin AllGather steps ///////////////
       nelem = min(chunkCount, partCount - elemOffset);
