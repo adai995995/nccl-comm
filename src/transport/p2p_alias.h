@@ -1,0 +1,219 @@
+// SPDX-License-Identifier: Apache-2.0
+// Internal P2P setup helpers. Included after PoolSetup in p2p.cc.
+#ifndef NCCL_TRANSPORT_P2P_ALIAS_H_
+#define NCCL_TRANSPORT_P2P_ALIAS_H_
+
+// Imports and owned pages survive individual communicators. Their handles
+// must remain stable across suspend/resume of a subset of the participants.
+struct ncclP2pAliasPool {
+  struct Page {
+    uint64_t id;
+    ncclP2pBuff descriptor;
+    ncclP2pSimplePage* storage;
+  };
+  struct View {
+    int peer;
+    uint64_t id;
+    ncclP2pSimplePage* storage;
+  };
+  std::vector<Page> pages;
+  std::vector<View> views;
+};
+
+namespace {
+struct AliasOffer {
+  uint64_t channels;
+  uint32_t count;
+  // Explicit page and slice ordinals. Neither endpoint derives an offset
+  // from its rank, channel number or the other peer's channel mask.
+  uint8_t page[MAXCHANNELS], slice[MAXCHANNELS];
+  struct Export {
+    uint64_t id;
+    ncclP2pBuff descriptor;
+  } exports[MAXCHANNELS];
+
+  void add(int channel, const ncclP2pAliasPool::Page& p, unsigned index) {
+    unsigned i = 0;
+    while (i < count && exports[i].id != p.id) ++i;
+    if (i == count) exports[count++] = {p.id, p.descriptor};
+    channels |= 1ULL << channel;
+    page[channel] = i;
+    slice[channel] = index;
+  }
+};
+
+static void destroyAliases(ncclComm* comm) {
+  auto*& pool = comm->sharedRes->p2pAliasPool;
+  if (!pool) return;
+  for (auto& v : pool->views) {
+    ncclCuMemFreeImported(v.storage->base, comm->memManager);
+    free(v.storage);
+  }
+  for (auto& p : pool->pages) releaseSimplePage(comm, p.storage);
+  delete pool;
+  pool = nullptr;
+}
+
+// One setup owner per sharedRes. The operation's complete incoming set
+// gets distinct slices, even for a single peer. Another ordered operation
+// starts its own layout at the beginning of the same compatible pool.
+static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPool* pool,
+                                 std::vector<AliasOffer>& offers) {
+  auto* me = comm->peerInfo + comm->rank;
+  const size_t bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+  const int tuning = NCCL_ALGO_RING * NCCL_NUM_PROTOCOLS + NCCL_PROTO_SIMPLE;
+  bool enabled = false;
+  for (int f = 0; f < NCCL_NUM_FUNCTIONS; f++) enabled |= comm->tuningContext.enabled[tuning][f] != 0;
+  if (!enabled || !bytes || !pool) return ncclSuccess;
+
+  unsigned demand = 0;
+  for (int i = 0; i < comm->localRanks; ++i) {
+    auto& peer = setup.peers[i];
+    if (!peer.recv) continue;
+    int r = comm->localRankToRank[i];
+    auto* other = comm->peerInfo + r;
+    int can = 0, read = 0, intermediate = -1;
+    NCCLCHECK(p2pCanConnect(&can, comm, &comm->graphs[NCCL_ALGO_RING], me, other));
+    if (!can) continue;
+    NCCLCHECK(p2pGetInfo(comm, me, other, &read, &intermediate));
+    if (!canSplitSimple(comm, me, other, read, intermediate)) continue;
+    for (int c = 0; c < comm->nChannels; c++) {
+      if (!(peer.recv & (1ULL << c))) continue;
+      auto* conn = &comm->channels[c].peers[r]->recv[0];
+      // An existing ordinary FIFO is already paid for. Never repurpose it.
+      if (conn->connected && !ncclP2pMissingSimple(conn)) continue;
+      peer.candidates |= 1ULL << c;
+      ++demand;
+    }
+  }
+
+  unsigned resident = 0;
+  for (const auto& p : pool->pages)
+    if (p.storage->slice == bytes) resident += p.descriptor.size / bytes;
+  if (demand > resident) {
+    static std::atomic<uint64_t> nextId{1};
+    ncclP2pAliasPool::Page p = {};
+    const unsigned extra = demand - resident;
+    if (allocateSimplePage(comm, -1, bytes, extra, 1, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
+      INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
+      return ncclSuccess;
+    }
+    p.id = nextId.fetch_add(1, std::memory_order_relaxed);
+    p.storage->slice = bytes;
+    pool->pages.push_back(p);
+    INFO(NCCL_ALLOC, "P2P_ALIAS allocate page=%llu slices=%u bytes=%zu", (unsigned long long)p.id, extra, p.descriptor.size);
+  }
+
+  size_t page = 0;
+  unsigned index = 0;
+  for (int i = 0; i < comm->localRanks; i++) {
+    uint64_t mask = setup.peers[i].candidates;
+    while (mask) {
+      while (page < pool->pages.size() &&
+             (pool->pages[page].storage->slice != bytes || index == pool->pages[page].descriptor.size / bytes)) {
+        ++page;
+        index = 0;
+      }
+      if (page == pool->pages.size()) return ncclInternalError;
+      offers[i].add(__builtin_ctzll(mask), pool->pages[page], index++);
+      mask &= mask - 1;
+    }
+  }
+  return ncclSuccess;
+}
+
+// Validate and stage an entire offer before exposing any channel address.
+// Successfully imported pages stay in the cache if a later import fails.
+static bool acceptAliases(ncclComm* comm, ncclP2pAliasPool* pool, int rank, uint64_t send, AliasOffer& offer) {
+  size_t bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+  if (!pool || !bytes || (offer.channels & ~send) || !offer.count || offer.count > MAXCHANNELS) return false;
+  int peer = comm->peerIds[rank];
+  char* bases[MAXCHANNELS] = {};
+  for (unsigned j = 0; j < offer.count; j++) {
+    auto& e = offer.exports[j];
+    auto& d = e.descriptor;
+    if (!e.id || !d.directPtr || !d.size || d.size % bytes || d.size / bytes > MAXCHANNELS) return false;
+    for (const auto& v : pool->views) {
+      if (v.peer == peer && v.id == e.id) {
+        if (v.storage->bytes != d.size || v.storage->owner != d.directPtr) return false;
+        bases[j] = static_cast<char*>(v.storage->base);
+        break;
+      }
+    }
+    if (!bases[j]) {
+      ncclP2pSimplePage* view = nullptr;
+      if (importSimplePage(comm, rank, &d, &view, ncclMemPersist) != ncclSuccess) return false;
+      pool->views.push_back({peer, e.id, view});
+      bases[j] = static_cast<char*>(view->base);
+    }
+  }
+  for (uint64_t mask = offer.channels; mask; mask &= mask - 1) {
+    int c = __builtin_ctzll(mask);
+    auto* conn = &comm->channels[c].peers[rank]->send[0];
+    if (conn->connected && !ncclP2pMissingSimple(conn)) return false;
+    unsigned j = offer.page[c];
+    if (j >= offer.count || offer.slice[c] >= offer.exports[j].descriptor.size / bytes) return false;
+  }
+  for (uint64_t mask = offer.channels; mask; mask &= mask - 1) {
+    int c = __builtin_ctzll(mask);
+    comm->channels[c].ringSendSlice = bases[offer.page[c]] + bytes * offer.slice[c];
+  }
+  comm->p2pHasAlias = true;
+  return true;
+}
+
+static ncclResult_t prepareAliases(ncclComm* comm, PoolSetup& setup) {
+  // The existing strong stream orders independent launch cliques on this
+  // slot. Exclude cliques with multiple in-process ranks. Other slots use
+  // separate pages. No rank changes layout based on local stream readiness.
+  ncclP2pAliasPool* pool = nullptr;
+  if (setup.active && comm->intraRanks == 1) {
+    auto*& p = comm->sharedRes->p2pAliasPool;
+    if (!p) p = new (std::nothrow) ncclP2pAliasPool;
+    pool = p;
+  }
+  std::vector<AliasOffer> offers(comm->localRanks);
+  NCCLCHECK(planAliases(comm, setup, pool, offers));
+  constexpr int offerTag = 1 << 26, ackTag = offerTag + 1;
+  for (int i = 0; i < comm->localRanks; ++i) {
+    if (!setup.peers[i].recv) continue;
+    auto& o = offers[i];
+    int n = offsetof(AliasOffer, exports) + o.count * sizeof(o.exports[0]);
+    NCCLCHECK(bootstrapSend(comm->bootstrap, comm->localRankToRank[i], offerTag, &o, n));
+  }
+  for (int i = 0; i < comm->localRanks; ++i) {
+    if (!setup.peers[i].send) continue;
+    int rank = comm->localRankToRank[i];
+    AliasOffer o = {};
+    NCCLCHECK(bootstrapRecv(comm->bootstrap, rank, offerTag, &o, sizeof(o)));
+    if (!o.channels) continue;
+    int accepted = acceptAliases(comm, pool, rank, setup.peers[i].send, o);
+    NCCLCHECK(bootstrapSend(comm->bootstrap, rank, ackTag, &accepted, sizeof(accepted)));
+  }
+  for (int i = 0; i < comm->localRanks; ++i) {
+    const auto& o = offers[i];
+    if (!o.channels) continue;
+    int rank = comm->localRankToRank[i];
+    int accepted = 0;
+    NCCLCHECK(bootstrapRecv(comm->bootstrap, rank, ackTag, &accepted, sizeof(accepted)));
+    if (!accepted) continue;
+    for (uint64_t mask = o.channels; mask; mask &= mask - 1) {
+      const int c = __builtin_ctzll(mask);
+      auto& ch = comm->channels[c];
+      const auto& e = o.exports[o.page[c]];
+      size_t offset = size_t(comm->buffSizes[NCCL_PROTO_SIMPLE]) * o.slice[c];
+      ch.ringRecvSlice = static_cast<char*>(e.descriptor.directPtr) + offset;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+      ch.ringPageId = e.id;
+      ch.ringOffset = offset;
+      ch.ringSource = comm->peerIds[rank];
+#endif
+      INFO(NCCL_ALLOC, "P2P_ALIAS recv comm=%llx peer=%d channel=%d page=%llu offset=%zu",
+           (unsigned long long)comm->commHash, comm->peerIds[rank], c, (unsigned long long)e.id, offset);
+    }
+    comm->p2pHasAlias = true;
+  }
+  return ncclSuccess;
+}
+} // namespace
+#endif

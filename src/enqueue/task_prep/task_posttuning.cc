@@ -724,6 +724,7 @@ static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm)
   if (!comm->runtimeConn) return ncclSuccess;
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
   bool upgrade = false;
+  ncclP2pRequirePrivateRing(comm, algoNeedConnect);
   ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, algoNeedConnect, &upgrade);
   if (comm->initAlgoChannels[NCCL_ALGO_RING] && !upgrade) return ncclSuccess;
   comm->initAlgoChannels[NCCL_ALGO_RING] = true;

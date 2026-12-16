@@ -406,6 +406,10 @@ struct ncclDevChannelPeer {
 };
 
 struct alignas(16) ncclDevChannel {
+  // Only bounded Ring operations can select these pre-mapped addresses.
+  // Other users of the same connector retain their own protocol buffers.
+  char* ringRecvSlice;
+  char* ringSendSlice;
   struct ncclDevChannelPeer** peers;
   struct ncclRing ring;
   struct ncclTree tree;
@@ -465,9 +469,15 @@ struct ncclBufferFifoSteps {
   uint64_t first;
   uint32_t count, event;
 };
+struct ncclBufferAliasSpan {
+  uint64_t begin, end, firstStep, endStep;
+  int channel, plan;
+};
 struct ncclBufferGpuTrace {
   static constexpr unsigned capacity = 1u << 17;
   unsigned count, runs;
+  unsigned aliasCount;
+  ncclBufferAliasSpan aliasSpans[capacity];
   ncclBufferAccess events[capacity];
   ncclBufferFifoSteps steps[capacity];
 };

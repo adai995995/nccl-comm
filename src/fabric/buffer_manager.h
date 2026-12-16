@@ -17,6 +17,9 @@ struct ncclBufferManager;
 struct ncclBufferRequest {
   ncclBufferRecord* record;
   int protocol;
+  size_t sliceIndex;
+
+  ncclBufferRequest(ncclBufferRecord* r = nullptr, int p = 0, size_t i = 0) : record(r), protocol(p), sliceIndex(i) {}
 };
 struct ncclBufferStats {
   uint64_t registered, unregistered, residentBytes, peakBytes;
@@ -42,12 +45,16 @@ ncclBufferRecord* ncclBufferRegister(ncclBufferManager*, const void* base, size_
                                      const void* connection = nullptr);
 void ncclBufferEndpoint(ncclBufferRecord*, int channel, int peer, int index);
 bool ncclBufferRange(ncclBufferRecord*, int protocol, const void* ptr, size_t bytes);
+// Partition a prepared protocol range before publishing its bindings. All
+// slices share the physical allocation ID and have independent use rights.
+bool ncclBufferSplitRange(ncclBufferRecord*, int protocol, size_t sliceBytes);
 void ncclBufferUnregister(ncclBufferRecord*& record);
 uint64_t ncclBufferConnectionId(ncclBufferManager*, const void* connection);
 
 // Each allocation has one serialized owner. No allocation, logging, driver calls
 // or context lock in the progress path. Caller supplies empty output leases.
 // The transport decides when a post can be canceled or safely retired.
+// TryAcquire and Describe refer to slice zero when a range has been split.
 bool ncclBufferTryAcquire(ncclBufferRecord*, int protocol, uint64_t commHash, uint64_t opCount,
                           ncclBufferLease* out);
 bool ncclBufferTryAcquireBatch(const ncclBufferRequest*, size_t n, uint64_t commHash, uint64_t opCount,
@@ -59,5 +66,6 @@ void ncclBufferRecordError(ncclBufferManager*);
 
 // Inspect active ownership only on the owning thread or after draining it.
 bool ncclBufferDescribe(ncclBufferRecord*, int protocol, ncclBufferInfo* out);
+bool ncclBufferDescribeSlice(ncclBufferRecord*, int protocol, size_t sliceIndex, ncclBufferInfo* out);
 ncclBufferStats ncclBufferSummary(ncclBufferManager*);
 #endif

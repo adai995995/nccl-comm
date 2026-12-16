@@ -21,7 +21,8 @@ ncclResult_t ncclTransportRingConnect(struct ncclComm* comm, bool upgradeOnly) {
   if (comm && comm->nRanks > 1) {
     for (int c = 0; c < comm->nChannels; c++) {
       struct ncclChannel* channel = comm->channels + c;
-      NCCLCHECKGOTO(ncclTransportP2pConnect(comm, c, 1, &channel->ring.prev, 1, &channel->ring.next, 0), ret, fail);
+      NCCLCHECKGOTO(ncclTransportP2pConnect(comm, c, 1, &channel->ring.prev, 1, &channel->ring.next, 0,
+                                            /*ring=*/true), ret, fail);
     }
     NCCLCHECKGOTO(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_RING], 0), ret, fail);
     // Adding a FIFO leaves all routing and registration capabilities intact.

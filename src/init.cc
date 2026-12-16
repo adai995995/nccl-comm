@@ -76,6 +76,7 @@ NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
 NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
 NCCL_PARAM(P2pSimplePool, "P2P_SIMPLE_POOL", 0);
 NCCL_PARAM(P2pSimpleGrant, "P2P_SIMPLE_GRANT", 0);
+NCCL_PARAM(P2pSimpleAlias, "P2P_SIMPLE_ALIAS", 0);
 NCCL_PARAM(WinEnable, "WIN_ENABLE", 1);
 NCCL_PARAM(CollnetEnable, "COLLNET_ENABLE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(NvlsChannels, "NVLS_NCHANNELS", NCCL_CONFIG_UNDEF_INT);
@@ -880,6 +881,8 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
 
   for (int c = 0; c < MAXCHANNELS; c++) {
     tmpCommAndChans.channels[c].peers = comm->channels[c].devPeers;
+    tmpCommAndChans.channels[c].ringRecvSlice = comm->channels[c].ringRecvSlice;
+    tmpCommAndChans.channels[c].ringSendSlice = comm->channels[c].ringSendSlice;
     tmpCommAndChans.channels[c].ring = comm->channels[c].ring;
     tmpCommAndChans.channels[c].ring.userRanks = comm->channels[c].devRingUserRanks;
     tmpCommAndChans.channels[c].tree = comm->channels[c].tree;
@@ -960,8 +963,10 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
   ncclDeviceFabricOffer(comm, info);
-  info->p2pSimplePool = ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect();
-  info->p2pSimpleGrant = info->p2pSimplePool && ncclParamP2pSimpleGrant() == 1;
+  info->p2pSimpleAlias = ncclParamP2pSimpleAlias() == 1 && ncclParamRuntimeConnect() &&
+                         comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1;
+  info->p2pSimplePool = info->p2pSimpleAlias || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
+  info->p2pSimpleGrant = info->p2pSimpleAlias || (info->p2pSimplePool && ncclParamP2pSimpleGrant() == 1);
   info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();

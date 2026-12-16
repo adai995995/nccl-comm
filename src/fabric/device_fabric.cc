@@ -812,6 +812,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     NCCLCHECK(freeChannel(comm->channels + c, comm->nRanks, 1, comm->localRanks, comm));
     comm->channels[c].peers = nullptr;
     comm->channels[c].devPeersHostPtr = nullptr;
+    comm->channels[c].ringRecvSlice = comm->channels[c].ringSendSlice = nullptr;
     comm->channels[c].collnetPeers = nullptr;
     comm->channels[c].collnetDevPeers = nullptr;
     comm->channels[c].nvlsPeers = nullptr;
@@ -955,6 +956,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   memset(comm->initAlgoChannels, 0, sizeof(comm->initAlgoChannels));
   comm->p2pNeedSimple = comm->p2pDeferredAlgos = 0;
   comm->p2pSetupDefer = false;
+  comm->p2pHasAlias = comm->p2pRingPrivate = false;
   memset(comm->connectSend, 0, sizeof(uint64_t) * comm->nRanks);
   memset(comm->connectRecv, 0, sizeof(uint64_t) * comm->nRanks);
 

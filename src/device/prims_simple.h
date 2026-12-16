@@ -25,7 +25,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
                        RolePostSend = 0x10, RolePostRecv = 0x20, Aborted = 0x40, NetRegMode = 0x80,
                        ConnFifoEnabled = 0x100, DirectWrite = 0x200, DirectRead = 0x400, PatMode = 0x800,
                        NvlsMinPolling = 0x1000, NetDeviceUnpack = 0x2000, AnyNetDeviceUnpack = 0x4000,
-                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000, BoundedRecv = 0x20000;
+                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000, BoundedRecv = 0x20000, SharedSlice = 0x40000;
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -49,6 +49,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   uint64_t accSize;
 #ifdef NCCL_BUFFER_PLAN_TRACE
   uint64_t bufferGrant = 0, bufferRecvEnd = 0;
+  uint64_t aliasBegin = 0, aliasStep = 0;
 
   __device__ __forceinline__ uint64_t bufferStepBias() const {
     return bufferGrant && (flags & RoleWaitSend) ? NCCL_STEPS : 0;
@@ -108,6 +109,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   }
 
   inline __device__ uint64_t loadStepValue(uint64_t* ptr) {
+    // The first observation and subsequent polling loads must both
+    // acquire the peer's publication before accessing a shared slice.
+    if (flags & SharedSlice) return ld_acquire_sys_global(ptr);
 #if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12010
     if (flags & NvlsMinPolling) {
       uint64_t ans;
@@ -211,13 +215,20 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   inline __device__ void postPeer(bool dataStored) {
     if (flags & (Recv * RolePostRecv | Send * RolePostSend)) {
       step += StepPerSlice;
+      // The first grant already covers the entire last window. Repeating
+      // that value cannot release any space to this or the next operation.
+      if (Recv && (flags & BoundedRecv)) {
+        if (step - StepPerSlice + NCCL_STEPS >= connStepCache) return;
+        uint64_t value = ncclP2pWritableEnd(step, connStepCache, NCCL_STEPS);
+        if (flags & SharedSlice) st_release_sys_global(connStepPtr, value);
+        else st_relaxed_sys_global(connStepPtr, value);
+        return;
+      }
+      // Preserve the normal system fence + tail publication on the sender.
       if (Send && (flags & RolePostSend) && (dataStored || (flags & ConnFifoEnabled))) {
         fence_acq_rel_sys();
       }
-      // Return consumed space through the existing post. Never grant the
-      // next work any advance credit, even when this work is shorter than the FIFO.
-      uint64_t value = Recv && (flags & BoundedRecv) ? ncclP2pWritableEnd(step, connStepCache, NCCL_STEPS) : step;
-      st_relaxed_sys_global(connStepPtr, value);
+      st_relaxed_sys_global(connStepPtr, step);
     }
   }
 
@@ -538,14 +549,22 @@ private:
     }
     step = conn->step;
     step = roundUp(step, SlicePerChunk * StepPerSlice);
-    const bool bounded = ring.recv && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset;
+    char* slice = ring.recv ? ncclShmem.channel.ringRecvSlice : nullptr;
+    if (slice) flags |= SharedSlice;
+    const bool bounded = slice || (ring.recv && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset);
     if (flags & RolePostRecv) {
       connStepPtr = conn->head;
       if (bounded) {
         // Publish incoming space before waiting on any outgoing connection.
         flags |= BoundedRecv;
-        connStepPtr = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
+        connStepPtr = slice ? conn->head + 1 : (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
         connStepCache = ring.endStep(step, SlicePerChunk * StepPerSlice);
+#ifdef NCCL_BUFFER_PLAN_TRACE
+        if (slice && ncclShmem.args.bufferPlanId) {
+          aliasBegin = globaltimer();
+          aliasStep = step;
+        }
+#endif
         st_release_sys_global(connStepPtr, ncclP2pWritableEnd(step, connStepCache, NCCL_STEPS));
       } else {
         *connStepPtr = step; // Return credits in case we rounded up.
@@ -564,7 +583,7 @@ private:
       connStepPtr = conn->tail;
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
       if (conn->connFifo != nullptr) {
         flags |= ConnFifoEnabled;
         connFifo = conn->connFifo;
@@ -597,6 +616,8 @@ private:
 
   __device__ __forceinline__ void loadSendConn(ncclDevChannelPeer* peer, int connIndex, uint32_t direct, int ipcRegFlag,
                                                int netRegFlag, bool ringSend) {
+    char* slice = ringSend ? ncclShmem.channel.ringSendSlice : nullptr;
+    if (slice) flags |= SharedSlice;
     conn = &peer->send[connIndex];
     step = conn->step;
     step = roundUp(step, SlicePerChunk * StepPerSlice);
@@ -606,15 +627,15 @@ private:
 
     if (flags & RolePostSend) {
       connStepPtr = conn->tail;
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
     }
     if (flags & RoleWaitSend) {
       // WaitSend role saves since that's who needs it in setDataPtrs()
       if ((flags & PatMode) == 0) ncclShmem.groups[group].sendConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
       connStepPtr = conn->head;
-      if (ringSend && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset) {
-        connStepPtr = (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
+      if (slice || (ringSend && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset)) {
+        connStepPtr = slice ? conn->head + 1 : (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
 #ifdef NCCL_BUFFER_PLAN_TRACE
         bufferGrant = step + 1;
 #endif
@@ -624,7 +645,7 @@ private:
       }
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
       if (Direct) {
         if (ipcRegFlag) {
           // User buffers have been registered
@@ -900,6 +921,13 @@ public:
     // ncclShmem.groups[group]
     barrier();
 #ifdef NCCL_BUFFER_PLAN_TRACE
+    if (aliasBegin && step != aliasStep) {
+      uint64_t last = globaltimer();
+      ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
+      unsigned pos = atomicAdd(&trace->aliasCount, 1u);
+      if (pos < ncclBufferGpuTrace::capacity)
+        trace->aliasSpans[pos] = {aliasBegin, last, aliasStep, step, int(ncclShmem.channelId), int(ncclShmem.args.bufferPlanId)};
+    }
     // Emit one event per participating wait role, after the existing completion barrier.
     if (bufferFirst && !(flags & Aborted)) {
       ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;

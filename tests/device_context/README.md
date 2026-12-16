@@ -593,3 +593,68 @@ Measure automatic selection and forced Ring/SIMPLE separately. A workload with
 no observed grants measures the unaffected path. Compare per-size GPU P50,
 P99 and event-free bus bandwidth against the same binary with grants disabled,
 the preceding pool version and upstream NCCL.
+
+### Sharing a receiver slice across physical peers (Stage 3.4 D)
+
+`NCCL_P2P_SIMPLE_ALIAS=1` opts into receiver-managed Ring/SIMPLE P2P Write
+storage. This option defaults to zero. It implies pool and grant negotiation.
+The experiment requires runtime connection setup, the dynamic peer registry,
+CUDA memory handles, one in-process rank per clique and ordered graph streams
+with graph mixing enabled. Use one process per GPU. All ranks must agree.
+NCCL's usual launch ordering requirements still apply.
+
+* During preparation, each eligible incoming channel in one Ring gets its own
+  slice. Another communicator ordered by the same shared device stream can
+  reuse those pages, including through a different peer or channel. Different
+  fabric slots own independent pages. The receiver grows capacity by the
+  missing number of slices of the required size. Pages and cached peer views
+  remain resident until the slot is destroyed.
+* The receiver sends page and offset information during setup. Each sender
+  imports its view and confirms the offer before either endpoint uses it.
+  The device channel stores the resulting addresses. The ordinary connector
+  keeps its own steps and control words. Unguarded operations such as batched
+  AllGatherV can still request an ordinary FIFO. Other protocols and NET
+  buffers do not take slices from this pool.
+* The next ordered receive publishes a bounded grant. The sender waits for
+  that connection's credit, with system-scope acquire loads on aliased paths.
+  The receiver stops posting once the final window has been granted.
+  The ordinary NCCL stream dependencies order consecutive consumers. There
+  is no per-operation host remap or host lease lookup. Each mapping is fixed
+  for the life of its communicator. The optional buffer manager tracks the
+  page and its slice layout. GPU grants do not issue host tickets.
+
+Build and launch one process per local GPU with a fresh shared run directory.
+These forced settings make the specific transport observable in a test.
+Keep them separate from automatic selection measurements.
+
+```sh
+c++ -std=c++17 -O2 -pthread -Ibuild/include -I/usr/local/cuda/include \
+  tests/device_context/p2p_alias.cc -Lbuild/lib -L/usr/local/cuda/lib64 \
+  -lnccl -lcudart -o build/p2p_alias
+export LD_LIBRARY_PATH="$PWD/build/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+export NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1 NCCL_P2P_SIMPLE_ALIAS=1
+export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0
+export NCCL_BUFFER_MANAGER=1 NCCL_FABRIC_TRACK=1
+export NCCL_BUFFER_PLAN_TRACE_DIR="$RUN_DIR/trace$RANK"
+mkdir -p "$NCCL_BUFFER_PLAN_TRACE_DIR"
+build/p2p_alias "$RUN_DIR" "$RANK" "$NRANKS" 8 24 > "$RUN_DIR/rank$RANK.log" 2>&1
+# After all ranks exit in a BUFFER_PLAN_TRACE=1 build
+python3 tests/device_context/check_p2p_alias.py "$RUN_DIR"/trace*
+python3 tests/device_context/check_p2p_alias.py --self-test
+```
+
+Use at least three GPUs. Rank zero belongs to two groups with disjoint sets
+of other members. Each burst checks all output elements before the next burst,
+then one group is destroyed and the other runs again. Optional `--reverse`
+reverses creation and destruction order. Append `--streams` to issue the
+groups on separate application streams or `--graph` to replay captured bursts.
+The strict checker pairs steps at both endpoints, then checks grant intervals
+by receiver process, page ID and offset on the same GPU clock. It requires
+multiple physical senders to have used at least one slice. Shared bytes count
+observed reuse. Measure net savings separately with tracing disabled.
+
+For timing, run a normal build with `128 2 --bench` as the last arguments.
+Rank zero measures adjacent GPU events over 1,024 alternating pairs per size
+after 400 warmup pairs. A separate 256-pair batch uses events only at the
+boundaries for bus bandwidth. Compare with the same test on upstream NCCL
+and with the previous pool and grant switches enabled without aliasing.

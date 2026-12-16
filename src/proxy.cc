@@ -45,6 +45,10 @@ struct ncclProxyFabricPeer {
   ncclProxyOps ops;
   void* sharedDevMems[kProxyMemPages];
   ncclProxyFabricPeer* nextActive;
+  // Protected by setupMutex. Only registration-only clients may retire
+  // before the whole slot. Progress queues and transport RPCs stay pinned.
+  unsigned registrationUsers = 0;
+  bool transportClient = false;
   int producerSlot = -1; // Assigned by the local service for incoming work.
 };
 
@@ -1479,6 +1483,12 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
       }
     }
   }
+  if (dynamic) {
+    if (comm->gproxyConn && proxyConn == comm->gproxyConn + proxyRank && !tcomm->proxyProgress)
+      ++client->registrationUsers;
+    else
+      client->transportClient = true;
+  }
   proxyConn->initialized = true;
   INFO(NCCL_PROXY, "Connected to proxy tpRank %d -> connection %p", proxyConn->tpRank, proxyConn->connection);
   return ncclSuccess;
@@ -2576,6 +2586,33 @@ static ncclResult_t proxyCloseClient(ncclSocket* sock, ncclProxyOps* ops, void**
   return result;
 }
 
+// The remote service drains all connected clients before exiting. If the
+// last common communicator goes away, keeping its registration socket open
+// until an unrelated communicator is destroyed can deadlock that drain.
+// Graph callbacks and registration RPCs for this comm have already drained.
+static ncclResult_t proxyDropRegistrations(ncclComm* comm) {
+  auto* state = comm->proxyState;
+  if (!state->dynamicPeers || !comm->gproxyConn) return ncclSuccess;
+  auto* fabric = state->fabric;
+  std::lock_guard<std::mutex> guard(fabric->setupMutex);
+  ncclResult_t result = ncclSuccess;
+  for (int r = 0; r < comm->nRanks; ++r) {
+    auto& reg = comm->gproxyConn[r];
+    if (!reg.initialized) continue;
+    auto* client = fabric->get(reg.tpRank);
+    if (!client || !client->registrationUsers) continue;
+    reg.initialized = false;
+    if (--client->registrationUsers || client->transportClient) continue;
+    // No progress queues or transport mappings can belong to this client.
+    // Reset the closed socket so a later communicator can reconnect.
+    NCCLCHECKIGNORE(proxyCloseClient(&client->sock, &client->ops, nullptr, 0, state->memManager), result);
+    client->sock = {};
+    NCCLCHECK(ncclSocketSetFd(NCCL_INVALID_SOCKET, &client->sock));
+    INFO(NCCL_PROXY, "Closed idle registration client for peer %d", reg.tpRank);
+  }
+  return result;
+}
+
 ncclResult_t ncclProxyStop(struct ncclComm* comm) {
   ncclResult_t result = ncclSuccess;
   if (comm->proxyState) {
@@ -2584,6 +2621,7 @@ ncclResult_t ncclProxyStop(struct ncclComm* comm) {
       recordAbortedCommInProxyPools(sharedProxyState, comm->commHash != 0 ? comm->commHash : 1ULL);
     }
 
+    NCCLCHECKIGNORE(proxyDropRegistrations(comm), result);
     if ((comm->proxyRefCountOld = ncclAtomicRefCountDecrement(&sharedProxyState->refCount)) == 0) {
       if (COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire) != 0) {
         COMPILER_ATOMIC_STORE(&sharedProxyState->serviceAbortFlag, 1u, std::memory_order_release);

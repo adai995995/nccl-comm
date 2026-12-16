@@ -19,4 +19,14 @@ static inline void ncclP2pRequireProtocol(ncclComm* comm, int algo, int proto, b
   }
 }
 
+// Batched AllGatherV uses Ring connectors without bounded credits. Request
+// their ordinary FIFOs once. A *first* connection must still negotiate Ring
+// capabilities across all ranks, including ranks without any alias.
+static inline void ncclP2pRequirePrivateRing(ncclComm* comm, const bool* connect) {
+  if (!comm->p2pHasAlias || comm->p2pRingPrivate) return;
+  comm->p2pRingPrivate = true;
+  if (comm->initAlgoChannels[NCCL_ALGO_RING] && !connect[NCCL_ALGO_RING])
+    comm->p2pDeferredAlgos |= 1u << NCCL_ALGO_RING;
+}
+
 #endif

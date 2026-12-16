@@ -166,6 +166,7 @@ static void initCeOperation();
 
 extern int64_t ncclParamMNNVLEnable();
 extern int64_t ncclParamP2pSimpleGrant();
+extern int64_t ncclParamP2pSimpleAlias();
 
 /* Determine if two peers can communicate through p2p */
 ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclPeerInfo* info1,
@@ -667,8 +668,12 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   // Limit the split to local direct interprocess cuMem writes. Other layouts
   // retain the original memory, lifetime and registration contract.
   if (connIndex == 0 && canSplitSimple(comm, myInfo, peerInfo, info->read, intermediateRank)) {
-    if (bindPoolSlice(comm, peerInfo->rank, channelId, false, resources)) info->poolChannel = channelId + 1;
-    info->deferSimple = comm->p2pSetupDefer || info->poolChannel;
+    // An alias is a property of the prepared operation, never of the
+    // generic connector. Leave its ordinary FIFO deferred for other users.
+    const bool alias = graph == &comm->graphs[NCCL_ALGO_RING] && !comm->p2pRingPrivate &&
+                       comm->channels[channelId].ringRecvSlice && comm->channels[channelId].ring.prev == peerInfo->rank;
+    if (!alias && bindPoolSlice(comm, peerInfo->rank, channelId, false, resources)) info->poolChannel = channelId + 1;
+    info->deferSimple = alias || comm->p2pSetupDefer || info->poolChannel;
     resources->deferred = info->deferSimple && !info->poolChannel;
   }
   int recvSize = sizeof(struct ncclRecvMem);
@@ -927,12 +932,13 @@ const void* ncclP2pSimpleOwner(const ncclConnector* connector) {
 }
 
 static ncclResult_t allocateSimplePage(ncclComm* comm, int peer, size_t slice, int count, int refs,
-                                       ncclP2pBuff* buff, ncclP2pSimplePage** out) {
+                                       ncclP2pBuff* buff, ncclP2pSimplePage** out,
+                                       ncclMemType_t type = ncclMemOffload) {
   buff->size = slice * count;
   ncclP2pSimplePage* page = nullptr;
   NCCLCHECK(ncclCalloc(&page, 1));
   ncclResult_t ret = ncclP2pAllocateShareableBuffer(buff->size, 0, &buff->ipcDesc, &page->base,
-                                                   peer, comm->memManager, ncclMemOffload);
+                                                   peer, comm->memManager, type);
   if (ret != ncclSuccess) {
     if (page->base) ncclCudaFree(page->base, comm->memManager);
     free(page);
@@ -943,20 +949,28 @@ static ncclResult_t allocateSimplePage(ncclComm* comm, int peer, size_t slice, i
   auto* manager = comm->context ? comm->context->bufferManager : nullptr;
   if (manager) {
     page->record = ncclBufferRegister(manager, page->base, p2pBufferBytes(page->base, buff->size),
-                                       ncclBufferP2pRecv, -1, headerPeerId(comm, peer), 0, -1, page);
-    if (page->record) ncclBufferRange(page->record, NCCL_PROTO_SIMPLE, page->base, buff->size);
+                                       ncclBufferP2pRecv, -1, peer < 0 ? -1 : headerPeerId(comm, peer), 0, -1, page);
+    if (page->record) {
+      ncclBufferRange(page->record, NCCL_PROTO_SIMPLE, page->base, buff->size);
+      if (count > 1 && !ncclBufferSplitRange(page->record, NCCL_PROTO_SIMPLE, slice))
+        ncclBufferRecordError(manager);
+    }
   }
   *out = page;
   return ncclSuccess;
 }
 
-static ncclResult_t importSimplePage(ncclComm* comm, int peer, ncclP2pBuff* buff, ncclP2pSimplePage** out) {
+static ncclResult_t importSimplePage(ncclComm* comm, int peer, ncclP2pBuff* buff, ncclP2pSimplePage** out,
+                                       ncclMemType_t type = ncclMemOffload) {
   ncclP2pSimplePage* page = nullptr;
   NCCLCHECK(ncclCalloc(&page, 1));
   ncclResult_t ret = ncclP2pImportShareableBuffer(comm, peer, buff->size, &buff->ipcDesc, &page->base,
-                                                 buff->directPtr, ncclMemOffload);
+                                                 buff->directPtr, type);
   if (ret != ncclSuccess) {
-    if (page->base) ncclCudaFree(page->base, comm->memManager);
+    if (page->base) {
+      if (type == ncclMemPersist) ncclCuMemFreeImported(page->base, comm->memManager);
+      else ncclCudaFree(page->base, comm->memManager);
+    }
     free(page);
     return ret;
   }
@@ -1018,6 +1032,8 @@ struct PoolSetup {
 };
 } // namespace
 
+#include "p2p_alias.h"
+
 ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
   // A stable physical peer registry is necessary for cached imports. The
   // decision to exchange offers is independent of local hits and eligibility.
@@ -1037,6 +1053,10 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
     if (comm->rankToNode[ring.next] == comm->node)
       peers[comm->rankToLocalRank[ring.next]].send |= 1ULL << c;
   }
+
+  bool alias = true;
+  for (int r = 0; r < comm->nRanks; r++) alias &= comm->peerInfo[r].p2pSimpleAlias;
+  if (alias) return prepareAliases(comm, setup);
 
   ncclP2pPoolPlan plan = {};
   bool enabled = false;
@@ -1125,6 +1145,7 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
 }
 
 void ncclP2pPoolDestroy(ncclComm* comm) {
+  destroyAliases(comm);
   auto*& head = comm->sharedRes->p2pPoolPages;
   while (head) {
     auto* p = head;
@@ -1247,7 +1268,8 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
     // An early sender must see zero until the first receive grant. Clear
     // all slots once, before the proxy publishes this new page to either
     // endpoint. Never touch counters in a page that already has users.
-    if (res == ncclSuccess && ncclParamP2pSimpleGrant() == 1) res = clearHeaderPage(buf);
+    if (res == ncclSuccess && (ncclParamP2pSimpleGrant() == 1 || ncclParamP2pSimpleAlias() == 1))
+      res = clearHeaderPage(buf);
     if (res != ncclSuccess) {
       if (buf.directPtr) ncclCudaFree(buf.directPtr, state->memManager);
       free(page);

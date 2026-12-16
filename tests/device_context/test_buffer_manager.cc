@@ -140,6 +140,62 @@ static void testReplayAndAbort() {
   ncclBufferManagerDestroy(m);
 }
 
+static void testSlices() {
+  auto* m = ncclBufferManagerCreate(0);
+  char page[4096] = {};
+  auto* r = ncclBufferRegister(m, page, sizeof(page), ncclBufferP2pRecv, -1, -1, -1, -1);
+  CHECK(ncclBufferRange(r, ncclBufferControl, page, 1024));
+  CHECK(ncclBufferRange(r, simple, page + 1024, 3072));
+  CHECK(!ncclBufferSplitRange(r, ncclBufferControl, 512));
+  CHECK(!ncclBufferSplitRange(r, simple, 0));
+  CHECK(!ncclBufferSplitRange(r, simple, 2048));
+  CHECK(ncclBufferSplitRange(r, simple, 1024));
+  ncclBufferInfo first = {}, last = {};
+  CHECK(ncclBufferDescribe(r, simple, &first));
+  CHECK(ncclBufferDescribeSlice(r, simple, 2, &last));
+  CHECK(first.id == last.id && first.bytes == sizeof(page) && last.bytes == sizeof(page));
+  CHECK(first.offset == 1024 && first.length == 1024 && last.offset == 3072 && last.length == 1024);
+  CHECK(!ncclBufferDescribeSlice(r, simple, 3, &last));
+
+  ncclBufferLease zero = {}, leases[2] = {};
+  ncclBufferRequest pair[] = {{r, simple, 2}, {r, simple, 0}};
+#ifdef NCCL_TEST_COUNT_NEW
+  inProgress = true;
+#endif
+  CHECK(ncclBufferTryAcquire(r, simple, 5, 1, &zero));
+  // The alias of slice zero is busy. Roll back slice two without disturbing zero.
+  CHECK(!ncclBufferTryAcquireBatch(pair, 2, 7, 2, leases));
+  CHECK(!leases[0].record && !leases[1].record);
+  pair[1].sliceIndex = 1;
+  CHECK(ncclBufferTryAcquireBatch(pair, 2, 7, 2, leases));
+  CHECK(ncclBufferDescribe(r, simple, &first) && first.active && first.commHash == 5);
+  CHECK(ncclBufferDescribeSlice(r, simple, 2, &last) && last.active && last.commHash == 7);
+  auto stale = leases[0];
+  CHECK(ncclBufferCancel(&leases[0]));
+  CHECK(ncclBufferTryAcquireBatch(pair, 1, 8, 3, leases));
+  CHECK(!ncclBufferRelease(&stale));
+  CHECK(ncclBufferRelease(&leases[1]));
+#ifdef NCCL_TEST_COUNT_NEW
+  inProgress = false;
+#endif
+  auto stats = ncclBufferSummary(m);
+  CHECK(stats.registered == 1 && stats.residentBytes == sizeof(page) && stats.ranges[simple] == 3072);
+  CHECK(stats.active == 2 && stats.activeBytes == 2048 && stats.peakActiveBytes == 3072);
+  CHECK(stats.issued == 4 && stats.released == 1 && stats.canceled == 1);
+  ncclBufferUnregister(r);
+  stats = ncclBufferSummary(m);
+  CHECK(stats.abandoned == 2 && !stats.active && !stats.activeBytes && !stats.residentBytes);
+  CHECK(!stats.ranges[simple] && !stats.errors);
+  r = prepare(m, page, sizeof(page), 0);
+  CHECK(ncclBufferSplitRange(r, simple, 1024));
+  pair[0].record = r;
+  CHECK(ncclBufferTryAcquireBatch(pair, 1, 8, 3, &leases[1]));
+  CHECK(!ncclBufferRelease(&leases[0]) && !ncclBufferCancel(&zero));
+  CHECK(ncclBufferRelease(&leases[1]));
+  ncclBufferUnregister(r);
+  ncclBufferManagerDestroy(m);
+}
+
 static void testIndependentProgress() {
   // Each progress thread owns its records. All threads share a single context.
   constexpr int workers = 4, iterations = 4096;
@@ -181,6 +237,7 @@ int main() {
   testPhysicalOwner();
   testAdmission();
   testReplayAndAbort();
+  testSlices();
   testIndependentProgress();
   puts("PASS buffer manager");
   return 0;

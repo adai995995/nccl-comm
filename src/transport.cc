@@ -49,7 +49,7 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
 }
 
 ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int nrecv, int* peerRecv, int nsend,
-                                     int* peerSend, int connIndex) {
+                                     int* peerSend, int connIndex, bool ring) {
   TRACE(NCCL_INIT, "nsend %d nrecv %d", nsend, nrecv);
   struct ncclChannel* channel = &comm->channels[channelId];
   uint64_t mask = 1ULL << channel->id;
@@ -58,6 +58,7 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclFabricUse(comm, channelId, peer, false, connIndex);
     const auto* connector = channel->peers[peer]->recv + connIndex;
+    if (ring && !comm->p2pRingPrivate && channel->ringRecvSlice && connector->connected) continue;
     if (connector->connected && (connIndex != 0 || comm->p2pSetupDefer || !ncclP2pMissingSimple(connector))) continue;
     comm->connectRecv[peer] |= mask;
   }
@@ -66,6 +67,7 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclFabricUse(comm, channelId, peer, true, connIndex);
     const auto* connector = channel->peers[peer]->send + connIndex;
+    if (ring && !comm->p2pRingPrivate && channel->ringSendSlice && connector->connected) continue;
     if (connector->connected && (connIndex != 0 || comm->p2pSetupDefer || !ncclP2pMissingSimple(connector))) continue;
     comm->connectSend[peer] |= mask;
   }
@@ -233,6 +235,10 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
     TIME_STOP(2);
 
     if (i - done == maxPeers || i == comm->nRanks - 1) {
+      // NET can need another pass after local connectors are live.
+      // An aliased Ring still lacks a private FIFO by design. Its initial
+      // connection payload is not an upgrade descriptor on the next pass.
+      const bool aliases = graph == &comm->graphs[NCCL_ALGO_RING] && !comm->p2pRingPrivate;
       // Loop until all channels with all ranks have been connected
       bool allChannelsConnected;
       allChannelsConnected = false;
@@ -266,7 +272,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (!comm->p2pSetupDefer && connIndex == 0 && ncclP2pMissingSimple(conn)) {
+              } else if (!comm->p2pSetupDefer && connIndex == 0 && ncclP2pMissingSimple(conn) &&
+                         !(aliases && comm->channels[c].ringSendSlice)) {
                 NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, sendData[p] + sendDataOffset, c, sendPeer,
                                                      &imported, hostStream), ret, fail);
               }
@@ -292,7 +299,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (!comm->p2pSetupDefer && connIndex == 0 && ncclP2pMissingSimple(conn)) {
+              } else if (!comm->p2pSetupDefer && connIndex == 0 && ncclP2pMissingSimple(conn) &&
+                         !(aliases && comm->channels[c].ringRecvSlice)) {
                 NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, recvData[p] + recvDataOffset, c, recvPeer,
                                                      nullptr, hostStream), ret, fail);
               }

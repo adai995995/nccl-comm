@@ -168,6 +168,29 @@ void ncclBufferTraceDump(ncclComm* comm) {
   }
   int failed = ferror(out);
   if (fclose(out) || failed || dropped) WARN("Incomplete buffer plan trace");
+  if (gpu->aliasCount) {
+    // Keep the historical plan format unchanged. Join on communicator,
+    // receiver, plan, channel and logical step, never on a virtual address.
+    n = snprintf(path, sizeof(path), "%s/alias-XXXXXX", dir);
+    if (n < 0 || size_t(n) >= sizeof(path)) return;
+    fd = mkstemp(path);
+    out = fd < 0 ? nullptr : fdopen(fd, "w");
+    if (!out) {
+      if (fd >= 0) close(fd);
+      WARN("Could not open alias trace");
+      return;
+    }
+    fprintf(out, "M,%" PRIu64 ",%d,%u,%d\n", comm->commHash, comm->rank, gpu->aliasCount,
+            comm->buffSizes[NCCL_PROTO_SIMPLE]);
+    for (unsigned i = 0; i < gpu->aliasCount && i < gpu->capacity; ++i) {
+      const auto& a = gpu->aliasSpans[i];
+      const auto& c = comm->channels[a.channel];
+      fprintf(out, "A,%d,%d,%d,%" PRIu64 ",%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
+              a.plan, a.channel, c.ringSource, c.ringPageId, c.ringOffset, a.begin, a.end, a.firstStep, a.endStep);
+    }
+    failed = ferror(out);
+    if (fclose(out) || failed || gpu->aliasCount > gpu->capacity) WARN("Incomplete alias trace");
+  }
 }
 
 void ncclBufferTraceFree(ncclComm* comm) {

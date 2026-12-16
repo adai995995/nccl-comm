@@ -148,6 +148,7 @@ struct ncclSharedResources {
   // p2pHeaderMutex, never held during allocation or peer exchange.
   struct ncclP2pSimplePage* p2pPoolPages = nullptr;
   bool p2pPoolPreparing = false;
+  struct ncclP2pAliasPool* p2pAliasPool = nullptr;
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;
@@ -175,6 +176,13 @@ struct ncclSharedResources {
 };
 
 struct ncclChannel {
+  char* ringRecvSlice;
+  char* ringSendSlice;
+#ifdef NCCL_BUFFER_PLAN_TRACE
+  uint64_t ringPageId;
+  size_t ringOffset;
+  int ringSource;
+#endif
   struct ncclChannelPeer** peers;
   struct ncclDevChannelPeer** devPeers;
   /* devPeer pointer array used for host side access */
@@ -643,6 +651,8 @@ struct ncclComm {
   // A connected ring/tree can still need a SIMPLE data area on its first use.
   bool p2pSimpleDefer;
   bool p2pSetupDefer;
+  bool p2pRingPrivate; // A Ring user without bounded grants needs the ordinary FIFO.
+  bool p2pHasAlias;
   unsigned p2pNeedSimple;
   unsigned p2pDeferredAlgos;
   bool runtimeConn; // if dynamic connection is supported

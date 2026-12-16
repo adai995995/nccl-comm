@@ -2,14 +2,28 @@
 #include "buffer_manager.h"
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <new>
 
 namespace {
-struct Range {
-  size_t offset, length;
+// A ticket for slice zero keeps the original protocol number.
+constexpr uint32_t blockStride = ncclBufferControl + 1;
+
+struct Slice {
   ncclBufferLeaseSlot slot;
   uint64_t commHash, opCount;
+};
+
+struct Range {
+  size_t offset, length, sliceBytes, count;
+  Slice first;
+  std::unique_ptr<Slice[]> extra;
+
+  Slice* at(size_t index) {
+    if (index >= count) return nullptr;
+    return index ? &extra[index - 1] : &first;
+  }
 };
 } // namespace
 
@@ -125,9 +139,27 @@ bool ncclBufferRange(ncclBufferRecord* r, int protocol, const void* ptr, size_t 
       return false;
     }
   }
-  r->ranges[protocol].offset = offset;
-  r->ranges[protocol].length = bytes;
+  auto& range = r->ranges[protocol];
+  range.offset = offset;
+  range.length = range.sliceBytes = bytes;
+  range.count = 1;
   m->totals.ranges[protocol] += bytes;
+  return true;
+}
+
+bool ncclBufferSplitRange(ncclBufferRecord* r, int protocol, size_t sliceBytes) {
+  if (!r || unsigned(protocol) >= ncclBufferProtocolCount || !sliceBytes) return false;
+  std::lock_guard<std::mutex> lock(r->owner->mutex);
+  auto& range = r->ranges[protocol];
+  if (!r->id || range.count != 1 || range.first.slot.generation || range.length % sliceBytes) return false;
+  const size_t count = range.length / sliceBytes;
+  if (count > UINT32_MAX / blockStride || count > PTRDIFF_MAX / sizeof(Slice)) return false;
+  if (count == 1) return true;
+  // Allocate only metadata. Accounting and overlap checks use the full range.
+  range.extra.reset(new (std::nothrow) Slice[count - 1]{});
+  if (!range.extra) return false;
+  range.sliceBytes = sliceBytes;
+  range.count = count;
   return true;
 }
 
@@ -141,11 +173,12 @@ void ncclBufferUnregister(ncclBufferRecord*& record) {
   auto& t = m->totals;
   for (unsigned i = 0; i <= ncclBufferControl; ++i) {
     auto& range = r->ranges[i];
-    if (range.slot.generation) {
+    for (size_t j = 0; j < range.count; ++j) {
+      if (!range.at(j)->slot.generation) continue;
       // An abort can discard a pending Proxy op without proving completion.
       // Discard this allocation's identity, never grant it to another request.
       ++t.abandoned;
-      m->activeBytes.fetch_sub(range.length, std::memory_order_relaxed);
+      m->activeBytes.fetch_sub(range.sliceBytes, std::memory_order_relaxed);
     }
     t.ranges[i] -= range.length;
     range = {};
@@ -165,9 +198,20 @@ uint64_t ncclBufferConnectionId(ncclBufferManager* m, const void* connection) {
   return 0;
 }
 
-// A batch addresses the original prepared ranges. The owner may reserve
-// them together and retire each independently. Nothing is published to a
-// transport before every member has been reserved.
+// Decode the ticket against the current allocation. A stale lease must never
+// retain a pointer into a slice table after the page has been unregistered.
+static size_t retire(ncclBufferLease* lease) {
+  auto* r = lease->record;
+  if (!r || !r->id || r->id != lease->ticket.epoch) return 0;
+  auto& range = r->ranges[lease->ticket.block % blockStride];
+  auto* slice = range.at(lease->ticket.block / blockStride);
+  if (!slice || !slice->slot.retire(r->id, lease->ticket)) return 0;
+  *lease = {};
+  return range.sliceBytes;
+}
+
+// Reserve a batch of prepared slices together and retire each independently.
+// Nothing is published to a transport before every member has been reserved.
 bool ncclBufferTryAcquireBatch(const ncclBufferRequest* reqs, size_t n, uint64_t commHash, uint64_t opCount,
                                ncclBufferLease* out) {
   if (!n) return true;
@@ -181,19 +225,16 @@ bool ncclBufferTryAcquireBatch(const ncclBufferRequest* reqs, size_t n, uint64_t
     if (!r || r->owner != m || !r->id || p >= ncclBufferProtocolCount || out[i].record ||
         r->serial == UINT64_MAX) break;
     auto& range = r->ranges[p];
-    if (!range.length || range.slot.generation) break;
-    out[i] = {r, range.slot.issue(r->id, p, ++r->serial)};
-    range.commHash = commHash;
-    range.opCount = opCount;
-    bytes += range.length;
+    auto* slice = range.at(reqs[i].sliceIndex);
+    if (!slice || slice->slot.generation) break;
+    const uint32_t block = uint32_t(reqs[i].sliceIndex) * blockStride + p;
+    out[i] = {r, slice->slot.issue(r->id, block, ++r->serial)};
+    slice->commHash = commHash;
+    slice->opCount = opCount;
+    bytes += range.sliceBytes;
   }
   if (i != n) {
-    while (i) {
-      auto& lease = out[--i];
-      auto* r = lease.record;
-      r->ranges[lease.ticket.block].slot.retire(r->id, lease.ticket);
-      lease = {};
-    }
+    while (i) retire(&out[--i]);
     return false;
   }
   m->issued.fetch_add(n, std::memory_order_relaxed);
@@ -210,14 +251,12 @@ bool ncclBufferTryAcquire(ncclBufferRecord* r, int protocol, uint64_t commHash, 
 }
 
 static bool finish(ncclBufferLease* lease, bool cancel) {
-  if (!lease || !lease->record || lease->ticket.block >= ncclBufferProtocolCount) return false;
-  auto* r = lease->record;
-  auto& range = r->ranges[lease->ticket.block];
-  if (!range.slot.retire(r->id, lease->ticket)) return false;
-  auto* m = r->owner;
-  m->activeBytes.fetch_sub(range.length, std::memory_order_relaxed);
+  if (!lease || !lease->record) return false;
+  auto* m = lease->record->owner;
+  const size_t bytes = retire(lease);
+  if (!bytes) return false;
+  m->activeBytes.fetch_sub(bytes, std::memory_order_relaxed);
   (cancel ? m->canceled : m->released).fetch_add(1, std::memory_order_relaxed);
-  *lease = {};
   return true;
 }
 
@@ -229,12 +268,18 @@ void ncclBufferRecordError(ncclBufferManager* m) {
 }
 
 bool ncclBufferDescribe(ncclBufferRecord* r, int protocol, ncclBufferInfo* out) {
+  return ncclBufferDescribeSlice(r, protocol, 0, out);
+}
+
+bool ncclBufferDescribeSlice(ncclBufferRecord* r, int protocol, size_t sliceIndex, ncclBufferInfo* out) {
   if (!r || !r->id || !out || unsigned(protocol) > ncclBufferControl) return false;
-  const auto& range = r->ranges[protocol];
-  if (!range.length) return false;
-  const bool active = range.slot.generation != 0;
-  *out = {r->id, r->kind, r->channel, r->peer, r->index, r->netDev, r->bytes, range.offset, range.length,
-          active ? range.commHash : 0, active ? range.opCount : 0, active};
+  auto& range = r->ranges[protocol];
+  const auto* slice = range.at(sliceIndex);
+  if (!slice) return false;
+  const bool active = slice->slot.generation != 0;
+  *out = {r->id, r->kind, r->channel, r->peer, r->index, r->netDev, r->bytes,
+          range.offset + sliceIndex * range.sliceBytes, range.sliceBytes,
+          active ? slice->commHash : 0, active ? slice->opCount : 0, active};
   return true;
 }
 
