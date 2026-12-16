@@ -59,21 +59,35 @@ def net_summary(directory):
     return result
 
 
-def read_plan(path, out, groups, windows):
+def read_plan(path, out, groups, windows, on_steps=None):
     plans, blocks, ops = {}, defaultdict(dict), set()
     gpu = defaultdict(list)
     channels = Counter()
+    events, covered, runs = [], set(), defaultdict(list)
     with path.open(newline="") as stream:
         rows = csv.reader(stream, strict=True)
         meta = next(rows, [])
-        check(len(meta) == 8 and meta[0] == "M", path, "missing metadata")
-        device, comm, np, ne, ng, dropped, size = map(int, meta[1:])
+        check(len(meta) in (8, 11) and meta[0] == "M", path, "missing metadata")
+        device, comm, np, ne, ng, dropped, size = map(int, meta[1:8])
+        extended = len(meta) == 11
+        if extended:
+            rank, nranks, ns = map(int, meta[8:])
+            check(0 <= rank < nranks and ns >= 0, path, "invalid rank or step count")
+        else:
+            check(on_steps is None, path, "legacy trace lacks FIFO steps")
         check(min(device, comm, np, ne, ng) >= 0 and not dropped and size > 0,
               path, "invalid metadata or dropped records")
         check(out["device"] in (None, device), path, "mixed GPUs")
         out["device"] = device
         for row in rows:
-            check(row and row[0] in ("P", "E", "G"), path, "unknown record")
+            check(row and row[0] in ("P", "E", "G", "S"), path, "unknown record")
+            if row[0] == "S":
+                event, begin, end = map(int, row[1:])
+                check(extended and 0 <= event < len(events) and events[event] is not None
+                      and 0 <= begin < end < 2**64, path, "invalid FIFO step range")
+                covered.add(event)
+                runs[events[event]].append((begin, end))
+                continue
             if row[0] == "P":
                 _, pid, kind, mask, persistent, edges, count = row
                 pid, mask, persistent, edges, count = map(int, (pid, mask, persistent, edges, count))
@@ -102,10 +116,18 @@ def read_plan(path, out, groups, windows):
                 pid, ch, peer, send, index, paths, first, last = map(int, row[1:])
                 check(paths in (1, 2, 3) and 0 < first < last, path, "invalid GPU interval")
                 gpu[pid, ch, peer, send, index].append((paths, first, last))
+                if extended:
+                    check(peer < nranks, path, "invalid GPU peer")
+                    events.append((ch, peer, send, index) if paths & 1 else None)
             check(min(pid, ch, peer, index) >= 0 and ch < 64 and send in (0, 1), path, "invalid endpoint")
             channels[pid] |= 1 << ch
 
     check((np, ne, ng) == (len(plans), len(ops), sum(map(len, gpu.values()))), path, "record count mismatch")
+    if extended:
+        check(sum(map(len, runs.values())) == ns and len(covered) == len(events) - events.count(None),
+              path, "missing FIFO step records")
+        if on_steps is not None:
+            on_steps(path, comm, rank, nranks, size, runs)
     check(channels.keys() <= plans.keys(), path, "missing plan")
     edge_counts = Counter(key[0] for key, op in ops)
     group = groups[device, size]
@@ -155,7 +177,7 @@ def replay_local(intervals):
     return allocated, len(intervals) - allocated
 
 
-def analyze(directory):
+def analyze(directory, on_steps=None):
     directory = Path(directory)
     net = net_summary(directory)
     p2p = dict(classes=[], send_events=0, unmatched_recv_events=0)
@@ -163,7 +185,7 @@ def analyze(directory):
                kinds=Counter(), transports=Counter(), net=net, p2p=p2p)
     groups, windows, comms = defaultdict(Counter), defaultdict(list), set()
     for path in sorted(directory.glob("plan-*")):
-        comm = read_plan(path, out, groups, windows)
+        comm = read_plan(path, out, groups, windows, on_steps)
         check(comm not in comms, path, "duplicate communicator")
         comms.add(comm)
     check(comms or net, directory, "no traces")

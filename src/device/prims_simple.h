@@ -46,9 +46,19 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   void* netDeviceHandle;
   uint64_t accSize;
 #ifdef NCCL_BUFFER_PLAN_TRACE
-  uint64_t bufferFirst = 0;
+  uint64_t bufferFirst = 0, bufferFirstStep = 0;
+  unsigned bufferEvent = 0, bufferStepCount = 0;
   int bufferPeer = -1;
   uint8_t bufferIndex = 0, bufferPaths = 0;
+
+  __device__ __forceinline__ void flushBufferSteps() {
+    ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
+    unsigned pos = atomicAdd(&trace->runs, 1u);
+    if (pos < ncclBufferGpuTrace::capacity) {
+      trace->steps[pos] = {bufferFirstStep, bufferStepCount, bufferEvent};
+    }
+    bufferStepCount = 0;
+  }
 #endif
 
   // Don't use barrier 0 as it's used by the final sync
@@ -165,8 +175,21 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
 #ifdef NCCL_BUFFER_PLAN_TRACE
       // Direct operations can still fall back to the FIFO. Inspect the selected address.
       if (bufferPeer >= 0 && nelts > 0 && !(flags & Aborted)) {
-        if (!bufferFirst) bufferFirst = globaltimer();
-        bufferPaths |= ptrs[index] == connEltsFifo + (step % NCCL_STEPS) * connStepSize ? 1 : 2;
+        if (!bufferFirst) {
+          bufferFirst = globaltimer();
+          bufferEvent = atomicAdd(&ncclShmem.comm.bufferTrace->count, 1u);
+        }
+        const bool fifo = ptrs[index] == connEltsFifo + (step % NCCL_STEPS) * connStepSize;
+        bufferPaths |= fifo ? 1 : 2;
+        if (fifo) {
+          // Empty slices and direct accesses advance step without using this FIFO.
+          // Preserve those gaps, and keep the full step rather than its ring index.
+          if (bufferStepCount && (step != bufferFirstStep + bufferStepCount ||
+                                  bufferStepCount > UINT32_MAX - StepPerSlice))
+            flushBufferSteps();
+          if (!bufferStepCount) bufferFirstStep = step;
+          bufferStepCount += StepPerSlice;
+        }
       }
 #endif
       if (flags & NetDeviceUnpack) {
@@ -842,10 +865,11 @@ public:
     if (bufferFirst && !(flags & Aborted)) {
       ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
       uint64_t last = globaltimer();
-      unsigned pos = atomicAdd(&trace->count, 1u);
-      if (pos < ncclBufferGpuTrace::capacity) {
-        trace->events[pos] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
-                              uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)), bufferPaths};
+      if (bufferStepCount) flushBufferSteps();
+      if (bufferEvent < ncclBufferGpuTrace::capacity) {
+        trace->events[bufferEvent] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
+                                      uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)),
+                                      bufferPaths};
       }
     }
 #endif

@@ -7,6 +7,7 @@
 
 #include "enqueue.h"
 #include "fabric/ownership.h"
+#include "fabric/p2p_protocol.h"
 #include "fabric/buffer_plan.h"
 #include "argcheck.h"
 #include "coll_net.h"
@@ -734,6 +735,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
     bool regNeedConnect = true;
     ncclRegisterCollNvlsBuffers(comm, task, regBufSend, regBufRecv, &planner->collCleanupQueue, &regNeedConnect);
 
+    ncclP2pRequireProtocol(comm, task->algorithm, task->protocol, algoNeedConnect, needConnect);
     if (comm->runtimeConn && comm->initAlgoChannels[task->algorithm] == false) {
       if (task->algorithm == NCCL_ALGO_NVLS_TREE && comm->initAlgoChannels[NCCL_ALGO_NVLS] == false &&
           regNeedConnect == true) {
@@ -793,6 +795,7 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
     for (int peer = planner->bcast_info.minBcastPeer; peer <= planner->bcast_info.maxBcastPeer; peer++) {
       struct ncclTaskBcast* bcastTask = ncclIntruQueueHead(&planner->peers[peer].bcastQueue);
       while (bcastTask != nullptr) {
+        ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, algoNeedConnect, needConnect);
         if (comm->initAlgoChannels[NCCL_ALGO_RING] == false) {
           comm->initAlgoChannels[NCCL_ALGO_RING] = true;
           algoNeedConnect[NCCL_ALGO_RING] = true;

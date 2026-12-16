@@ -458,10 +458,16 @@ struct ncclBufferAccess {
   uint16_t plan;
   uint8_t channel, index, send, paths;
 };
+// One nonempty run of FIFO steps. Event indexes the local primitive record.
+struct ncclBufferFifoSteps {
+  uint64_t first;
+  uint32_t count, event;
+};
 struct ncclBufferGpuTrace {
   static constexpr unsigned capacity = 1u << 17;
-  unsigned count;
+  unsigned count, runs;
   ncclBufferAccess events[capacity];
+  ncclBufferFifoSteps steps[capacity];
 };
 #endif
 

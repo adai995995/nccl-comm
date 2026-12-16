@@ -11,7 +11,7 @@
 
 NCCL_PARAM(MultiSegmentRegister, "MULTI_SEGMENT_REGISTER", 1);
 
-ncclResult_t ncclTransportRingConnect(struct ncclComm* comm) {
+ncclResult_t ncclTransportRingConnect(struct ncclComm* comm, bool upgradeOnly) {
   struct ringConnInfo {
     bool useNetPXN;
     bool useGdr;
@@ -24,6 +24,8 @@ ncclResult_t ncclTransportRingConnect(struct ncclComm* comm) {
       NCCLCHECKGOTO(ncclTransportP2pConnect(comm, c, 1, &channel->ring.prev, 1, &channel->ring.next, 0), ret, fail);
     }
     NCCLCHECKGOTO(ncclTransportP2pSetup(comm, &comm->graphs[NCCL_ALGO_RING], 0), ret, fail);
+    // Adding a FIFO leaves all routing and registration capabilities intact.
+    if (upgradeOnly) goto exit;
     // Reused connectors skip NET setup. Collect registration capabilities from the final ring edges.
     comm->useGdr = true;
     comm->useNetPXN = false;

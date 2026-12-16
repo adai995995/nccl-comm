@@ -13,6 +13,7 @@
 #include "collectives.h"
 #include "comm.h"
 #include "fabric/ownership.h"
+#include "fabric/p2p_protocol.h"
 #include "config/collconfig.h"
 #include "dev_runtime.h"
 #include "device.h"
@@ -667,6 +668,7 @@ static ncclResult_t postTuneLegacyTasks(
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
 
   for (struct ncclTaskTuningInfo* tInfo = ncclIntruQueueHead(legacyTaskQueue); tInfo != nullptr; tInfo = tInfo->next) {
+    ncclP2pRequireProtocol(comm, tInfo->tuningOut.algo, tInfo->tuningOut.proto, algoNeedConnect, &needConnect);
     if (tInfo->tuningOut.algo == NCCL_ALGO_NVLS || tInfo->tuningOut.algo == NCCL_ALGO_NVLS_TREE) {
       struct ncclTaskColl* task =
         ncclMemoryPoolAlloc<struct ncclTaskColl>(&comm->memPool_ncclTaskColl, &comm->memPermanent);
@@ -719,9 +721,11 @@ static ncclResult_t postTuneLegacyTasks(
 static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm) {
   bool algoNeedConnect[NCCL_NUM_ALGORITHMS];
 
-  if (!comm->runtimeConn || comm->initAlgoChannels[NCCL_ALGO_RING]) return ncclSuccess;
-
+  if (!comm->runtimeConn) return ncclSuccess;
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
+  bool upgrade = false;
+  ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, algoNeedConnect, &upgrade);
+  if (comm->initAlgoChannels[NCCL_ALGO_RING] && !upgrade) return ncclSuccess;
   comm->initAlgoChannels[NCCL_ALGO_RING] = true;
   algoNeedConnect[NCCL_ALGO_RING] = true;
   NCCLCHECK(ncclCollPreconnect(comm, algoNeedConnect));

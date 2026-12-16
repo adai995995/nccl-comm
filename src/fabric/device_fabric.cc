@@ -951,6 +951,8 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   }
 
   memset(comm->initAlgoChannels, 0, sizeof(comm->initAlgoChannels));
+  comm->p2pNeedSimple = comm->p2pDeferredAlgos = 0;
+  comm->p2pSetupDefer = false;
   memset(comm->connectSend, 0, sizeof(uint64_t) * comm->nRanks);
   memset(comm->connectRecv, 0, sizeof(uint64_t) * comm->nRanks);
 

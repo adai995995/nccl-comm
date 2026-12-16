@@ -635,6 +635,11 @@ struct ncclComm {
   struct ncclTopoGraph graphs[NCCL_NUM_ALGORITHMS];
   int maxTreePattern;
   bool initAlgoChannels[NCCL_NUM_ALGORITHMS];
+  // A connected ring/tree can still need a SIMPLE data area on its first use.
+  bool p2pSimpleDefer;
+  bool p2pSetupDefer;
+  unsigned p2pNeedSimple;
+  unsigned p2pDeferredAlgos;
   bool runtimeConn; // if dynamic connection is supported
   bool directMode; // if any process manages more than one local rank
   int cuMemSupport;

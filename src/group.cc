@@ -230,13 +230,18 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
     if (algoNeedConnect[i]) {
       switch (i) {
       case NCCL_ALGO_RING:
-        {
-          NCCLCHECK(ncclTransportRingConnect(comm));
-          break;
-        }
       case NCCL_ALGO_TREE:
         {
-          NCCLCHECK(ncclTransportTreeConnect(comm));
+          const unsigned bit = 1u << i;
+          const bool upgrade = (comm->p2pDeferredAlgos & bit) != 0;
+          const bool defer = comm->p2pSimpleDefer && !(comm->p2pNeedSimple & bit);
+          comm->p2pSetupDefer = defer;
+          ncclResult_t result = i == NCCL_ALGO_RING ? ncclTransportRingConnect(comm, upgrade)
+                                                    : ncclTransportTreeConnect(comm);
+          comm->p2pSetupDefer = false;
+          NCCLCHECK(result);
+          if (defer) comm->p2pDeferredAlgos |= bit;
+          else comm->p2pDeferredAlgos &= ~bit;
           break;
         }
       case NCCL_ALGO_NVLS:

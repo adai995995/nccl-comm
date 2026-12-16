@@ -347,8 +347,8 @@ build/test_buffer_shadow
   ends after the primitive barrier. A remote write may start earlier. Missing
   observations, graph replays sharing a plan ID, and unobserved paths limit
   interpretation. Do not infer safe reuse or size a real pool from these peaks.
-- The trace holds up to 32,768 plans, 262,144 edges and 131,072 GPU records
-  per communicator. Device scratch alone uses about 4 MiB per traced communicator
+- The trace holds up to 32,768 plans, 262,144 edges, 131,072 GPU events and
+  131,072 FIFO runs per communicator. Device scratch uses about 6 MiB per traced communicator
   before allocation rounding. The analyzer rejects dropped records. Use a normal
   build for latency, bandwidth and footprint measurements. Both stages leave
   the actual transport buffers, credits and address mappings unchanged.
@@ -408,3 +408,57 @@ above to cross-check accepted receive counts and peak occupancy.
 python3 tests/device_context/check_buffer_manager.py "$RANK_LOG"
 python3 tests/device_context/check_buffer_manager.py "$RANK_LOG" --trace "$NCCL_BUFFER_PLAN_TRACE_DIR"
 ```
+
+### P2P Write SIMPLE end-to-end traces and deferred storage (Stages 3.3 C and 3.4 A)
+
+With a trace build, collect one directory per rank as described above. After
+every process exits, check all ranks from a single invocation together.
+
+```sh
+python3 tests/device_context/check_p2p_endpoints.py --require-fifo "$RUN_DIR"/trace-*
+python3 tests/device_context/test_check_p2p_endpoints.py
+```
+
+The GPU records absolute steps after the normal credit check and address
+selection. The corresponding event ends after the primitive completion
+barrier on each device. The checker compares FIFO intervals at both ends of each
+directed edge by communicator, rank pair, channel and connector index. Omit
+`--require-fifo` for workloads that may bypass the FIFO entirely. Check unknown
+blocks separately. Matching intervals do not establish when the remote device
+has stopped accessing the buffer or permit sharing a slice across connections.
+
+`NCCL_P2P_SIMPLE_DEFER=1` opts into deferred storage. It defaults to zero.
+Set it on every rank and use runtime connection setup. For direct same-host,
+interprocess cuMem P2P writes at connector index zero, a Ring or Tree setup
+that needs only LL or LL128 can leave the SIMPLE FIFO unallocated. A first
+setup that already needs SIMPLE keeps the original layout. An existing
+deferred connection gets its FIFO before the first operation that needs it.
+This can increase first-use latency. The receiver allocates one page per peer
+and setup batch, with disjoint channel slices. The sender imports the page
+once. Each connector keeps its slice until teardown and the last reference
+releases the page. No per-operation remapping is needed. P2P Read, copy
+engine and NET storage are unchanged. The registry and tracing are optional.
+
+Use a normal build without tracing for latency and memory comparisons. Launch
+one process per GPU with contiguous ranks on each host and a fresh shared
+directory for all ranks. Use a different directory for each configuration.
+
+```sh
+g++ -O2 -std=c++17 -Ibuild/include -I/usr/local/cuda/include \
+  tests/device_context/p2p_protocol.cc -Lbuild/lib -L/usr/local/cuda/lib64 \
+  -lnccl -lcudart -pthread -o build/p2p_protocol
+export LD_LIBRARY_PATH="$PWD/build/lib:${LD_LIBRARY_PATH:-}"
+export NCCL_P2P_SIMPLE_DEFER=1
+build/p2p_protocol "$RUN_DIR" "$GLOBAL_RANK" "$NRANKS" "$LOCAL_SIZE" \
+  global 2 400 1024 16 > "$RUN_DIR/rank$GLOBAL_RANK.log" 2>&1
+# After all ranks exit
+python3 tests/device_context/summarize_p2p_protocol.py "$RUN_DIR"
+```
+
+Use `local` in place of `global` to run independent groups per host. The last
+four arguments specify communicator count, warmup rounds, measured rounds
+and large message size in MiB. No size guarantees a particular protocol.
+Cold measurements include stream synchronization. Steady GPU quantiles use
+the maximum rank duration at each operation index. Bandwidth uses a separate
+batch without per-call events. The test also checks a surviving communicator
+and a newly created one after destroying a peer communicator.

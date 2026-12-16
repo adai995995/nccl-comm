@@ -93,6 +93,7 @@ struct ncclPeerInfo {
   struct ncclFabricEndpoint fabricEndpoint;
   int fabricCuMemHost; // -1 for a fresh slot
   bool fabricReclaim;
+  bool p2pSimpleDefer;
 };
 
 #define CONNECT_SIZE 256
@@ -184,6 +185,12 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
 ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP2p, bool* directMode,
                                        bool* isAllCudaP2p);
 bool ncclP2pUsesMemcpy();
+bool ncclP2pMissingSimple(const ncclConnector* connector);
+struct ncclP2pSimplePage;
+const void* ncclP2pSimpleOwner(const ncclConnector* connector);
+ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
+ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
+                                  int peer, ncclP2pSimplePage** imported, cudaStream_t stream);
 
 ncclResult_t ncclNvlsInit(struct ncclComm* comm);
 ncclResult_t ncclNvlsChannels(struct ncclComm* comm, int* nChannels, int* chunkSize, int* treeMaxChunkSize);
@@ -216,7 +223,7 @@ ncclResult_t ncclCollnetGraphRegisterBuffer(
   struct ncclIntruQueue<struct ncclCommCallback, &ncclCommCallback::next>* cleanupQueue, int* nCleanupQueueElts);
 ncclResult_t ncclCollnetDeregBuffer(struct ncclComm* comm, struct ncclProxyConnector* proxyconn, void* handle);
 
-ncclResult_t ncclTransportRingConnect(struct ncclComm* comm);
+ncclResult_t ncclTransportRingConnect(struct ncclComm* comm, bool upgradeOnly = false);
 ncclResult_t ncclTransportTreeConnect(struct ncclComm* comm);
 ncclResult_t ncclTransportInitRankMap(struct ncclComm* comm, int nHeads, const int* heads);
 ncclResult_t ncclTransportPatConnect(struct ncclComm* comm);

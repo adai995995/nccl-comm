@@ -142,9 +142,10 @@ void ncclBufferTraceDump(ncclComm* comm) {
     return;
   }
   unsigned events = gpu->count < gpu->capacity ? gpu->count : gpu->capacity;
-  unsigned dropped = t->dropped + t->building + gpu->count - events;
-  fprintf(out, "M,%d,%" PRIu64 ",%u,%u,%u,%u,%d\n", comm->cudaDev, comm->commHash, t->plans, t->edges, events,
-          dropped, comm->buffSizes[NCCL_PROTO_SIMPLE]);
+  unsigned runs = gpu->runs < gpu->capacity ? gpu->runs : gpu->capacity;
+  unsigned dropped = t->dropped + t->building + (gpu->count - events) + (gpu->runs - runs);
+  fprintf(out, "M,%d,%" PRIu64 ",%u,%u,%u,%u,%d,%d,%d,%u\n", comm->cudaDev, comm->commHash, t->plans, t->edges,
+          events, dropped, comm->buffSizes[NCCL_PROTO_SIMPLE], comm->rank, comm->nRanks, runs);
   for (unsigned i = 0; i < t->plans; ++i) {
     const Schedule& s = t->schedules[i];
     fprintf(out, "P,%u,%s,%" PRIu64 ",%d,%u,%u\n", i + 1, s.kind, s.mask, int(s.persistent), s.n, s.blocks);
@@ -159,6 +160,10 @@ void ncclBufferTraceDump(ncclComm* comm) {
     const ncclBufferAccess& e = gpu->events[i];
     fprintf(out, "G,%u,%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 "\n", unsigned(e.plan), e.channel, e.peer,
             e.send, e.index, e.paths, e.first, e.last);
+  }
+  for (unsigned i = 0; i < runs; ++i) {
+    const ncclBufferFifoSteps& s = gpu->steps[i];
+    fprintf(out, "S,%u,%" PRIu64 ",%" PRIu64 "\n", s.event, s.first, s.first + s.count);
   }
   int failed = ferror(out);
   if (fclose(out) || failed || dropped) WARN("Incomplete buffer plan trace");

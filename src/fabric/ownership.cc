@@ -114,6 +114,12 @@ void drop(ncclComm* comm, std::vector<Candidate>* candidates) {
       uint64_t id = ncclBufferConnectionId(comm->context->bufferManager, conn->proxyConn.connection);
       if (id) INFO(NCCL_ALLOC, "BUFFER_USER comm=%" PRIu64 " allocation=%" PRIu64 " channel=%d peer=%d send=%d",
                    comm->commHash, id, item.second.channel, item.second.peer, int(item.second.send));
+      if (!item.second.send && conn->transportComm == &p2pTransport.recv) {
+        id = ncclBufferConnectionId(comm->context->bufferManager, ncclP2pSimpleOwner(conn));
+        if (id) INFO(NCCL_ALLOC, "BUFFER_USER comm=%" PRIu64 " allocation=%" PRIu64
+                     " channel=%d peer=%d send=0 protocol=SIMPLE", comm->commHash, id, item.second.channel,
+                     item.second.peer);
+      }
     }
     if (!candidates) u.pinned = true;
     --u.count;
