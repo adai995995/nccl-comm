@@ -16,8 +16,9 @@ enum primsMode {
 };
 
 template <typename T, typename RedOp, typename Fan, int Direct, int SlicePerChunk, int StepPerSlice, int Unroll,
-          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload, bool RingCredits>
-class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice, Unroll, MultimemSrcs, MultimemDsts, RingCredits>,
+          int P2p, int MultimemSrcs, int MultimemDsts, bool isNetOffload NCCL_RING_CREDIT_ARG(bool RingCredits)>
+class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice, Unroll, MultimemSrcs, MultimemDsts
+                                                  NCCL_RING_CREDIT_ARG(RingCredits)>,
                  P2p, isNetOffload> {
   static constexpr int MaxRecv = Fan::MaxRecv, MaxSend = Fan::MaxSend;
   static constexpr int Input = 0, Output = 1;
@@ -25,7 +26,11 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
                        RolePostSend = 0x10, RolePostRecv = 0x20, Aborted = 0x40, NetRegMode = 0x80,
                        ConnFifoEnabled = 0x100, DirectWrite = 0x200, DirectRead = 0x400, PatMode = 0x800,
                        NvlsMinPolling = 0x1000, NetDeviceUnpack = 0x2000, AnyNetDeviceUnpack = 0x4000,
-                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000, BoundedRecv = 0x20000, SharedSlice = 0x40000;
+                       RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000;
+#ifdef NCCL_P2P_CREDITS
+  static constexpr int BoundedRecv = 0x20000, SharedSlice = 0x40000;
+#endif
+
   const int tid, tidInBlock;
   const int nthreads;
   int nworkers;
@@ -48,6 +53,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   void* netDeviceHandle;
   uint64_t accSize;
 #ifdef NCCL_BUFFER_PLAN_TRACE
+#ifdef NCCL_P2P_CREDITS
   uint64_t bufferGrant = 0, bufferRecvEnd = 0;
   uint64_t aliasBegin = 0, aliasStep = 0;
 
@@ -55,6 +61,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     return bufferGrant && (flags & RoleWaitSend) ? NCCL_STEPS : 0;
   }
 
+#endif
   uint64_t bufferFirst = 0, bufferFirstStep = 0;
   unsigned bufferEvent = 0, bufferStepCount = 0;
   int bufferPeer = -1;
@@ -64,7 +71,11 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
     unsigned pos = atomicAdd(&trace->runs, 1u);
     if (pos < ncclBufferGpuTrace::capacity) {
+#ifdef NCCL_P2P_CREDITS
       trace->steps[pos] = {bufferFirstStep - bufferStepBias(), bufferStepCount, bufferEvent};
+#else
+      trace->steps[pos] = {bufferFirstStep, bufferStepCount, bufferEvent};
+#endif
     }
     bufferStepCount = 0;
   }
@@ -109,8 +120,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   }
 
   inline __device__ uint64_t loadStepValue(uint64_t* ptr) {
+#ifdef NCCL_P2P_CREDITS
     // Only acquired values may authorize access to an aliased FIFO.
     if (RingCredits && (flags & SharedSlice)) return ld_acquire_sys_global(ptr);
+#endif
 #if __CUDA_ARCH__ >= 900 && CUDART_VERSION >= 12010
     if (flags & NvlsMinPolling) {
       uint64_t ans;
@@ -133,6 +146,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     // coverity[dead_error_line]
     if ((flags & (Recv * RoleWaitRecv)) || (flags & (Send * RoleWaitSend))) {
       int spins = 0;
+#ifdef NCCL_P2P_CREDITS
       if (RingCredits && (flags & SharedSlice)) {
         // Shared send cursors include NCCL_STEPS. The grant word holds the
         // absolute, exclusive limit. A probe is only a hint: acquire and
@@ -147,7 +161,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
             if (checkAbort(flags, Aborted, spins)) break;
           }
         }
-      } else {
+      } else
+#endif
+      {
         while (connStepCache + (isSendNotRecv ? NCCL_STEPS : 0) < step + StepPerSlice) {
           connStepCache = loadStepValue(connStepPtr);
           if (checkAbort(flags, Aborted, spins)) break;
@@ -226,6 +242,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
   inline __device__ void postPeer(bool dataStored) {
     if (flags & (Recv * RolePostRecv | Send * RolePostSend)) {
       step += StepPerSlice;
+#ifdef NCCL_P2P_CREDITS
       // The first grant already covers the entire last window. Repeating
       // that value cannot release any space to this or the next operation.
       if (RingCredits && Recv && (flags & BoundedRecv)) {
@@ -236,6 +253,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
         return;
       }
       // Preserve the normal system fence + tail publication on the sender.
+#endif
       if (Send && (flags & RolePostSend) && (dataStored || (flags & ConnFifoEnabled))) {
         fence_acq_rel_sys();
       }
@@ -549,7 +567,7 @@ private:
   }
 
   __device__ __forceinline__ void loadRecvConn(ncclDevChannelPeer* peer, int connIndex, uint32_t direct, int ipcRegFlag,
-                                               int netRegFlag, ncclRingTraffic ring) {
+                                               int netRegFlag NCCL_RING_CREDIT_ARG(ncclRingTraffic ring)) {
     conn = &peer->recv[connIndex];
     if (conn->netDeviceHandle.netDeviceType == NCCL_NET_DEVICE_UNPACK) {
       // handle must be a device ptr
@@ -560,11 +578,14 @@ private:
     }
     step = conn->step;
     step = roundUp(step, SlicePerChunk * StepPerSlice);
+#ifdef NCCL_P2P_CREDITS
     char* slice = RingCredits && ring.recv ? ncclShmem.channel.ringRecvSlice : nullptr;
     if (slice) flags |= SharedSlice;
     const bool bounded = slice || (RingCredits && ring.recv && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset);
+#endif
     if (flags & RolePostRecv) {
       connStepPtr = conn->head;
+#ifdef NCCL_P2P_CREDITS
       if (bounded) {
         // Publish incoming space before waiting on any outgoing connection.
         flags |= BoundedRecv;
@@ -580,9 +601,12 @@ private:
       } else {
         *connStepPtr = step; // Return credits in case we rounded up.
       }
+#else
+      *connStepPtr = step; // Return credits in case we rounded up.
+#endif
     }
     if (flags & RoleWaitRecv) {
-#ifdef NCCL_BUFFER_PLAN_TRACE
+#if defined(NCCL_BUFFER_PLAN_TRACE) && defined(NCCL_P2P_CREDITS)
       if (bounded) {
         bufferGrant = step + 1;
         bufferRecvEnd = ring.endStep(step, SlicePerChunk * StepPerSlice);
@@ -594,7 +618,11 @@ private:
       connStepPtr = conn->tail;
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
+#ifdef NCCL_P2P_CREDITS
       connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+#else
+      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+#endif
       if (conn->connFifo != nullptr) {
         flags |= ConnFifoEnabled;
         connFifo = conn->connFifo;
@@ -626,9 +654,11 @@ private:
   }
 
   __device__ __forceinline__ void loadSendConn(ncclDevChannelPeer* peer, int connIndex, uint32_t direct, int ipcRegFlag,
-                                               int netRegFlag, bool ringSend) {
+                                               int netRegFlag NCCL_RING_CREDIT_ARG(bool ringSend)) {
+#ifdef NCCL_P2P_CREDITS
     char* slice = RingCredits && ringSend ? ncclShmem.channel.ringSendSlice : nullptr;
     if (slice) flags |= SharedSlice;
+#endif
     conn = &peer->send[connIndex];
     step = conn->step;
     step = roundUp(step, SlicePerChunk * StepPerSlice);
@@ -638,13 +668,18 @@ private:
 
     if (flags & RolePostSend) {
       connStepPtr = conn->tail;
+#ifdef NCCL_P2P_CREDITS
       connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+#else
+      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+#endif
     }
     if (flags & RoleWaitSend) {
       // WaitSend role saves since that's who needs it in setDataPtrs()
       if ((flags & PatMode) == 0) ncclShmem.groups[group].sendConns[index] = conn;
       flags |= (conn->flags & NCCL_NVLS_MIN_POLL) ? NvlsMinPolling : 0;
       connStepPtr = conn->head;
+#ifdef NCCL_P2P_CREDITS
       if (slice || (RingCredits && ringSend && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset)) {
         connStepPtr = slice ? conn->head + 1 : (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
 #ifdef NCCL_BUFFER_PLAN_TRACE
@@ -654,9 +689,14 @@ private:
         // step and publishes the real tail. step % NCCL_STEPS is unchanged.
         step += NCCL_STEPS;
       }
+#endif
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
+#ifdef NCCL_P2P_CREDITS
       connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+#else
+      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+#endif
       if (Direct) {
         if (ipcRegFlag) {
           // User buffers have been registered
@@ -724,8 +764,8 @@ public:
   __device__ Primitives(int tid, int nthreads, int const* recvPeers, int const* sendPeers, void const* inputBuf,
                         void* outputBuf, uint64_t redOpArg, uint8_t group = 0, uint8_t connIndexRecv = 0,
                         uint8_t connIndexSend = 0, struct ncclDevWorkColl* collWork = nullptr,
-                        struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault,
-                        ncclRingTraffic ring = {})
+                        struct ncclDevWorkP2p* p2pWork = nullptr, int stepSize_ = 0, int mode = primsModeDefault
+                        NCCL_RING_CREDIT_ARG(ncclRingTraffic ring = {}))
     : tid(tid), nthreads(nthreads), tidInBlock(threadIdx.x), group(group),
       stepSize(stepSize_ == 0 ? ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS / sizeof(T) : stepSize_) {
     int peer = -1;
@@ -798,11 +838,11 @@ public:
       // coverity[overrun-call] => Coverity think prims.index can be greater than 1
       if (flags & (RoleWaitRecv | RolePostRecv))
         loadRecvConn(ncclShmem.channel.peers[peer], connIndexRecv, collWork ? collWork->direct : 0, recvIpcReg,
-                     recvNetReg, ring);
+                     recvNetReg NCCL_RING_CREDIT_ARG(ring));
       // coverity[overrun-call] => Coverity think prims.index can be greater than 1
       if (flags & (RoleWaitSend | RolePostSend))
         loadSendConn(ncclShmem.channel.peers[peer], connIndexSend, collWork ? collWork->direct : 0, sendIpcReg,
-                     sendNetReg, ring.send);
+                     sendNetReg NCCL_RING_CREDIT_ARG(ring.send));
 #ifdef NCCL_BUFFER_PLAN_TRACE
       if (ncclShmem.args.bufferPlanId && (flags & (RoleWaitRecv | RoleWaitSend)) &&
           (conn->flags & NCCL_P2P_WRITE) && conn->ptrExchange && !connFifo && connEltsFifo) {
@@ -907,9 +947,11 @@ public:
       if (patNvlsPeer != NULL) patNvlsPeer->conn->step = patNvlsPeer->step;
       return;
     }
+#ifdef NCCL_P2P_CREDITS
     // LL, LL128 and unguarded SIMPLE users of this connector still expect
     // an ordinary consumed head. Only SIMPLE grants use the separate word.
     if (RingCredits && (flags & BoundedRecv)) st_relaxed_sys_global(conn->head, step);
+#endif
     // Save steps for the next operation
     if (flags & (RolePostSend | RolePostRecv)) conn->step = step;
     if ((flags & NetRegMode) && (flags & RoleWaitSend)) {
@@ -932,6 +974,7 @@ public:
     // ncclShmem.groups[group]
     barrier();
 #ifdef NCCL_BUFFER_PLAN_TRACE
+#ifdef NCCL_P2P_CREDITS
     if (RingCredits && aliasBegin && step != aliasStep) {
       uint64_t last = globaltimer();
       ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
@@ -939,6 +982,7 @@ public:
       if (pos < ncclBufferGpuTrace::capacity)
         trace->aliasSpans[pos] = {aliasBegin, last, aliasStep, step, int(ncclShmem.channelId), int(ncclShmem.args.bufferPlanId)};
     }
+#endif
     // Emit one event per participating wait role, after the existing completion barrier.
     if (bufferFirst && !(flags & Aborted)) {
       ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
@@ -947,8 +991,9 @@ public:
       if (bufferEvent < ncclBufferGpuTrace::capacity) {
         trace->events[bufferEvent] = {bufferFirst, last, bufferPeer, ncclShmem.args.bufferPlanId,
                                       uint8_t(ncclShmem.channelId), bufferIndex, uint8_t(!!(flags & RoleWaitSend)),
-                                      bufferPaths, bufferGrant, bufferGrant ? step - bufferStepBias() : 0,
-                                      bufferGrant ? ((flags & RoleWaitSend) ? connStepCache : bufferRecvEnd) : 0};
+                                      bufferPaths NCCL_RING_CREDIT_ARG(
+                                        bufferGrant, bufferGrant ? step - bufferStepBias() : 0,
+                                        bufferGrant ? ((flags & RoleWaitSend) ? connStepCache : bufferRecvEnd) : 0)};
       }
     }
 #endif

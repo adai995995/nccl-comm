@@ -29,9 +29,9 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
   // coverity[callee_ptr_arith:FALSE]
   Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(
-    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg, 0, 0, 0, work, 0, 0,
-    primsModeDefault,
-    {channelCount > 0, channelCount > 0, uint64_t(channelCount), uint64_t(loopCount), 2ull * (nranks - 1)});
+    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg, 0, 0, 0, work
+    NCCL_RING_CREDIT_ARG(0, 0, primsModeDefault,
+      {channelCount > 0, channelCount > 0, uint64_t(channelCount), uint64_t(loopCount), 2ull * (nranks - 1)}));
 
   for (ssize_t elemOffset = 0; elemOffset < channelCount; elemOffset += loopCount) {
     ssize_t remCount = channelCount - elemOffset;
@@ -227,10 +227,11 @@ __device__ __forceinline__ void runTreeSplit(int tid, int nthreads, struct ncclD
 }
 } // namespace
 
-template <typename T, typename RedOp, bool RingCredits>
-struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, RingCredits> {
+template <typename T, typename RedOp NCCL_RING_CREDIT_ARG(bool RingCredits)>
+struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE NCCL_RING_CREDIT_ARG(RingCredits)> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
-    using Proto = RingSimple<ALLREDUCE_CHUNKSTEPS / ALLREDUCE_SLICESTEPS, ALLREDUCE_SLICESTEPS, RingCredits>;
+    using Proto = RingSimple<ALLREDUCE_CHUNKSTEPS / ALLREDUCE_SLICESTEPS, ALLREDUCE_SLICESTEPS
+                            NCCL_RING_CREDIT_ARG(RingCredits)>;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

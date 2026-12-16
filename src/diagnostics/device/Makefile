@@ -49,7 +49,9 @@ all: $(MANIFEST)
 SRCS = p2p.cu
 LIB_OBJS = $(patsubst %, $(OBJDIR)/%.o, $(SRCS))
 
-$(OBJDIR)/%.o: % $(OBJDIR)/%.d
+include $(NCCLDIR)/makefiles/device_config.mk
+
+$(OBJDIR)/%.o: % $(OBJDIR)/%.d $(DEVICE_CONFIG)
 	$(call COMPILE,$@,$<)
 
 $(OBJDIR)/%.d: %

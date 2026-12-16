@@ -111,7 +111,9 @@ struct ncclConnInfo {
   int flags;          // Direct communication / other flags
   int shared;         // Buffers are shared
   uint32_t stepSize;  // Step size in bytes for the SIMPLE buffer
+#ifdef NCCL_P2P_CREDITS
   uint32_t simpleGrantOffset; // Byte offset from head in a pooled P2P send header, zero otherwise
+#endif
   void** ptrExchange; // Pointer exchange for direct communication
   uint64_t* redOpArgExchange; // PreOp scaler exchange for direct pull case
 
@@ -406,10 +408,12 @@ struct ncclDevChannelPeer {
 };
 
 struct alignas(16) ncclDevChannel {
+#ifdef NCCL_P2P_CREDITS
   // Only bounded Ring operations can select these pre-mapped addresses.
   // Other users of the same connector retain their own protocol buffers.
   char* ringRecvSlice;
   char* ringSendSlice;
+#endif
   struct ncclDevChannelPeer** peers;
   struct ncclRing ring;
   struct ncclTree tree;
@@ -462,22 +466,28 @@ struct ncclBufferAccess {
   int peer;
   uint16_t plan;
   uint8_t channel, index, send, paths;
+#ifdef NCCL_P2P_CREDITS
   uint64_t grant, grantEnd, creditEnd; // Start + 1, observed end and receiver-issued end (all zero if unguarded).
+#endif
 };
 // One nonempty run of FIFO steps. Event indexes the local primitive record.
 struct ncclBufferFifoSteps {
   uint64_t first;
   uint32_t count, event;
 };
+#ifdef NCCL_P2P_CREDITS
 struct ncclBufferAliasSpan {
   uint64_t begin, end, firstStep, endStep;
   int channel, plan;
 };
+#endif
 struct ncclBufferGpuTrace {
   static constexpr unsigned capacity = 1u << 17;
   unsigned count, runs;
+#ifdef NCCL_P2P_CREDITS
   unsigned aliasCount;
   ncclBufferAliasSpan aliasSpans[capacity];
+#endif
   ncclBufferAccess events[capacity];
   ncclBufferFifoSteps steps[capacity];
 };
@@ -491,7 +501,9 @@ struct ncclKernelComm {
   int buffSizes[NCCL_NUM_PROTOCOLS];
   int p2pChunkSize;
   bool p2pCrossClique;
+#ifdef NCCL_P2P_CREDITS
   bool p2pSimpleGrant;
+#endif
   int isAllNvlink;
 
   int* denseToUserRank;

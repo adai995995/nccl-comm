@@ -792,7 +792,9 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
 
   // Process broadcast tasks for runtimeConn
   if (comm->runtimeConn && planner->nTasksBcast > 0) {
+#ifdef NCCL_P2P_CREDITS
     ncclP2pRequirePrivateRing(comm, algoNeedConnect);
+#endif
     for (int peer = planner->bcast_info.minBcastPeer; peer <= planner->bcast_info.maxBcastPeer; peer++) {
       struct ncclTaskBcast* bcastTask = ncclIntruQueueHead(&planner->peers[peer].bcastQueue);
       while (bcastTask != nullptr) {

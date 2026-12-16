@@ -46,6 +46,9 @@ python3 tests/device_context/run_correctness.py build/test/device_context/fabric
 
 The internal tests above use the Makefile's default `CUDARTLIB=cudart_static`.
 Match their CUDA runtime linkage to the NCCL build if changing that setting.
+When linking the internal tests against a `P2P_CREDITS=1` build, add
+`-DNCCL_P2P_CREDITS=1` to their compiler flags to match internal layouts.
+Tests that use only the public NCCL API can use one binary for both builds.
 The driver stub directory is used only at link time; execution uses the installed
 NVIDIA driver, so do not add the stub directory to `LD_LIBRARY_PATH`.
 
@@ -518,6 +521,29 @@ c++ -std=c++11 -Wall -Wextra -Isrc/fabric tests/device_context/test_p2p_pool.cc 
 python3 tests/device_context/test_check_p2p_pool.py
 ```
 
+### Building the optional Ring SIMPLE credit path
+
+The default build keeps Stage 3.4 B's single-column device function table.
+The pre-mapped pool remains available through `NCCL_P2P_SIMPLE_POOL=1`.
+Receiver grants and cross-peer aliasing require a separate build. Setting
+`NCCL_P2P_SIMPLE_GRANT=1` or `NCCL_P2P_SIMPLE_ALIAS=1` at runtime cannot
+enable those features in the default library.
+
+Run the CPU-only generator regression from the source root. Build the
+experimental library using Make or configure CMake with `-DP2P_CREDITS=ON`.
+Use the same build on every rank.
+
+```sh
+python3 tests/device_context/test_p2p_codegen.py
+make -j32 src.build P2P_CREDITS=1 BUILDDIR="$PWD/build-credits"
+make -j32 src.build P2P_CREDITS=1 BUFFER_PLAN_TRACE=1 BUILDDIR="$PWD/build-credits-trace"
+```
+
+The next two trace examples use the experimental trace library. For timing,
+use `build-credits/lib` with tracing off. To measure the cost of compiling
+the variants into the library, clear both runtime switches and compare
+`build-credits/lib` with `build/lib` using the same pool setting.
+
 ### Receiver-issued credit for pooled P2P Write (Stage 3.4 C3)
 
 This experiment measures the synchronization cost while different physical
@@ -568,7 +594,7 @@ accepts older records without an advance prediction.
 Run the CPU-only credit and trace checks from the repository root.
 
 ```sh
-c++ -std=c++11 -Wall -Wextra -Isrc/device tests/device_context/test_p2p_credit.cc -o /tmp/test_p2p_credit
+c++ -std=c++11 -Wall -Wextra -DNCCL_P2P_CREDITS=1 -Isrc/device tests/device_context/test_p2p_credit.cc -o /tmp/test_p2p_credit
 /tmp/test_p2p_credit
 python3 tests/device_context/test_check_p2p_endpoints.py
 ```
@@ -578,6 +604,7 @@ Use the preceding multi-rank launch with the following additions. Rebuild
 directory per run and save logs outside the source tree.
 
 ```sh
+export LD_LIBRARY_PATH="$PWD/build-credits-trace/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 export NCCL_P2P_SIMPLE_POOL=1 NCCL_P2P_SIMPLE_GRANT=1
 export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0
 export NCCL_BUFFER_PLAN_TRACE_DIR="$RUN_DIR/trace$GLOBAL_RANK"
@@ -588,7 +615,7 @@ build/p2p_protocol "$RUN_DIR" "$GLOBAL_RANK" "$NRANKS" "$LOCAL_SIZE" \
 python3 tests/device_context/check_p2p_endpoints.py --require-grant "$RUN_DIR"/trace*
 ```
 
-For timing, use a normal build without tracing or the rotating-root check.
+For timing, use the experimental build without tracing or the rotating-root check.
 Measure automatic selection and forced Ring/SIMPLE separately. A workload with
 no observed grants measures the unaffected path. Compare per-size GPU P50,
 P99 and event-free bus bandwidth against the same binary with grants disabled,
@@ -633,7 +660,7 @@ Keep them separate from automatic selection measurements.
 c++ -std=c++17 -O2 -pthread -Ibuild/include -I/usr/local/cuda/include \
   tests/device_context/p2p_alias.cc -Lbuild/lib -L/usr/local/cuda/lib64 \
   -lnccl -lcudart -o build/p2p_alias
-export LD_LIBRARY_PATH="$PWD/build/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="$PWD/build-credits-trace/lib:/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 export NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1 NCCL_P2P_SIMPLE_ALIAS=1
 export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 NCCL_P2P_READ_ENABLE=0
 export NCCL_BUFFER_MANAGER=1 NCCL_FABRIC_TRACK=1
@@ -662,7 +689,7 @@ retaining the same device path and credit protocol. The checker requires
 multiple sources on at least one receive channel and rejects cross-source
 reuse of a slice. The default is to share pages when aliasing is enabled.
 
-For timing, run a normal build with `128 2 --bench` as the last arguments.
+For timing, run the untraced experimental build with `128 2 --bench` as the last arguments.
 Rank zero measures adjacent GPU events over 1,024 alternating pairs per size
 after 400 warmup pairs. A separate 256-pair batch uses events only at the
 boundaries for bus bandwidth. Compare with the same test on upstream NCCL

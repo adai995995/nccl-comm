@@ -60,8 +60,12 @@ struct ncclSendMem {
   union {
     struct {
       uint64_t head;
+#ifdef NCCL_P2P_CREDITS
       uint64_t simpleGrant; // Published SIMPLE writable end. A zeroed send header grants no steps.
       char pad1[CACHE_LINE_SIZE - 2 * sizeof(uint64_t)];
+#else
+      char pad1[CACHE_LINE_SIZE - sizeof(uint64_t)];
+#endif
       void* ptrExchange;
       uint64_t redOpArgExchange[2];
       char pad2[CACHE_LINE_SIZE - sizeof(void*) - 2 * sizeof(uint64_t)];
@@ -148,7 +152,9 @@ struct ncclSharedResources {
   // p2pHeaderMutex, never held during allocation or peer exchange.
   struct ncclP2pSimplePage* p2pPoolPages = nullptr;
   bool p2pPoolPreparing = false;
+#ifdef NCCL_P2P_CREDITS
   struct ncclP2pAliasPool* p2pAliasPool = nullptr;
+#endif
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;
@@ -176,12 +182,14 @@ struct ncclSharedResources {
 };
 
 struct ncclChannel {
+#ifdef NCCL_P2P_CREDITS
   char* ringRecvSlice;
   char* ringSendSlice;
 #ifdef NCCL_BUFFER_PLAN_TRACE
   uint64_t ringPageId;
   size_t ringOffset;
   int ringSource;
+#endif
 #endif
   struct ncclChannelPeer** peers;
   struct ncclDevChannelPeer** devPeers;
@@ -651,8 +659,10 @@ struct ncclComm {
   // A connected ring/tree can still need a SIMPLE data area on its first use.
   bool p2pSimpleDefer;
   bool p2pSetupDefer;
+#ifdef NCCL_P2P_CREDITS
   bool p2pRingPrivate; // A Ring user without bounded grants needs the ordinary FIFO.
   bool p2pHasAlias;
+#endif
   unsigned p2pNeedSimple;
   unsigned p2pDeferredAlgos;
   bool runtimeConn; // if dynamic connection is supported

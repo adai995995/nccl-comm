@@ -158,9 +158,14 @@ void ncclBufferTraceDump(ncclComm* comm) {
   }
   for (unsigned i = 0; i < events; ++i) {
     const ncclBufferAccess& e = gpu->events[i];
+#ifdef NCCL_P2P_CREDITS
     fprintf(out, "G,%u,%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
             unsigned(e.plan), e.channel, e.peer, e.send, e.index, e.paths, e.first, e.last, e.grant, e.grantEnd,
             e.creditEnd);
+#else
+    fprintf(out, "G,%u,%d,%d,%d,%d,%d,%" PRIu64 ",%" PRIu64 "\n", unsigned(e.plan), e.channel, e.peer,
+            e.send, e.index, e.paths, e.first, e.last);
+#endif
   }
   for (unsigned i = 0; i < runs; ++i) {
     const ncclBufferFifoSteps& s = gpu->steps[i];
@@ -168,6 +173,7 @@ void ncclBufferTraceDump(ncclComm* comm) {
   }
   int failed = ferror(out);
   if (fclose(out) || failed || dropped) WARN("Incomplete buffer plan trace");
+#ifdef NCCL_P2P_CREDITS
   if (gpu->aliasCount) {
     // Keep the historical plan format unchanged. Join on communicator,
     // receiver, plan, channel and logical step, never on a virtual address.
@@ -191,6 +197,7 @@ void ncclBufferTraceDump(ncclComm* comm) {
     failed = ferror(out);
     if (fclose(out) || failed || gpu->aliasCount > gpu->capacity) WARN("Incomplete alias trace");
   }
+#endif
 }
 
 void ncclBufferTraceFree(ncclComm* comm) {

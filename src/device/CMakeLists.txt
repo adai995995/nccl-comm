@@ -1,6 +1,14 @@
+# The device table and the kernel dispatch must use the same layout.
+set(collective_gen_env NCCL_EXACT_KERNEL_NAMES=${NCCL_EXACT_KERNEL_NAMES})
+if(P2P_CREDITS)
+    list(APPEND collective_gen_env NCCL_P2P_CREDITS=1)
+else()
+    list(APPEND collective_gen_env NCCL_P2P_CREDITS=0)
+endif()
+
 # Run the scripts once during configuration to get the file lists
 execute_process(
-    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 NCCL_EXACT_KERNEL_NAMES=${NCCL_EXACT_KERNEL_NAMES} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc "${ONLY_FUNCS}"
+    COMMAND ${CMAKE_COMMAND} -E env NCCL_USE_CMAKE=1 ${collective_gen_env} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc "${ONLY_FUNCS}"
     OUTPUT_VARIABLE files
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
 )
@@ -35,7 +43,7 @@ endif()
 # Create custom commands to generate source files with proper dependencies
 add_custom_command(
     OUTPUT  ${files}
-    COMMAND ${CMAKE_COMMAND} -E env NCCL_EXACT_KERNEL_NAMES=${NCCL_EXACT_KERNEL_NAMES} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc "${ONLY_FUNCS}"
+    COMMAND ${CMAKE_COMMAND} -E env ${collective_gen_env} ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/generate.py ${CMAKE_CURRENT_BINARY_DIR}/gensrc "${ONLY_FUNCS}"
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/generate.py
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     COMMENT "Generating device source files"

@@ -29,9 +29,9 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
   // coverity[callee_ptr_arith:FALSE]
   Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(
-    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg, 0, 0, 0, nullptr, 0,
-    0, primsModeDefault,
-    {channelCount && prevRank != root, channelCount && rank != root, channelCount, chunkCount, 1});
+    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg
+    NCCL_RING_CREDIT_ARG(0, 0, 0, nullptr, 0, 0, primsModeDefault,
+      {channelCount && prevRank != root, channelCount && rank != root, channelCount, chunkCount, 1}));
 
   if (prevRank == root) {
     for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
@@ -55,10 +55,11 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 }
 } // namespace
 
-template <typename T, typename RedOp, bool RingCredits>
-struct RunWorkColl<ncclFuncReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, RingCredits> {
+template <typename T, typename RedOp NCCL_RING_CREDIT_ARG(bool RingCredits)>
+struct RunWorkColl<ncclFuncReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE NCCL_RING_CREDIT_ARG(RingCredits)> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
-    using Proto = RingSimple<REDUCE_CHUNKSTEPS / REDUCE_SLICESTEPS, REDUCE_SLICESTEPS, RingCredits>;
+    using Proto = RingSimple<REDUCE_CHUNKSTEPS / REDUCE_SLICESTEPS, REDUCE_SLICESTEPS
+                            NCCL_RING_CREDIT_ARG(RingCredits)>;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

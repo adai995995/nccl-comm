@@ -137,6 +137,9 @@ INCTARGETS                += $(EFA_DP_DIRECT_INCTARGETS)
 ##### rules
 build : lib staticlib binary
 
+include ../makefiles/device_config.mk
+$(LIBOBJ) $(BINOBJ) $(PARAMBINOBJ): $(DEVICE_CONFIG)
+
 lib : $(INCTARGETS) $(LIBDIR)/$(LIBTARGET) $(PKGDIR)/$(PKGTARGET)
 
 staticlib : $(LIBDIR)/$(STATICLIBTARGET)

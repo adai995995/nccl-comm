@@ -165,9 +165,11 @@ static int useMemcpy = 0;
 static void initCeOperation();
 
 extern int64_t ncclParamMNNVLEnable();
+#ifdef NCCL_P2P_CREDITS
 extern int64_t ncclParamP2pSimpleGrant();
 extern int64_t ncclParamP2pSimpleAlias();
 NCCL_PARAM(P2pSimpleAliasDisjoint, "P2P_SIMPLE_ALIAS_DISJOINT", 0);
+#endif
 
 /* Determine if two peers can communicate through p2p */
 ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclPeerInfo* info1,
@@ -450,8 +452,10 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
   return ncclSuccess;
 }
 
+#ifdef NCCL_P2P_CREDITS
 static_assert(offsetof(ncclSendMem, head) == 0 && offsetof(ncclSendMem, simpleGrant) == sizeof(uint64_t),
               "P2P grant must occupy the send header padding");
+#endif
 static constexpr int headersPerPage = CUDA_IPC_MIN / sizeof(ncclSendMem);
 static_assert(CUDA_IPC_MIN % sizeof(ncclSendMem) == 0, "Invalid P2P control page layout");
 
@@ -669,10 +673,14 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   // Limit the split to local direct interprocess cuMem writes. Other layouts
   // retain the original memory, lifetime and registration contract.
   if (connIndex == 0 && canSplitSimple(comm, myInfo, peerInfo, info->read, intermediateRank)) {
+#ifdef NCCL_P2P_CREDITS
     // An alias is a property of the prepared operation, never of the
     // generic connector. Leave its ordinary FIFO deferred for other users.
     const bool alias = graph == &comm->graphs[NCCL_ALGO_RING] && !comm->p2pRingPrivate &&
                        comm->channels[channelId].ringRecvSlice && comm->channels[channelId].ring.prev == peerInfo->rank;
+#else
+    constexpr bool alias = false;
+#endif
     if (!alias && bindPoolSlice(comm, peerInfo->rank, channelId, false, resources)) info->poolChannel = channelId + 1;
     info->deferSimple = alias || comm->p2pSetupDefer || info->poolChannel;
     resources->deferred = info->deferSimple && !info->poolChannel;
@@ -772,7 +780,9 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
   } else {
     send->conn.tail = &remDevMem->tail;
     send->conn.head = &resources->sendDevMem->head;
+#ifdef NCCL_P2P_CREDITS
     send->conn.simpleGrantOffset = info->poolChannel ? offsetof(ncclSendMem, simpleGrant) : 0;
+#endif
     send->conn.ptrExchange = &resources->sendDevMem->ptrExchange;
     send->conn.redOpArgExchange = resources->sendDevMem->redOpArgExchange;
   }
@@ -808,7 +818,9 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
     struct ncclRecvMem* devMem = resources->recvDevMem;
     recv->conn.tail = &devMem->tail;
     recv->conn.head = &remDevMem->head;
+#ifdef NCCL_P2P_CREDITS
     recv->conn.simpleGrantOffset = resources->simple ? offsetof(ncclSendMem, simpleGrant) : 0;
+#endif
     recv->conn.ptrExchange = &remDevMem->ptrExchange;
     recv->conn.redOpArgExchange = remDevMem->redOpArgExchange;
   }
@@ -1033,7 +1045,9 @@ struct PoolSetup {
 };
 } // namespace
 
+#ifdef NCCL_P2P_CREDITS
 #include "p2p_alias.h"
+#endif
 
 ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
   // A stable physical peer registry is necessary for cached imports. The
@@ -1055,9 +1069,11 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
       peers[comm->rankToLocalRank[ring.next]].send |= 1ULL << c;
   }
 
+#ifdef NCCL_P2P_CREDITS
   bool alias = true;
   for (int r = 0; r < comm->nRanks; r++) alias &= comm->peerInfo[r].p2pSimpleAlias;
   if (alias) return prepareAliases(comm, setup);
+#endif
 
   ncclP2pPoolPlan plan = {};
   bool enabled = false;
@@ -1146,7 +1162,9 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
 }
 
 void ncclP2pPoolDestroy(ncclComm* comm) {
+#ifdef NCCL_P2P_CREDITS
   destroyAliases(comm);
+#endif
   auto*& head = comm->sharedRes->p2pPoolPages;
   while (head) {
     auto* p = head;
@@ -1244,6 +1262,7 @@ static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connec
   }
 }
 
+#ifdef NCCL_P2P_CREDITS
 static ncclResult_t clearHeaderPage(const ncclP2pBuff& buf) {
   cudaStream_t stream;
   CUDACHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -1251,6 +1270,7 @@ static ncclResult_t clearHeaderPage(const ncclP2pBuff& buf) {
   CUDACHECK(cudaStreamDestroy(stream));
   return res;
 }
+#endif
 
 // The proxy service serializes setup and teardown. Never recycle a slice while
 // the page is live: other connectors and captured graphs keep their addresses.
@@ -1266,11 +1286,13 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
     buf.size = CUDA_IPC_MIN;
     ncclResult_t res = ncclP2pAllocateShareableBuffer(buf.size, 0, &buf.ipcDesc, &buf.directPtr, req->peerRank,
                                                       state->memManager, ncclMemOffload);
+#ifdef NCCL_P2P_CREDITS
     // An early sender must see zero until the first receive grant. Clear
     // all slots once, before the proxy publishes this new page to either
     // endpoint. Never touch counters in a page that already has users.
     if (res == ncclSuccess && (ncclParamP2pSimpleGrant() == 1 || ncclParamP2pSimpleAlias() == 1))
       res = clearHeaderPage(buf);
+#endif
     if (res != ncclSuccess) {
       if (buf.directPtr) ncclCudaFree(buf.directPtr, state->memManager);
       free(page);

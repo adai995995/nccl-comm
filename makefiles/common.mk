@@ -27,6 +27,7 @@ MAX_EXT_NET_PLUGINS ?= 0
 NCCL_EMIT_LLVM_IR ?= 0
 NCCL_EMIT_LTO_IR ?= 0
 NCCL_EXACT_KERNEL_NAMES ?= 0
+P2P_CREDITS ?= 0
 SYM_GENK ?= 0
 ifeq ($(SYM_GENK), 1)
   CXXFLAGS += -DSYM_GENK=1
@@ -144,6 +145,16 @@ NVLDFLAGS  := -L${CUDA_LIB} -lcudart -lrt
 
 NVCUFLAGS_SYM :=
 NVCUFLAGS_GENK :=
+
+# Compile the additional Ring SIMPLE path only for explicit experiments.
+ifeq ($(P2P_CREDITS),1)
+  CXXFLAGS += -DNCCL_P2P_CREDITS=1
+  NVCUFLAGS += -DNCCL_P2P_CREDITS=1
+  NVCUFLAGS_SYM += -DNCCL_P2P_CREDITS=1
+  NVCUFLAGS_GENK += -DNCCL_P2P_CREDITS=1
+else ifneq ($(P2P_CREDITS),0)
+  $(error P2P_CREDITS must be 0 or 1)
+endif
 
 # Diagnostic structures are shared by host and device translation units.
 ifeq ($(BUFFER_PLAN_TRACE),1)

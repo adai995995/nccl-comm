@@ -248,8 +248,13 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
             pending = false;
             for (int c = 0; c < comm->nChannels && !pending; ++c) {
               auto& ch = comm->channels[c];
+#ifdef NCCL_P2P_CREDITS
               pending = ((!ch.ringRecvSlice || comm->p2pRingPrivate) && ncclP2pMissingSimple(&ch.peers[ch.ring.prev]->recv[0])) ||
                         ((!ch.ringSendSlice || comm->p2pRingPrivate) && ncclP2pMissingSimple(&ch.peers[ch.ring.next]->send[0]));
+#else
+              pending = ncclP2pMissingSimple(&ch.peers[ch.ring.prev]->recv[0]) ||
+                        ncclP2pMissingSimple(&ch.peers[ch.ring.next]->send[0]);
+#endif
             }
           }
           if (pending) comm->p2pDeferredAlgos |= bit;

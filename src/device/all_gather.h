@@ -41,8 +41,9 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     // coverity[callee_ptr_arith:FALSE]
     Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0, isNetOffload> prims(
       tid, workNthreads, &ring->prev, &ring->next, inputBuf, outputBuf, work->redOpArg, 0, 0, 0, work, NULL,
-      isNetOffload ? NCCL_MAX_NET_SIZE : 0, primsModeDefault,
-      {partCount > 0, partCount > 0, uint64_t(partCount), uint64_t(chunkCount), uint64_t(nranks - 1)});
+      isNetOffload ? NCCL_MAX_NET_SIZE : 0
+      NCCL_RING_CREDIT_ARG(primsModeDefault,
+        {partCount > 0, partCount > 0, uint64_t(partCount), uint64_t(chunkCount), uint64_t(nranks - 1)}));
     for (size_t elemOffset = 0; elemOffset < partCount; elemOffset += chunkCount) {
       /////////////// begin AllGather steps ///////////////
       nelem = min(chunkCount, partCount - elemOffset);
@@ -88,13 +89,14 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 }
 } // namespace
 
-template <typename T, typename RedOp, bool RingCredits>
-struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, RingCredits> {
+template <typename T, typename RedOp NCCL_RING_CREDIT_ARG(bool RingCredits)>
+struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE NCCL_RING_CREDIT_ARG(RingCredits)> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     bool isNetOffload = work->isOneRPN && work->netRegUsed;
-    if (isNetOffload) runRing<T, RedOp, RingSimple<1, 1, RingCredits>, true>(tid, nthreads, work);
+    if (isNetOffload) runRing<T, RedOp, RingSimple<1, 1 NCCL_RING_CREDIT_ARG(RingCredits)>, true>(tid, nthreads, work);
     else
-      runRing<T, RedOp, RingSimple<ALLGATHER_CHUNKSTEPS / ALLGATHER_SLICESTEPS, ALLGATHER_SLICESTEPS, RingCredits>, false>(
+      runRing<T, RedOp, RingSimple<ALLGATHER_CHUNKSTEPS / ALLGATHER_SLICESTEPS, ALLGATHER_SLICESTEPS
+                                    NCCL_RING_CREDIT_ARG(RingCredits)>, false>(
         tid, nthreads, work);
   }
 };

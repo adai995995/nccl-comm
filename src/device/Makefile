@@ -93,13 +93,15 @@ endef
 
 all: $(MANIFEST)
 
-$(OBJDIR)/gensrc: generate.py
+include $(NCCLDIR)/makefiles/device_config.mk
+
+$(OBJDIR)/gensrc: generate.py $(DEVICE_CONFIG)
 	@mkdir -p $@
 	(which python3 >/dev/null || \
 	  (bar='!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!'; \
 	   printf "\n$${bar}\nERROR: Building NCCL requires a Python 3 installation invokable as 'python3'.\n$${bar}\n\n" 1>&2; \
 	   exit 1)) \
-	&& NCCL_EXACT_KERNEL_NAMES="$(NCCL_EXACT_KERNEL_NAMES)" python3 ./generate.py $@ "$(ONLY_FUNCS)"
+	&& NCCL_P2P_CREDITS="$(P2P_CREDITS)" NCCL_EXACT_KERNEL_NAMES="$(NCCL_EXACT_KERNEL_NAMES)" python3 ./generate.py $@ "$(ONLY_FUNCS)"
 
 $(OBJDIR)/gensrc/symmetric: $(OBJDIR)/gensrc symmetric/generate.py
 	@mkdir -p $@
@@ -135,6 +137,8 @@ SRCS = common.cu onerank.cu
 #   - src/Makefile links libnccl.so with $$(cat $(DEVMANIFEST)), so device objs (incl. common.cu.o) are in the .so.
 #   - test/perf links with -lnccl; the test's device code references the symbol; it is resolved from the .so.
 LIB_OBJS = $(patsubst %, $(OBJDIR)/%.o, $(SRCS)) $(LIB_OBJS_GEN) $(LIB_OBJS_SYM_GEN) $(LIB_OBJS_GENK_GEN)
+
+$(LIB_OBJS): $(DEVICE_CONFIG)
 
 $(OBJDIR)/%.o: % $(OBJDIR)/%.d
 	$(call COMPILE,$@,$<)

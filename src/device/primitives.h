@@ -11,7 +11,9 @@
 #include <type_traits>
 #include "reduce_kernel.h" // for reduction funcs
 #include "common_kernel.h"
+#ifdef NCCL_P2P_CREDITS
 #include "p2p_credit.h"
+#endif
 #include "common.h"
 
 #define NCCL_SPINS_BEFORE_CHECK_ABORT 10000
@@ -24,7 +26,7 @@
  * algorithm code can operate protocol parametrically.
  */
 template <int SlicePerChunk_1, int StepPerSlice_1, int Unroll_1 = COLL_UNROLL, int MultimemSrcs_1 = 0,
-          int MultimemDsts_1 = 0, bool RingCredits = false>
+          int MultimemDsts_1 = 0 NCCL_RING_CREDIT_ARG(bool RingCredits = false)>
 struct ProtoSimple {
   static constexpr int Id = NCCL_PROTO_SIMPLE;
   static constexpr int SlicePerChunk = SlicePerChunk_1;
@@ -113,9 +115,14 @@ struct FanSymmetric {
   }
 };
 
+#ifdef NCCL_P2P_CREDITS
 // Bind the Ring credit policy once for the entire device function.
 template <int SlicePerChunk, int StepPerSlice, bool RingCredits>
 using RingSimple = ProtoSimple<SlicePerChunk, StepPerSlice, COLL_UNROLL, 0, 0, RingCredits>;
+#else
+template <int SlicePerChunk, int StepPerSlice>
+using RingSimple = ProtoSimple<SlicePerChunk, StepPerSlice>;
+#endif
 
 // The primitives class. Specialized per protocol in the other headers.
 template <typename T, typename RedOp, typename Fan, int Direct, typename Proto, int P2p, bool isNetOffload = false>
