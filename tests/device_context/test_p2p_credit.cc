@@ -17,13 +17,34 @@ static void checkLoop(uint64_t count, uint64_t elems, uint64_t chunks, int slice
         for (int slice = 0; slice < slices; slice++) actual += steps;
     assert(ring.endStep(start, quantum) == actual);
     const int depth = 8;
-    // A previous limit cannot unlock the next transfer, even after alignment.
-    assert(ncclP2pBoundHead(start, previous, depth) + depth < start + steps);
-    for (uint64_t head = start; head <= actual; head += steps) {
-      const uint64_t allowed = ncclP2pBoundHead(head, actual, depth) + depth;
-      assert(allowed == std::min(head + depth, actual));
-      assert(ncclP2pBoundHead(head, UINT64_MAX, depth) == head);
+    // Model the unmodified waitPeer condition. Only the sender's wait
+    // cursor is biased. The connection step and FIFO index never change.
+    uint64_t cursor = start + depth;
+    uint64_t cached = previous;
+    assert(cached + depth < cursor + steps);
+    uint64_t consumed = start;
+    uint64_t published = ncclP2pWritableEnd(consumed, actual, depth);
+    for (uint64_t sent = start; sent < actual; sent += steps) {
+      assert(cursor % depth == sent % depth);
+      if (cached + depth < cursor + steps) cached = published;
+      if (cached + depth < cursor + steps) {
+        // The FIFO is full. Let the receiver consume one slice.
+        assert(sent == consumed + depth);
+        consumed += steps;
+        published = ncclP2pWritableEnd(consumed, actual, depth);
+        cached = published;
+      }
+      assert(cached + depth >= cursor + steps);
+      assert(cached == std::min(consumed + depth, actual));
+      cursor += steps;
     }
+    // Even after all the storage has been returned, the next work remains blocked.
+    for (; consumed <= actual; consumed += steps) {
+      published = ncclP2pWritableEnd(consumed, actual, depth);
+      assert(published == actual);
+      assert(published + depth < cursor + steps);
+    }
+    if (actual != start) assert(cached == actual);
   }
 }
 

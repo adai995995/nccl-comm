@@ -181,6 +181,38 @@ struct Group {
       CHECK(cudaStreamSynchronize(stream));
       verify(bytes, phase + 1);
     }
+
+    // AllGather and ReduceScatter advance by ranks-1 chunks, including a
+    // partial final chunk. Keep the whole tensor inside the test allocation.
+    const size_t n = std::min(count, host.size() / groupSize);
+    const size_t total = n * groupSize * sizeof(float);
+    prepare(total, 40);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(ncclAllGather(send, recv, n, ncclFloat, comm, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    CHECK(cudaMemcpy(host.data(), recv, total, cudaMemcpyDeviceToHost));
+    for (int r = 0; r < groupSize; ++r) {
+      for (size_t i = 0; i < n; ++i) {
+        if (host[r * n + i] != value(i, 40) + r) {
+          fprintf(stderr, "BADDATA AllGather rank=%d comm=%d src=%d i=%zu\n", rank, index, r, i);
+          _exit(3);
+        }
+      }
+    }
+    prepare(total, 41);
+    CHECK(cudaDeviceSynchronize());
+    CHECK(ncclReduceScatter(send, recv, n, ncclFloat, ncclSum, comm, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    CHECK(cudaMemcpy(host.data(), recv, n * sizeof(float), cudaMemcpyDeviceToHost));
+    const int sumRanks = groupSize * (groupSize - 1) / 2;
+    for (size_t i = 0; i < n; ++i) {
+      float expected = value(groupRank * n + i, 41) * groupSize + sumRanks;
+      if (host[i] != expected) {
+        fprintf(stderr, "BADDATA ReduceScatter rank=%d comm=%d i=%zu got=%g expected=%g\n",
+                rank, index, i, host[i], expected);
+        _exit(3);
+      }
+    }
   }
   void first(const char* stage, size_t bytes, int phase) {
     prepare(bytes, phase);

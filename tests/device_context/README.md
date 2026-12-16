@@ -518,7 +518,7 @@ c++ -std=c++11 -Wall -Wextra -Isrc/fabric tests/device_context/test_p2p_pool.cc 
 python3 tests/device_context/test_check_p2p_pool.py
 ```
 
-### Bounded credit for pooled P2P Write (Stage 3.4 C2)
+### Receiver-issued credit for pooled P2P Write (Stage 3.4 C3)
 
 This experiment measures the synchronization cost while different physical
 connections still have disjoint SIMPLE slices. It does not reduce pool capacity
@@ -530,20 +530,27 @@ communicator. If a rank opts out, grants are disabled for the entire group.
 Use the same build with the pool enabled and the grant flag cleared as the
 control for device code generation and host layout changes.
 
-On each active, prepared Ring SIMPLE edge the receiver publishes the exclusive
-end step before the existing constructor barrier. Each direction starts at its
-rounded connection step. Count full Ring iterations including the final partial
-one. Per iteration, AllReduce advances by 2 × (ranks − 1) chunks, AllGather and
-ReduceScatter by ranks − 1, and active Broadcast and Reduce directions by one.
-Every chunk advances all its slices, including empty ones. Unused directions
-at a root receive no credit.
+Each active, prepared Ring SIMPLE edge has a separate writable end in its
+send header. The proxy clears a fresh control page once during setup, before
+exporting its first slot. Zero means no initial credit. Before waiting for outgoing data,
+the receive post thread publishes the first window. It advances the window
+after each consumed slice at the existing post point. The value is
+`min(consumed + NCCL_STEPS, workEnd)`, in absolute steps. It can never
+authorize a slice of the next work.
 
-The sender starts with zero cached credit. The existing waitPeer loop reads
-the limit with system-scope acquire and caps its cached writable end at
-`min(head + NCCL_STEPS, creditEnd)`. It reuses that limit across slices.
-C1 polled a separate start ticket in the constructor. C2 removes that loop,
-but an early sender can still stall until the receiver publishes the limit.
-The ordinary head and tail counters retain their original meaning.
+Both endpoints start at the rounded connection step. Count full Ring
+iterations including the final partial one. Per iteration, AllReduce
+advances by 2 × (ranks − 1) chunks, AllGather and ReduceScatter by ranks − 1,
+and active Broadcast and Reduce directions by one. Every chunk advances all
+its slices, including empty ones. Inactive directions receive no grant.
+
+The sender selects the credit pointer at connection load and adds one FIFO
+depth to the private wait cursor. This cancels the implicit initial window
+in the original `waitPeer` comparison and leaves the FIFO index unchanged.
+The post thread still publishes the actual tail and saves the actual step.
+The receiver restores the ordinary consumed head on exit for LL, LL128 and
+non-granted users of the same connection. An early sender can stall waiting
+for the receiver. No separate polling loop or CUDA allocation is required.
 
 The experiment covers prepared Ring SIMPLE edges only. A direct user-buffer
 transfer may bypass the FIFO. Other algorithms, unprepared connections and
@@ -552,8 +559,9 @@ on separate slices, including when Ring and Tree use the same connector.
 The limit alone does not authorize handing storage to a different connection.
 
 In a trace build, each GPU event ends with the rounded start plus one, the
-observed exclusive exit step, and the credit limit issued or read. All three
-are zero for unguarded work. The checker requires the limit to match the
+observed exclusive exit step, and the predicted end on receive or the last
+observed credit on send. All three are zero for unguarded work.
+The checker requires the limit to match the
 exit step and compares the two endpoints' windows and FIFO ranges. It also
 accepts older records without an advance prediction.
 
@@ -566,7 +574,7 @@ python3 tests/device_context/test_check_p2p_endpoints.py
 ```
 
 Use the preceding multi-rank launch with the following additions. Rebuild
-`p2p_protocol` before using the optional rotating-root check. Use a fresh
+`p2p_protocol` before using the optional rotating-root, AllGather and ReduceScatter checks. Use a fresh
 directory per run and save logs outside the source tree.
 
 ```sh

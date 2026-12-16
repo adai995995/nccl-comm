@@ -20,14 +20,14 @@ struct ncclRingTraffic {
   }
 };
 
-// waitPeer caches head and adds depth when testing the next slice. Encode
-// min(head + depth, end) in that same representation. As in NET shared mode,
-// unsigned subtraction intentionally wraps for fewer than depth credits.
+// Publish an absolute, exclusive step. The wait role shifts its private
+// cursor by one FIFO depth, cancelling waitPeer's implicit initial credits.
+// This preserves the FIFO index and keeps zero-filled headers closed.
 #ifdef __CUDACC__
 __host__ __device__
 #endif
-inline uint64_t ncclP2pBoundHead(uint64_t head, uint64_t end, int depth) {
-  return head + depth > end ? end - depth : head;
+inline uint64_t ncclP2pWritableEnd(uint64_t consumed, uint64_t end, int depth) {
+  return consumed + depth < end ? consumed + depth : end;
 }
 
 #endif

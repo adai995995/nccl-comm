@@ -165,6 +165,7 @@ static int useMemcpy = 0;
 static void initCeOperation();
 
 extern int64_t ncclParamMNNVLEnable();
+extern int64_t ncclParamP2pSimpleGrant();
 
 /* Determine if two peers can communicate through p2p */
 ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclPeerInfo* info1,
@@ -1221,6 +1222,14 @@ static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connec
   }
 }
 
+static ncclResult_t clearHeaderPage(const ncclP2pBuff& buf) {
+  cudaStream_t stream;
+  CUDACHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  ncclResult_t res = ncclCudaMemsetSync(buf.directPtr, 0, buf.size, stream);
+  CUDACHECK(cudaStreamDestroy(stream));
+  return res;
+}
+
 // The proxy service serializes setup and teardown. Never recycle a slice while
 // the page is live: other connectors and captured graphs keep their addresses.
 static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* connection, ncclP2pRequest* req,
@@ -1235,6 +1244,10 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
     buf.size = CUDA_IPC_MIN;
     ncclResult_t res = ncclP2pAllocateShareableBuffer(buf.size, 0, &buf.ipcDesc, &buf.directPtr, req->peerRank,
                                                       state->memManager, ncclMemOffload);
+    // An early sender must see zero until the first receive grant. Clear
+    // all slots once, before the proxy publishes this new page to either
+    // endpoint. Never touch counters in a page that already has users.
+    if (res == ncclSuccess && ncclParamP2pSimpleGrant() == 1) res = clearHeaderPage(buf);
     if (res != ncclSuccess) {
       if (buf.directPtr) ncclCudaFree(buf.directPtr, state->memManager);
       free(page);
