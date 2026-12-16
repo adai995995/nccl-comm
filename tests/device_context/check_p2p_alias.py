@@ -3,9 +3,10 @@
 """Validate one p2p_alias run with all its per-process trace directories.
 
 Run: python3 tests/device_context/check_p2p_alias.py "$RUN_DIR"/trace*
+     python3 tests/device_context/check_p2p_alias.py --disjoint "$RUN_DIR"/trace*
      python3 tests/device_context/check_p2p_alias.py --self-test
 
-Require actual granted FIFO data on the shared slices. Compare times only on
+Require actual granted FIFO data from distinct senders to the same receiver. Compare times only on
 the receiving GPU. The observed intervals test this run and cannot establish
 memory ordering for unobserved accesses.
 """
@@ -74,13 +75,13 @@ def read_spans(directory, layouts, receives, members, slices):
                 check(bindings.setdefault((comm, channel), binding) == binding, path, "changed Ring binding")
                 # Post and wait roles sample after the same final barrier.
                 # Either role can reach its timestamp first.
-                slices[directory, page, offset].append((begin, max(end, gpu_end), source, comm))
+                slices[directory, page, offset].append((begin, max(end, gpu_end), sender, comm, channel))
                 actual += 1
             check(actual == count, path, "truncated alias records")
     check(not receives, directory, "granted FIFO receive missing alias span")
 
 
-def verify(directories):
+def verify(directories, disjoint=False):
     # Validates S ranges, grants and both FIFO endpoints before joining A
     # spans to receive G events. Empty slices can leave gaps in the S ranges.
     result = verify_endpoints(directories, require_fifo=True, require_grant=True)
@@ -89,10 +90,12 @@ def verify(directories):
     for d, (layouts, receives) in plans.items():
         read_spans(d, layouts, receives, members, slices)
     shared = shared_bytes = handoffs = 0
+    origins = defaultdict(set)
     for (directory, page, offset), spans in slices.items():
         last, previous = 0, None
         sources, comms = set(), set()
-        for begin, end, source, comm in sorted(spans):
+        for begin, end, source, comm, channel in sorted(spans):
+            origins[directory, channel].add((source, comm))
             size = plans[directory][0][comm][1]
             check(sizes.setdefault((directory, page), size) == size, directory, "inconsistent page slice size")
             check(begin >= last, directory, f"overlap on page {page} offset {offset} at {begin} < {last}")
@@ -100,10 +103,20 @@ def verify(directories):
             last, previous = end, source
             sources.add(source)
             comms.add(comm)
+        if disjoint:
+            check(len(sources) == 1, directory, f"shared slice on page {page} offset {offset}")
         if len(sources) > 1 and len(comms) > 1:
             shared += 1
             shared_bytes += size
-    check(shared, "trace", "no slice used by two physical sources across communicators")
+    # Use sender processes across pages as local source IDs may be scoped
+    # to a registry. Two unrelated one-source receivers are insufficient.
+    dual = sum(len({s for s, _ in entries}) > 1 and len({c for _, c in entries}) > 1
+               for entries in origins.values())
+    if disjoint:
+        check(dual, "trace", "no receiver channel with two physical sources across communicators")
+    else:
+        check(shared, "trace", "no slice used by two physical sources across communicators")
+    result.update(dual_source_channels=dual)
     result.update(alias_spans=sum(map(len, slices.values())), observed_slices=len(slices),
                   shared_slices=shared, shared_bytes=shared_bytes, source_handoffs=handoffs)
     return result
@@ -131,6 +144,27 @@ def self_test():
               result["matched_steps"] == 8, "test", "missing successful handoff")
         path = dirs[0] / "alias-2"
         valid = path.read_text()
+
+        def reject_disjoint(message, subset=dirs):
+            try:
+                verify(subset, disjoint=True)
+            except ValueError as e:
+                check(message in str(e), "test", str(e))
+            else:
+                raise ValueError(f"disjoint test accepted {message}")
+
+        reject_disjoint("shared slice")
+        for distinct in ["2,1,4096", "2,2,0"]:
+            path.write_text(valid.replace("2,1,0,200", distinct + ",200"))
+            control = verify(dirs, disjoint=True)
+            check(control["dual_source_channels"] == 1 and not control["shared_slices"] and
+                  control["matched_steps"] == 8, "test", "missing disjoint FIFO coverage")
+        path.write_text(valid.replace("2,1,0,200", "2,2,0,200").replace("249,0,8", "249,0,7"))
+        reject_disjoint("matching FIFO")
+        path.unlink()
+        (dirs[0] / "plan-2").rename(dirs[0] / "saved")
+        reject_disjoint("no receiver channel", dirs[:2])
+        (dirs[0] / "saved").rename(dirs[0] / "plan-2")
         for bad, message in [
             ("2,1,4096,200,249,0,8", "no slice"),
             ("1,1,0,200,249,0,8", "physical source"),
@@ -152,10 +186,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="*", type=Path)
     parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--disjoint", action="store_true",
+                        help="require distinct physical slices across sources, retaining FIFO and grant checks")
     args = parser.parse_args()
     if bool(args.directories) == args.self_test:
         parser.error("supply all trace directories or use --self-test")
     try:
-        print(json.dumps(self_test() if args.self_test else verify(args.directories), sort_keys=True))
+        print(json.dumps(self_test() if args.self_test else verify(args.directories, args.disjoint), sort_keys=True))
     except (OSError, ValueError, csv.Error) as exc:
         parser.error(str(exc))

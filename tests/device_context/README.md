@@ -616,7 +616,9 @@ NCCL's usual launch ordering requirements still apply.
   AllGatherV can still request an ordinary FIFO. Other protocols and NET
   buffers do not take slices from this pool.
 * The next ordered receive publishes a bounded grant. The sender waits for
-  that connection's credit, with system-scope acquire loads on aliased paths.
+  that connection's credit. On shared paths a relaxed probe can indicate
+  progress. Only a system-scope acquire load can authorize access. Ordinary
+  Ring SIMPLE work selects a separate specialization at the work entry.
   The receiver stops posting once the final window has been granted.
   The ordinary NCCL stream dependencies order consecutive consumers. There
   is no per-operation host remap or host lease lookup. Each mapping is fixed
@@ -653,8 +655,18 @@ by receiver process, page ID and offset on the same GPU clock. It requires
 multiple physical senders to have used at least one slice. Shared bytes count
 observed reuse. Measure net savings separately with tracing disabled.
 
+For a control run, set `NCCL_P2P_SIMPLE_ALIAS_DISJOINT=1` together with
+`NCCL_P2P_SIMPLE_ALIAS=1`. Use a fresh run directory and pass `--disjoint`
+to the checker. The receiver partitions pages by physical source while
+retaining the same device path and credit protocol. The checker requires
+multiple sources on at least one receive channel and rejects cross-source
+reuse of a slice. The default is to share pages when aliasing is enabled.
+
 For timing, run a normal build with `128 2 --bench` as the last arguments.
 Rank zero measures adjacent GPU events over 1,024 alternating pairs per size
 after 400 warmup pairs. A separate 256-pair batch uses events only at the
 boundaries for bus bandwidth. Compare with the same test on upstream NCCL
 and with the previous pool and grant switches enabled without aliasing.
+Use `128 2 --paired --bench` to issue AABB instead of ABAB in each complete
+block of four. The total work per group is unchanged. Repeat both orders
+with and without disjoint pages to control for scheduling effects.

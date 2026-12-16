@@ -233,6 +233,9 @@ if duplicate_kernel_names:
 
 ################################################################################
 
+def has_ring_credits(fn):
+  return fn[0] in ("AllGather", "Broadcast", "AllReduce", "Reduce", "ReduceScatter") and fn[3:] == ("RING", "SIMPLE")
+
 # Generate <gensrc>/device_table.cu
 with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
   out = f.write
@@ -245,6 +248,8 @@ with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
     if (cudart, arch) != (0, 0):
       out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart, arch))
     out("__device__ void %s();\n" % sym)
+    if has_ring_credits(fn):
+      out("__device__ void %s_Credits();\n" % sym)
     if (cudart, arch) != (0, 0):
       out("#endif\n")
   out("\n")
@@ -263,9 +268,11 @@ with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
     cudart, arch = required_cuda(*fn)
     if (cudart, arch) != (0, 0):
       out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart ,arch))
-    out("/*%4d*/ %s,\n" % (index, sym))
+    # Both columns point at the same function for unaffected protocols.
+    credited = sym + "_Credits" if has_ring_credits(fn) else sym
+    out("/*%4d*/ %s, %s,\n" % (index, sym, credited))
     if (cudart, arch) != (0, 0):
-      out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
+      out("#else\n" "/*%4d*/ nullptr, nullptr,\n" "#endif\n" % index)
     index += 1
   out("nullptr};\n")
   out("\n")
@@ -461,14 +468,14 @@ for name in name_to_funcs.keys():
       sym = kernel_suffix(kfn)
       fn_id = primary_to_index[kfn]
       cudart, arch = required_cuda(*kfn)
-      s = "DEFINE_ncclDevKernel({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id})\n"
+      s = "DEFINE_ncclDevKernel({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id}, {credits})\n"
       if (cudart, arch) != (0, 0):
         # Add conditional compilation logic around s. If CUDART_VERSION is satisfactory
         # we must compile a kernel regardless of __CUDA_ARCH__ since the host code has
         # to link against some stub.
         s = "#if CUDART_VERSION >= {cudart}\n" \
             "  #if __CUDA_ARCH__ < {arch}\n" \
-            "    DEFINE_ncclDevKernel_nop({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id})\n" \
+            "    DEFINE_ncclDevKernel_nop({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id}, {credits})\n" \
             "  #else\n" \
             "    " + s + \
             "  #endif\n" \
@@ -476,7 +483,8 @@ for name in name_to_funcs.keys():
       out(s.format(
         cudart=cudart, arch=arch, sym=sym, coll=coll,
         redop_cxx=redop_to_cxx[redop], ty_cxx=ty_to_cxx[ty],
-        algo=(algo or "RING"), proto=(proto or "SIMPLE"), fn_id=fn_id
+        algo=(algo or "RING"), proto=(proto or "SIMPLE"), fn_id=fn_id,
+        credits="true" if has_ring_credits(kfn) else "false"
       ))
 
     for fn in fns:
@@ -485,10 +493,12 @@ for name in name_to_funcs.keys():
       cudart, arch = required_cuda(*fn)
       if (cudart, arch) != (0, 0):
         out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart, arch))
-      out(
-        "DEFINE_ncclDevFunc({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto})\n"
-        .format(sym=sym, coll=coll, redop_cxx=redop_to_cxx[redop], ty_cxx=ty_to_cxx[ty],
-                algo=(algo or "RING"), proto=(proto or "SIMPLE"))
-      )
+      for credits in ((False, True) if has_ring_credits(fn) else (False,)):
+        out(
+          "DEFINE_ncclDevFunc({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {credits})\n"
+          .format(sym=sym + ("_Credits" if credits else ""), coll=coll, redop_cxx=redop_to_cxx[redop],
+                  ty_cxx=ty_to_cxx[ty], algo=(algo or "RING"), proto=(proto or "SIMPLE"),
+                  credits="true" if credits else "false")
+        )
       if (cudart, arch) != (0, 0):
         out("#endif\n")

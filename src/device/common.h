@@ -265,14 +265,14 @@ __device__ __forceinline__ unsigned long long int globaltimer() {
   return timer;
 }
 
-template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto>
+template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto, bool RingCredits = false>
 struct RunWorkColl {
   __device__ void run(int tid, int tn, struct ncclDevWorkColl* work) {
     // Put NOT IMPLEMENTED behavior here.
   }
 };
 
-template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto>
+template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto, bool RingCredits = false>
 struct RunWorkBatch;
 
 // Specialized for P2p in sendrecv.h
@@ -299,7 +299,7 @@ __device__ __forceinline__ bool profilerEnabled(int workItemIdx) {
 }
 
 // Specialized here for non-P2p (Coll and CollReg)
-template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto>
+template <ncclFunc_t Fn, typename T, typename RedOp, int Algo, int Proto, bool RingCredits>
 struct RunWorkBatch {
   // This __forceinline__ is necessary. The compiler was inserting a function call
   // here from the LL ncclKernel.
@@ -330,7 +330,7 @@ struct RunWorkBatch {
       // Coverity reports a possible thread divergence due to not all threads participating in the collective.
       // However, the code ensures that the participation is on a per-warp basis.
       // coverity[device_thread_diverged:FALSE]
-      if (tid < subtn) RunWorkColl<Fn, T, RedOp, Algo, Proto>().run(tid, subtn, work);
+      if (tid < subtn) RunWorkColl<Fn, T, RedOp, Algo, Proto, RingCredits>().run(tid, subtn, work);
     }
   }
 };
@@ -416,7 +416,7 @@ __device__ __forceinline__ void profiler(int action) {
   }
 }
 
-template <int SpecializedFnId, typename SpecializedRunWorkBatch>
+template <int SpecializedFnId, typename SpecializedRunWorkBatch, bool SpecializedRingSimple = false>
 __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* args) {
   int tid = threadIdx.x;
   int tn = blockDim.x;
@@ -478,12 +478,17 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
   }
   __syncthreads(); // publish ncclShmem
 
+  // Uniform for every work batch on this channel. Only Ring SIMPLE has
+  // distinct entries. Keep ordinary function IDs and the host ABI unchanged.
+  const bool credits =
+    ncclShmem.comm.p2pSimpleGrant || ncclShmem.channel.ringRecvSlice || ncclShmem.channel.ringSendSlice;
   while (ncclShmem.aborted == 0) {
     profiler(START);
-    if (0 <= SpecializedFnId && ncclShmem.funcId == (unsigned)SpecializedFnId) {
+    if (0 <= SpecializedFnId && ncclShmem.funcId == (unsigned)SpecializedFnId &&
+        !(SpecializedRingSimple && credits)) {
       SpecializedRunWorkBatch().run();
     } else {
-      ncclDevFuncTable[ncclShmem.funcId]();
+      ncclDevFuncTable[2 * ncclShmem.funcId + int(credits)]();
     }
 
     if (ncclShmem.nextBatchIx == -1) break;
@@ -504,17 +509,17 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
 __global__ void ncclDevKernel_Generic(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K);
 __device__ void ncclDevFunc_Nop();
 
-#define DEFINE_ncclDevKernel(suffix, coll, redop, ty, algo, proto, specializedFnId) \
+#define DEFINE_ncclDevKernel(suffix, coll, redop, ty, algo, proto, specializedFnId, hasCredits) \
   __global__ void ncclDevKernel_##suffix(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K) { \
-    ncclKernelMain<specializedFnId, RunWorkBatch<coll, ty, redop<ty>, algo, proto>>(&args4K.args); \
+    ncclKernelMain<specializedFnId, RunWorkBatch<coll, ty, redop<ty>, algo, proto>, hasCredits>(&args4K.args); \
   }
 
-#define DEFINE_ncclDevKernel_nop(suffix, coll, redop, ty, algo, proto, specializedFnId) \
+#define DEFINE_ncclDevKernel_nop(suffix, coll, redop, ty, algo, proto, specializedFnId, hasCredits) \
   __global__ void ncclDevKernel_##suffix(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K) {}
 
-#define DEFINE_ncclDevFunc(suffix, coll, redop, ty, algo, proto) \
+#define DEFINE_ncclDevFunc(suffix, coll, redop, ty, algo, proto, credits) \
   __device__ void ncclDevFunc_##suffix() { \
-    RunWorkBatch<coll, ty, redop<ty>, algo, proto>().run(); \
+    RunWorkBatch<coll, ty, redop<ty>, algo, proto, credits>().run(); \
   }
 
 #endif

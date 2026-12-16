@@ -66,7 +66,23 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
   for (int f = 0; f < NCCL_NUM_FUNCTIONS; f++) enabled |= comm->tuningContext.enabled[tuning][f] != 0;
   if (!enabled || !bytes || !pool) return ncclSuccess;
 
-  unsigned demand = 0;
+  // Control experiment: partition only the receiver's physical pages by
+  // source. Offers, imports, device code and credit handling stay identical.
+  const bool disjoint = ncclParamP2pSimpleAliasDisjoint() == 1;
+  struct Layout {
+    int source; // -1 shares capacity across all physical sources.
+    unsigned demand, index;
+    size_t page;
+  } layouts[MAXCHANNELS] = {};
+  unsigned nlayouts = 0;
+  // Each distinct layout has at least one of the Ring's incoming channels.
+  auto layoutFor = [&](int i) -> Layout& {
+    const int source = disjoint ? comm->peerIds[comm->localRankToRank[i]] : -1;
+    for (unsigned j = 0; j < nlayouts; ++j)
+      if (layouts[j].source == source) return layouts[j];
+    layouts[nlayouts].source = source;
+    return layouts[nlayouts++];
+  };
   for (int i = 0; i < comm->localRanks; ++i) {
     auto& peer = setup.peers[i];
     if (!peer.recv) continue;
@@ -83,34 +99,43 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
       // An existing ordinary FIFO is already paid for. Never repurpose it.
       if (conn->connected && !ncclP2pMissingSimple(conn)) continue;
       peer.candidates |= 1ULL << c;
-      ++demand;
+    }
+    if (peer.candidates) layoutFor(i).demand += __builtin_popcountll(peer.candidates);
+  }
+
+  for (unsigned j = 0; j < nlayouts; ++j) {
+    const int source = layouts[j].source;
+    const unsigned demand = layouts[j].demand;
+    unsigned resident = 0;
+    for (const auto& p : pool->pages)
+      if (p.storage->slice == bytes && p.storage->physicalPeer == source)
+        resident += p.descriptor.size / bytes;
+    if (demand > resident) {
+      static std::atomic<uint64_t> nextId{1};
+      ncclP2pAliasPool::Page p = {};
+      const unsigned extra = demand - resident;
+      if (allocateSimplePage(comm, -1, bytes, extra, 1, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
+        INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
+        return ncclSuccess;
+      }
+      p.id = nextId.fetch_add(1, std::memory_order_relaxed);
+      p.storage->slice = bytes;
+      p.storage->physicalPeer = source;
+      pool->pages.push_back(p);
+      INFO(NCCL_ALLOC, "P2P_ALIAS allocate page=%llu slices=%u bytes=%zu", (unsigned long long)p.id, extra, p.descriptor.size);
     }
   }
 
-  unsigned resident = 0;
-  for (const auto& p : pool->pages)
-    if (p.storage->slice == bytes) resident += p.descriptor.size / bytes;
-  if (demand > resident) {
-    static std::atomic<uint64_t> nextId{1};
-    ncclP2pAliasPool::Page p = {};
-    const unsigned extra = demand - resident;
-    if (allocateSimplePage(comm, -1, bytes, extra, 1, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
-      INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
-      return ncclSuccess;
-    }
-    p.id = nextId.fetch_add(1, std::memory_order_relaxed);
-    p.storage->slice = bytes;
-    pool->pages.push_back(p);
-    INFO(NCCL_ALLOC, "P2P_ALIAS allocate page=%llu slices=%u bytes=%zu", (unsigned long long)p.id, extra, p.descriptor.size);
-  }
-
-  size_t page = 0;
-  unsigned index = 0;
   for (int i = 0; i < comm->localRanks; i++) {
     uint64_t mask = setup.peers[i].candidates;
+    if (!mask) continue;
+    auto& layout = layoutFor(i);
+    auto& page = layout.page;
+    auto& index = layout.index;
     while (mask) {
       while (page < pool->pages.size() &&
-             (pool->pages[page].storage->slice != bytes || index == pool->pages[page].descriptor.size / bytes)) {
+             (pool->pages[page].storage->slice != bytes || pool->pages[page].storage->physicalPeer != layout.source ||
+              index == pool->pages[page].descriptor.size / bytes)) {
         ++page;
         index = 0;
       }

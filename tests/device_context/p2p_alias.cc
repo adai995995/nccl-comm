@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Build like p2p_protocol.cc. One process per GPU on one host, fresh shared DIR.
-// p2p_alias DIR RANK NRANKS [MiB=8] [ROUNDS=16] [--reverse] [--bench|--graph|--streams]
+// p2p_alias DIR RANK NRANKS [MiB=8] [ROUNDS=16] [--reverse] [--paired] [--bench|--graph|--streams]
 // Use NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_P2P_READ_ENABLE=0 NCCL_NVLS_ENABLE=0.
 // Set NCCL_P2P_SIMPLE_ALIAS=1 on every rank. Verify actual FIFO and alias hits
 // from the matching trace build separately. Correct output alone permits fallback.
@@ -22,7 +22,7 @@ using Clock = std::chrono::steady_clock;
 static std::string dir;
 static int rank = -1, nranks;
 static cudaStream_t stream, secondStream;
-static bool replay;
+static bool replay, paired;
 
 [[noreturn]] static void fail(const std::string& what, int line) {
   fprintf(stderr, "FAIL rank=%d line=%d %s\n", rank, line, what.c_str());
@@ -125,6 +125,12 @@ static int value(size_t i, int round) {
   return int(i % 251) + 1 + round;
 }
 
+// Swap the middle two operations in every complete ABAB block. Leave
+// an odd trailing round as AB, including the initial warmup burst.
+static int schedule(int i, int rounds) {
+  return paired && i / 4 < rounds / 2 ? (i & ~3) + (i & 1) * 2 + (i & 2) / 2 : i;
+}
+
 // Keep each result until the whole burst finishes. No host waits, events
 // or input preparation between the two launches or successive rounds.
 static void burst(Group* groups, std::vector<float>& host, int first, int rounds) {
@@ -145,12 +151,11 @@ static void burst(Group* groups, std::vector<float>& host, int first, int rounds
   // exercise captured pointers or two independent application streams.
   bool capture = replay && rounds > 1;
   if (capture) CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
-  for (int r = 0; r < rounds; ++r) {
-    for (int j = 0; j < 2; ++j) {
-      Group& g = groups[j];
-      if (g.comm) CHECK(ncclAllReduce(g.send + r * count, g.recv + r * count, count, ncclFloat, ncclSum,
-                                    g.comm, j && secondStream ? secondStream : stream));
-    }
+  for (int i = 0; i < 2 * rounds; ++i) {
+    int op = schedule(i, rounds), j = op % 2, r = op / 2;
+    Group& g = groups[j];
+    if (g.comm) CHECK(ncclAllReduce(g.send + r * count, g.recv + r * count, count, ncclFloat, ncclSum,
+                                  g.comm, j && secondStream ? secondStream : stream));
   }
   if (capture) {
     cudaGraph_t graph;
@@ -194,24 +199,21 @@ static void bench(Group* groups, size_t bytes) {
     for (auto& event : marks) CHECK(cudaEventCreate(&event));
   }
   barrier();
-  for (int r = -warm; r < rounds; ++r) {
-    for (int j = 0; j < 2; ++j) {
-      Group& g = groups[j];
-      if (!g.comm) continue;
-      if (!rank && r >= 0) CHECK(cudaEventRecord(marks[2 * r + j], stream));
-      CHECK(ncclAllReduce(g.send, g.recv, bytes / sizeof(float), ncclFloat, ncclSum, g.comm, stream));
-    }
+  for (int i = 0; i < 2 * (warm + rounds); ++i) {
+    Group& g = groups[schedule(i, warm + rounds) % 2];
+    if (!g.comm) continue;
+    if (!rank && i >= 2 * warm) CHECK(cudaEventRecord(marks[i - 2 * warm], stream));
+    CHECK(ncclAllReduce(g.send, g.recv, bytes / sizeof(float), ncclFloat, ncclSum, g.comm, stream));
   }
   if (!rank) CHECK(cudaEventRecord(marks[2 * rounds], stream));
   CHECK(cudaStreamSynchronize(stream));
   // Separate sustained bandwidth pass, with no events inside the loop.
   const int batches = 256;
   if (!rank) CHECK(cudaEventRecord(marks[2 * rounds + 1], stream));
-  for (int r = 0; r < batches; ++r)
-    for (int j = 0; j < 2; ++j) {
-      Group& g = groups[j];
-      if (g.comm) CHECK(ncclAllReduce(g.send, g.recv, bytes / sizeof(float), ncclFloat, ncclSum, g.comm, stream));
-    }
+  for (int i = 0; i < 2 * batches; ++i) {
+    Group& g = groups[schedule(i, batches) % 2];
+    if (g.comm) CHECK(ncclAllReduce(g.send, g.recv, bytes / sizeof(float), ncclFloat, ncclSum, g.comm, stream));
+  }
   if (!rank) CHECK(cudaEventRecord(marks.back(), stream));
   CHECK(cudaStreamSynchronize(stream));
   if (!rank) {
@@ -239,9 +241,11 @@ int main(int argc, char** argv) {
   bool streams = argc > 1 && std::string(argv[argc - 1]) == "--streams";
   bool timing = argc > 1 && std::string(argv[argc - 1]) == "--bench";
   if (timing || replay || streams) --argc;
+  paired = argc > 1 && std::string(argv[argc - 1]) == "--paired";
+  if (paired) --argc;
   bool reverse = argc > 1 && std::string(argv[argc - 1]) == "--reverse";
   if (reverse) --argc;
-  if (argc < 4 || argc > 6) fail("usage: p2p_alias DIR RANK NRANKS [MiB] [ROUNDS] [--reverse] [--bench|--graph|--streams]", __LINE__);
+  if (argc < 4 || argc > 6) fail("usage: p2p_alias DIR RANK NRANKS [MiB] [ROUNDS] [--reverse] [--paired] [--bench|--graph|--streams]", __LINE__);
   dir = argv[1];
   rank = number(argv[2]);
   nranks = number(argv[3]);

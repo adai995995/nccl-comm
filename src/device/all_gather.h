@@ -88,13 +88,13 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 }
 } // namespace
 
-template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
+template <typename T, typename RedOp, bool RingCredits>
+struct RunWorkColl<ncclFuncAllGather, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, RingCredits> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
     bool isNetOffload = work->isOneRPN && work->netRegUsed;
-    if (isNetOffload) runRing<T, RedOp, ProtoSimple<1, 1>, true>(tid, nthreads, work);
+    if (isNetOffload) runRing<T, RedOp, RingSimple<1, 1, RingCredits>, true>(tid, nthreads, work);
     else
-      runRing<T, RedOp, ProtoSimple<ALLGATHER_CHUNKSTEPS / ALLGATHER_SLICESTEPS, ALLGATHER_SLICESTEPS>, false>(
+      runRing<T, RedOp, RingSimple<ALLGATHER_CHUNKSTEPS / ALLGATHER_SLICESTEPS, ALLGATHER_SLICESTEPS, RingCredits>, false>(
         tid, nthreads, work);
   }
 };

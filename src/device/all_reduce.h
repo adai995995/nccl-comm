@@ -227,10 +227,10 @@ __device__ __forceinline__ void runTreeSplit(int tid, int nthreads, struct ncclD
 }
 } // namespace
 
-template <typename T, typename RedOp>
-struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
+template <typename T, typename RedOp, bool RingCredits>
+struct RunWorkColl<ncclFuncAllReduce, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, RingCredits> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
-    using Proto = ProtoSimple<ALLREDUCE_CHUNKSTEPS / ALLREDUCE_SLICESTEPS, ALLREDUCE_SLICESTEPS>;
+    using Proto = RingSimple<ALLREDUCE_CHUNKSTEPS / ALLREDUCE_SLICESTEPS, ALLREDUCE_SLICESTEPS, RingCredits>;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

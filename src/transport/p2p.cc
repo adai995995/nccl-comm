@@ -167,6 +167,7 @@ static void initCeOperation();
 extern int64_t ncclParamMNNVLEnable();
 extern int64_t ncclParamP2pSimpleGrant();
 extern int64_t ncclParamP2pSimpleAlias();
+NCCL_PARAM(P2pSimpleAliasDisjoint, "P2P_SIMPLE_ALIAS_DISJOINT", 0);
 
 /* Determine if two peers can communicate through p2p */
 ncclResult_t p2pCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph, struct ncclPeerInfo* info1,
