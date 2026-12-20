@@ -7,17 +7,17 @@
 // finishPlan. Fixed slots use the table already indexed by channel, peer,
 // direction, connection index and protocol. Do not allocate a second table,
 // replay the proxy walk, or republish a pointer on a live connector.
-bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, const ncclConnector* c, const ncclProxyOp* op,
+bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, ncclConnector* c, const ncclProxyOp* op,
                             int peer, bool send, int index) {
-  bool fixed = false;
+  bool fixed = false, alias = false;
+  const bool ring = op->pattern == ncclPatternRing || op->pattern == ncclPatternRingTwice ||
+                    op->pattern == ncclPatternPipelineFrom || op->pattern == ncclPatternPipelineTo;
   if (op->protocol == NCCL_PROTO_SIMPLE && index == 0 && peer < comm->nRanks &&
       c->transportComm == (send ? &p2pTransport.send : &p2pTransport.recv)) {
     const auto& channel = comm->channels[op->channelId];
 #ifdef NCCL_P2P_CREDITS
-    if (!send && channel.ringRecvSlots && peer == channel.ring.prev && op->coll != ncclFuncAllGatherV &&
-        (op->pattern == ncclPatternRing || op->pattern == ncclPatternRingTwice ||
-         op->pattern == ncclPatternPipelineFrom || op->pattern == ncclPatternPipelineTo))
-      plan->buffers.dynamicRecv |= uint64_t(1) << op->channelId;
+    alias = !send && channel.ringRecvSlice && peer == channel.ring.prev && op->coll != ncclFuncAllGatherV && ring;
+    if (alias && channel.ringRecvSlots) plan->buffers.dynamicRecv |= uint64_t(1) << op->channelId;
 #endif
     if (!ncclP2pCheckFixedBuffer(c, comm->buffSizes[NCCL_PROTO_SIMPLE], &fixed) ||
         (fixed && (!channel.devPeersHostPtr || !channel.devPeersHostPtr[peer]))) {
@@ -26,8 +26,104 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, const ncclConn
       return false;
     }
   }
+  auto& bindings = plan->buffers.bindings;
+  if (bindings.seq) {
+    if (!bindings.last || bindings.last->used == ncclBufferBindingBlock::capacity)
+      bindings.append(ncclMemoryStackAlloc<ncclBufferBindingBlock>(&comm->memScoped));
+    auto& b = bindings.last->entries[bindings.last->used++];
+    b.connector = c;
+    b.work = op->opCount;
+    b.channel = op->channelId;
+    b.peer = peer;
+    b.send = send;
+    b.index = index;
+    b.protocol = op->protocol;
+    b.kind = ncclResourceRegistry::Unknown;
+    b.alias = alias;
+    const bool net = c->transportComm == (send ? &netTransport.send : &netTransport.recv);
+    // NET SIMPLE direct registration bypasses the transport FIFO. IPC
+    // registration alone is insufficient evidence of a bypass.
+    if (net && op->protocol == NCCL_PROTO_SIMPLE && op->reg && (index == 1 || (ring && op->ringAlgo)))
+      b.type = ncclBufferBinding::User;
+    else if (!net && c->transportComm != (send ? &p2pTransport.send : &p2pTransport.recv))
+      b.type = ncclBufferBinding::Native;
+    // Check the actual selected protocol against the published view.
+    // An untracked bank is fine. A missing staging FIFO is not.
+    if (net && index == 0 && b.type != ncclBufferBinding::User &&
+        (op->protocol >= NCCL_NUM_PROTOCOLS || !c->conn.buffs[op->protocol])) {
+      WARN("No NET FIFO for protocol %d channel %d peer %d send %d",
+           int(op->protocol), int(op->channelId), peer, int(send));
+      return false;
+    }
+  }
   plan->buffers.edge(op->channelId, send, fixed);
   return true;
+}
+
+// Called once before queue publication. Do not infer device completion
+// from host submission. NET tickets and P2P grants remain execution-time
+// decisions, including on CUDA Graph replay.
+bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
+  auto& bindings = plan->buffers.bindings;
+  comm->context->resourceRegistry.resolveBindings(bindings.local, bindings.first);
+  ncclBufferFifoCheck check = {};
+  for (auto* block = bindings.first; block; block = block->next) {
+    for (unsigned i = 0; i < block->used; ++i) {
+      auto& b = block->entries[i];
+      if (b.type == ncclBufferBinding::Candidate) {
+#ifdef NCCL_P2P_CREDITS
+        const size_t bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+        if (!b.alias || b.channel >= MAXCHANNELS || !plan->kernelArgs ||
+            !(plan->buffers.dynamicRecv & (uint64_t(1) << b.channel)) ||
+            b.bytes != bytes * comm->channels[b.channel].ringRecvSlots ||
+            !b.select(plan->kernelArgs->ringSlots[b.channel], bytes))
+          return false;
+#else
+        return false;
+#endif
+      }
+      if (b.kind == ncclResourceRegistry::NetPool || b.kind == ncclResourceRegistry::NetSendPool) {
+        if (b.send != (b.kind == ncclResourceRegistry::NetSendPool) ||
+            b.protocol != NCCL_PROTO_SIMPLE || b.bytes != size_t(comm->buffSizes[NCCL_PROTO_SIMPLE]) ||
+            !check.accept(b)) return false;
+        if (b.send) ++bindings.tx;
+        else ++bindings.rx;
+      }
+      bindings.count(b);
+    }
+  }
+  // Append-only blocks are scoped to ncclGroupEnd. Eager kernels already
+  // use published device tables. Keep the summary but drop scratch.
+  if (!plan->persistent) bindings.first = bindings.last = nullptr;
+  return true;
+}
+
+// Promote graph plans only once a destructor owns them. A failed capture
+// before that point leaves no persistent allocations or outstanding leases.
+void ncclBufferPlanPersist(ncclComm* comm, ncclKernelPlan* plan) {
+  auto& bindings = plan->buffers.bindings;
+  auto* source = bindings.first;
+  bindings.first = bindings.last = nullptr;
+  bindings.retained = true;
+  for (; source; source = source->next) {
+    auto* copy = ncclMemoryPoolAlloc<ncclBufferBindingBlock>(&comm->memPool_ncclBufferBindings, &comm->memPermanent);
+    *copy = *source;
+    copy->next = nullptr;
+    for (unsigned i = 0; i < copy->used; ++i) copy->entries[i].sameWork = nullptr;
+    bindings.append(copy);
+  }
+}
+
+void ncclBufferPlanRelease(ncclComm* comm, ncclKernelPlan* plan) {
+  auto& bindings = plan->buffers.bindings;
+  if (!bindings.retained) return;
+  bindings.retained = false;
+  while (bindings.first) {
+    auto* b = bindings.first;
+    bindings.first = b->next;
+    ncclMemoryPoolFree(&comm->memPool_ncclBufferBindings, b);
+  }
+  bindings.last = nullptr;
 }
 
 void ncclBufferPlanReport(const ncclComm* comm, const ncclKernelPlan* plan) {
@@ -35,6 +131,14 @@ void ncclBufferPlanReport(const ncclComm* comm, const ncclKernelPlan* plan) {
   const char* route = b.route == ncclBufferRma ? "rma" : b.route == ncclBufferCe ? "ce" :
     b.route == ncclBufferGinRail ? "gin-rail" : b.route == ncclBufferGinDirect ? "gin-direct" :
     b.route == ncclBufferGenk ? "genk" : b.route == ncclBufferSymmetric ? "symmetric" : "connectors";
+  const auto& ids = b.bindings;
+  if (ids.seq) {
+    INFO(NCCL_ALLOC, "DEVICE_PLAN local=%llu resource=%llu seq=%llu graph=%d route=%s edges=%u "
+         "ranges=%u candidates=%u user=%u unknown=%u native=%u tx=%u rx=%u work=%u nvls=%u collnet=%u p2p=%u",
+         (unsigned long long)ids.local, (unsigned long long)ids.resource, (unsigned long long)ids.seq,
+         int(plan->persistent), route, b.edges, ids.ranges, ids.candidates, ids.user, ids.unknown,
+         ids.native, ids.tx, ids.rx, ids.work, ids.nvls, ids.collnet, ids.p2p);
+  }
   INFO(NCCL_ALLOC, "BufferPlan rank=%d graph=%d route=%s channels=%llx edges=%u fixed=%u reg=%x protocols=%x "
        "recv=%llx send=%llx native=%llx registered=%llx",
        comm->rank, int(plan->persistent), route, (unsigned long long)plan->channelMask,

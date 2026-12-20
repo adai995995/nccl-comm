@@ -3,6 +3,7 @@
 #define NCCL_FABRIC_BUFFER_PLAN_H_
 
 #include <stdint.h>
+#include "plan_bindings.h"
 
 struct ncclComm;
 struct ncclKernelComm;
@@ -26,6 +27,7 @@ struct ncclBufferPlan {
   uint32_t edges, fixed;
   uint8_t protocols, registration;
   ncclBufferRoute route;
+  ncclBufferBindings bindings;
 
 #ifdef NCCL_P2P_CREDITS
   // A Ring channel has at most one incoming recv[0]. Works within its
@@ -35,20 +37,26 @@ struct ncclBufferPlan {
   // Compact the active channels separately on each negotiated page.
   // All channels on one page use the SAME phase, never per-edge steps.
   template <typename Channel, unsigned N>
-  void placeRing(const Channel* channels, unsigned phase, uint8_t (&slots)[N]) const {
+  bool placeRing(const Channel* channels, unsigned phase, uint8_t (&slots)[N]) const {
     uint64_t mask = dynamicRecv;
     while (mask) {
-      const int first = __builtin_ctzll(mask);
+      const unsigned first = __builtin_ctzll(mask);
+      if (first >= N) return false;
       const auto& page = channels[first];
+      if (!page.ringRecvSlots || page.ringRecvSlots > 64) return false;
+      unsigned used = 0;
       unsigned next = phase % page.ringRecvSlots;
       for (uint64_t rest = mask; rest; rest &= rest - 1) {
-        int c = __builtin_ctzll(rest);
+        unsigned c = __builtin_ctzll(rest);
+        if (c >= N) return false;
         if (channels[c].ringRecvPage != page.ringRecvPage) continue;
+        if (channels[c].ringRecvSlots != page.ringRecvSlots || ++used > page.ringRecvSlots) return false;
         slots[c] = next;
         if (++next == page.ringRecvSlots) next = 0;
         mask &= ~(uint64_t(1) << c);
       }
     }
+    return true;
   }
 #endif
 
@@ -74,8 +82,11 @@ struct ncclBufferPlan {
   }
 };
 
-bool ncclBufferPlanBindEdge(ncclComm*, ncclKernelPlan*, const ncclConnector*, const ncclProxyOp*,
+bool ncclBufferPlanBindEdge(ncclComm*, ncclKernelPlan*, ncclConnector*, const ncclProxyOp*,
                             int peer, bool send, int index);
+bool ncclBufferPlanResolve(ncclComm*, ncclKernelPlan*);
+void ncclBufferPlanPersist(ncclComm*, ncclKernelPlan*);
+void ncclBufferPlanRelease(ncclComm*, ncclKernelPlan*);
 void ncclBufferPlanReport(const ncclComm*, const ncclKernelPlan*);
 
 #ifdef NCCL_BUFFER_PLAN_TRACE

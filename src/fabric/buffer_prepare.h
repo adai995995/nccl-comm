@@ -10,7 +10,7 @@
 // Cold path only. The Fabric setup owner / proxy service serializes candidates
 // in its own address and ordering domain. Only disjoint, compatible ranges
 // may be offered. A resident page is not by itself a candidate.
-enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareAlias, ncclPrepareNet, ncclPrepareKinds };
+enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareAlias, ncclPrepareNet, ncclPrepareNetSend, ncclPrepareKinds };
 
 struct ncclBufferDemand {
   ncclPrepareKind kind;
@@ -111,7 +111,8 @@ inline void ncclPreparedPage::publish() {
     published = true;
   }
   if (owner->resources) {
-    auto scope = kind == ncclPrepareNet ? ncclResourceRegistry::NetPool :
+    auto scope = kind == ncclPrepareNetSend ? ncclResourceRegistry::NetSendPool :
+                 kind == ncclPrepareNet ? ncclResourceRegistry::NetPool :
                  kind == ncclPrepareAlias ? ncclResourceRegistry::Alias : ncclResourceRegistry::P2p;
     owner->resources->addPage(id, scope, bytes);
   }

@@ -72,6 +72,7 @@ NCCL_PARAM(GroupCudaStream, "GROUP_CUDA_STREAM", NCCL_GROUP_CUDA_STREAM);
 
 NCCL_PARAM(CheckPointers, "CHECK_POINTERS", 0);
 NCCL_PARAM(CommBlocking, "COMM_BLOCKING", NCCL_CONFIG_UNDEF_INT);
+NCCL_PARAM(DevicePool, "DEVICE_POOL", 0);
 NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
 NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
 NCCL_PARAM(P2pSimplePool, "P2P_SIMPLE_POOL", 0);
@@ -630,6 +631,7 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   memset(comm->collNetSupportMatrix, 0, sizeof(comm->collNetSupportMatrix));
 
   ncclMemoryPoolConstruct(&comm->memPool_ncclKernelPlan);
+  ncclMemoryPoolConstruct(&comm->memPool_ncclBufferBindings);
   ncclMemoryPoolConstruct(&comm->memPool_ncclProxyOp);
   ncclMemoryPoolConstruct(&comm->memPool_ncclRawTask);
 
@@ -977,16 +979,20 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
   ncclDeviceFabricOffer(comm, info);
+  const bool devicePool = ncclParamDevicePool() == 1 && ncclParamRuntimeConnect() && ncclCuMemEnable() &&
+                          comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1;
+  info->devicePoolMask = 0;
+  if (devicePool) NCCLCHECK(ncclDevicePoolProtocols(&info->devicePoolMask));
 #ifdef NCCL_P2P_CREDITS
-  info->p2pSimpleAlias = ncclParamP2pSimpleAlias() == 1 && ncclParamRuntimeConnect() &&
-                         comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1;
-  info->p2pSimpleDynamic = info->p2pSimpleAlias && ncclParamP2pSimpleDynamic() == 1;
+  info->p2pSimpleAlias = devicePool || (ncclParamP2pSimpleAlias() == 1 && ncclParamRuntimeConnect() &&
+                         comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1);
+  info->p2pSimpleDynamic = info->p2pSimpleAlias && (devicePool || ncclParamP2pSimpleDynamic() == 1);
   info->p2pSimplePool = info->p2pSimpleAlias || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
   info->p2pSimpleGrant = info->p2pSimpleAlias || (info->p2pSimplePool && ncclParamP2pSimpleGrant() == 1);
 #else
   // Keep the bootstrap peer record identical across builds.
   info->p2pSimpleDynamic = info->p2pSimpleAlias = info->p2pSimpleGrant = false;
-  info->p2pSimplePool = ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect();
+  info->p2pSimplePool = devicePool || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
 #endif
   info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
   info->cuMemSupport = ncclCuMemEnable();

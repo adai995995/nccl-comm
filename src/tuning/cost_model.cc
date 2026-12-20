@@ -120,6 +120,22 @@ fail:
   goto exit;
 }
 
+// Use the same grammar as tuning. Never infer a lifetime capability from
+// the first operation. Keep SIMPLE available for native fallback paths.
+ncclResult_t ncclDevicePoolProtocols(uint8_t* mask) {
+  int allowed[NCCL_NUM_FUNCTIONS * NCCL_NUM_PROTOCOLS];
+  int forced[NCCL_NUM_FUNCTIONS] = {};
+  std::fill_n(allowed, NCCL_NUM_FUNCTIONS * NCCL_NUM_PROTOCOLS, 1);
+  const char* str = ncclGetEnv("NCCL_PROTO");
+  if (str)
+    NCCLCHECK(parseList(str, ncclFuncStr, NCCL_NUM_FUNCTIONS, ncclProtoStr, NCCL_NUM_PROTOCOLS, allowed, forced));
+  *mask = 1u << NCCL_PROTO_SIMPLE;
+  for (int f = 0; f < NCCL_NUM_FUNCTIONS; ++f)
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p)
+      if (allowed[f * NCCL_NUM_PROTOCOLS + p]) *mask |= 1u << p;
+  return ncclSuccess;
+}
+
 NCCL_PARAM(Ll128C2c, "LL128_C2C", 1);
 
 static int isLL128Enabled(int minCompCap, int maxCompCap, int interType, int intraType, int nRanks, int func, int algo,

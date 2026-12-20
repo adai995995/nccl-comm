@@ -1337,7 +1337,7 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
     // An early sender must see zero until the first receive grant. Clear
     // all slots once, before the proxy publishes this new page to either
     // endpoint. Never touch counters in a page that already has users.
-    if (res == ncclSuccess && (ncclParamP2pSimpleGrant() == 1 || ncclParamP2pSimpleAlias() == 1))
+    if (res == ncclSuccess && (ncclParamDevicePool() == 1 || ncclParamP2pSimpleGrant() == 1 || ncclParamP2pSimpleAlias() == 1))
       res = clearHeaderPage(buf);
 #endif
     if (res != ncclSuccess) {

@@ -4,6 +4,7 @@
 
 #include "buffer_lease.h"
 
+// Each NET FIFO has a separate queue, including separate send and receive queues.
 // Owned by one proxy progress thread. Enqueue when accepting the work,
 // including work still behind nextPeer. Active-list order is NOT issue order.
 struct ncclNetRecvQueue;
@@ -46,7 +47,8 @@ struct ncclNetRecvQueue {
     return true;
   }
 
-  // Called only after GPU acknowledgement and the final irecvConsumed.
+  // RX waits for the GPU acknowledgement and the final irecvConsumed.
+  // TX waits for the final send completion before returning its credits.
   bool complete(ncclNetRecvWaiter* w) {
     if (!cancelPost(w)) return false;
     remove(w);

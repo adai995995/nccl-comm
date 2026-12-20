@@ -12,6 +12,8 @@
 #include "timer.h"
 #include "transport.h"
 #include "fabric/ownership.h"
+#include <mutex>
+#include <vector>
 
 struct ncclTransport* ncclTransports[NTRANSPORTS] = {
   &p2pTransport,
@@ -155,18 +157,32 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
   gettimeofday(&timeStart, NULL);
   timeLast = timeStart; // struct copy
   bool timeReported = false;
-  cudaStream_t hostStream, deviceStream;
+  cudaStream_t hostStream = nullptr, deviceStream = nullptr;
+  // Different domains in one group can run setup jobs on different host
+  // threads. Keep the network exchanges parallel. Only publish the new
+  // device pointers together, after the exchanges have completed. Never
+  // hold the stream mutex across bootstrap or proxy progress.
+  const bool batch = connIndex == 1 && comm->sharedRes->dynamicPeers;
+  struct PendingCopy { ncclConnInfo* dst; const ncclConnInfo* src; };
+  std::vector<PendingCopy> pending;
+  std::unique_lock<std::mutex> lock(comm->sharedRes->setupPublishMutex, std::defer_lock);
+  auto publish = [&](ncclConnInfo* dst, const ncclConnInfo* src) -> ncclResult_t {
+    if (batch) pending.push_back({dst, src});
+    else CUDACHECK(cudaMemcpyAsync(dst, src, sizeof(*src), cudaMemcpyHostToDevice, hostStream));
+    return ncclSuccess;
+  };
+  auto acquire = [&]() -> ncclResult_t {
+    auto graphNone = ncclCudaGraphNone(comm->config.graphUsageMode);
+    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->sharedRes->hostStream, false, &hostStream));
+    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->sharedRes->deviceStream, false, &deviceStream));
+    return ncclSuccess;
+  };
 
   NCCLCHECK(ncclCalloc(&data, maxPeers));
   NCCLCHECKGOTO(ncclCalloc(&recvData, maxPeers), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&sendData, maxPeers), ret, fail);
 
-  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
-                                        /*concurrent=*/false, &hostStream),
-                ret, fail);
-  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
-                                        /*concurrent=*/false, &deviceStream),
-                ret, fail);
+  if (!batch) NCCLCHECKGOTO(acquire(), ret, fail);
   // First time initialization
   for (int i = 1; i < comm->nRanks; i++) {
     int bootstrapTag = (i << 8) + (graph ? graph->id + 1 : 0);
@@ -273,10 +289,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 if (ret == ncclSuccess) {
                   conn->connected = 1;
                   /* comm->channels[c].devPeers[sendPeer]->send[connIndex] is a device memory access. */
-                  CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[sendPeer]->send[connIndex],
-                                                &conn->conn, sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice,
-                                                hostStream),
-                                ret, fail);
+                  NCCLCHECKGOTO(publish(&comm->channels[c].devPeersHostPtr[sendPeer]->send[connIndex],
+                                        &conn->conn), ret, fail);
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
@@ -299,10 +313,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 if (ret == ncclSuccess) {
                   conn->connected = 1;
                   /* comm->channels[c].devPeers[recvPeer]->recv[connIndex] is a device memory access. */
-                  CUDACHECKGOTO(cudaMemcpyAsync(&comm->channels[c].devPeersHostPtr[recvPeer]->recv[connIndex],
-                                                &conn->conn, sizeof(struct ncclConnInfo), cudaMemcpyHostToDevice,
-                                                hostStream),
-                                ret, fail);
+                  NCCLCHECKGOTO(publish(&comm->channels[c].devPeersHostPtr[recvPeer]->recv[connIndex],
+                                        &conn->conn), ret, fail);
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
@@ -388,6 +400,15 @@ exit:
   free(sendData);
   free(recvData);
 
+  if (batch) {
+    if (ret != ncclSuccess || pending.empty()) return ret;
+    lock.lock();
+    NCCLCHECK(acquire());
+    for (const auto& copy : pending)
+      CUDACHECK(cudaMemcpyAsync(copy.dst, copy.src, sizeof(*copy.src), cudaMemcpyHostToDevice, hostStream));
+  } else if (!hostStream || !deviceStream) {
+    return ret;
+  }
   NCCLCHECK(ncclStreamWaitStream(deviceStream, hostStream, comm->sharedRes->scratchEvent));
   NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
                                     /*concurrent=*/false));

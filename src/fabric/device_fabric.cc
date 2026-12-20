@@ -6,6 +6,7 @@
  *************************************************************************/
 
 #include "fabric/device_fabric.h"
+#include "fabric/device_pool.h"
 #include "fabric/ownership.h"
 #include "fabric/channel_slab.h"
 #include "bootstrap.h"
@@ -143,7 +144,14 @@ struct FabricPeerPage {
   ncclDevChannelPeer* device = nullptr;
 };
 
+bool ncclDevicePoolOrdered(ncclComm* comm, int channel, int peer, bool /*send*/) {
+  return comm->devicePoolMask && comm->runtimeConn && comm->sharedRes->dynamicPeers && comm->intraRanks == 1 &&
+         !comm->MNNVL && channel >= 0 && channel < MAXCHANNELS && peer >= 0 && peer < comm->nRanks &&
+         comm->peerInfo[peer].rawHostHash != comm->peerInfo[comm->rank].rawHostHash;
+}
+
 struct ncclFabricPeerPages {
+  ncclDevicePoolViews views;
   std::mutex mutex;
   std::vector<FabricPeerPage> channels[MAXCHANNELS];
 };
@@ -160,6 +168,7 @@ static ncclResult_t mapPhysicalPeers(ncclComm* comm) {
   if (!registry) NEW_NOTHROW(registry, ncclFabricRegistry);
   if (!comm->sharedRes->peerPages) NEW_NOTHROW(comm->sharedRes->peerPages, ncclFabricPeerPages);
   NCCLCHECK(ncclFabricInitLedger(comm));
+  comm->devicePoolMask = ncclDevicePoolUnion(comm->peerInfo, comm->nRanks);
   int before = registry->nextId;
   for (int r = 0; r < comm->nRanks; r++) {
     const auto& pi = comm->peerInfo[r];
@@ -181,7 +190,12 @@ ncclResult_t ncclFabricChannelPeers(ncclComm* comm, int c, ncclChannelPeer** hos
   std::lock_guard<std::mutex> lock(pages->mutex);
   auto& directory = pages->channels[c];
   for (int r = 0; r < comm->nRanks; ++r) {
-    int id = comm->peerIds[r], index = id / kPeerPageSize;
+    int id = comm->peerIds[r];
+    if (ncclParamDevicePool() == 1) {
+      const bool remote = comm->peerInfo[r].rawHostHash != comm->peerInfo[comm->rank].rawHostHash;
+      id = pages->views.get(id, comm->rank, r, remote ? comm->devicePoolMask : 0);
+    }
+    const int index = id / kPeerPageSize;
     if (static_cast<size_t>(index) >= directory.size()) directory.resize(index + 1);
     auto& page = directory[index];
     if (!page.host) {
@@ -895,6 +909,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   ncclDeviceFabricReleaseBound(comm);
   free(comm->peerIds);
   comm->peerIds = nullptr;
+  comm->devicePoolMask = 0;
   comm->fabricBound = false;
   comm->rebuildRequested = false;
   comm->shareResources = false;

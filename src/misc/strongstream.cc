@@ -59,7 +59,8 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   cxt->bufferPreparation.resources = &cxt->resourceRegistry;
   cxt->bufferPreparation.trace = [](const char* event, const ncclPreparedPage& p,
                                     const ncclBufferDemand* d, unsigned grow) {
-    const char* kind = p.kind == ncclPrepareNet ? "net" : p.kind == ncclPrepareAlias ? "alias" : "p2p";
+    const char* kind = p.kind == ncclPrepareNetSend ? "net_send" :
+                       p.kind == ncclPrepareNet ? "net" : p.kind == ncclPrepareAlias ? "alias" : "p2p";
     INFO(NCCL_ALLOC, "BUFFER_PREPARE context=%p id=%" PRIu64 " kind=%s event=%s bytes=%zu "
          "slice=%zu need=%u bound=%u ordered=%u growthLimit=%u grow=%u",
          (void*)p.owner, p.id, kind, event, p.bytes, d ? d->slice : 0, d ? d->count : 0, d ? d->bound : 0,

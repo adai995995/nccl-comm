@@ -525,7 +525,7 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   // memset(sub, 0, sizeof(struct ncclProxySubArgs));
   if (!subIndex) {
     args->bufferLease.record = nullptr;
-    args->recvWaiter.queue = nullptr;
+    args->fifoWaiter.queue = nullptr;
   }
   sub->connection = op->connection;
   sub->channelId = op->channelId;
@@ -590,8 +590,8 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   args->commHash = op->commHash;
   // Replay, eager, and nextPeer all pass here in submission order. Keep
   // per-connection append queues intact for independent drain and release.
-  if (op->connection->recvQueue && !op->reg && op->protocol == NCCL_PROTO_SIMPLE)
-    op->connection->recvQueue->append(&args->recvWaiter);
+  if (op->connection->fifoQueue && !op->reg && op->protocol == NCCL_PROTO_SIMPLE)
+    op->connection->fifoQueue->append(&args->fifoWaiter);
 exit:
   ncclProfilerStartProxyOpEvent(subIndex, args);
   return ncclSuccess;
@@ -958,7 +958,7 @@ static ncclResult_t removeOp(struct ncclProxyProgressState* state, struct ncclPr
   struct ncclProxyArgs* freeOp = *opPtr;
   // Normal completion has already retired the lease. On errors or abort
   // never lend storage with an unconfirmed DMA or GPU reader to another op.
-  if (freeOp->recvWaiter.queue) freeOp->recvWaiter.queue->remove(&freeOp->recvWaiter);
+  if (freeOp->fifoWaiter.queue) freeOp->fifoWaiter.queue->remove(&freeOp->fifoWaiter);
   struct ncclProxyArgs* next = freeOp->next;
   DEBUG_PROXY_PRINT("Remove %ld -> %ld -> %ld\n", OP_INDEX(*prevOpPtr), OP_INDEX(freeOp), OP_INDEX(next));
   *opPtr = next;

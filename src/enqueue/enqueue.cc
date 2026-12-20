@@ -300,6 +300,14 @@ ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan
   static_assert(NCCL_NUM_PROTOCOLS <= 8 && MAXCHANNELS <= 64, "buffer plan masks");
   const bool nvls = op->pattern == ncclPatternNvls || op->pattern == ncclPatternNvlsTree;
   plan->buffers.work(op->channelId, op->protocol, regBufType, nvls);
+  auto& bindings = plan->buffers.bindings;
+  if (bindings.seq) {
+    // Some channel-work items never visit a connector (e.g. local NVLS).
+    ++bindings.work;
+    if (nvls) ++bindings.nvls;
+    if (op->pattern == ncclPatternCollnetChain || op->pattern == ncclPatternCollnetDirect) ++bindings.collnet;
+    if (op->pattern == ncclPatternSend || op->pattern == ncclPatternRecv) ++bindings.p2p;
+  }
   bool needed = true;
   NCCLCHECK(ncclProxySaveOp(comm, op, &needed, plan));
   if (needed) {
@@ -395,12 +403,12 @@ void ncclAddWorkBatchToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan, 
   }
 }
 
-static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
+static ncclResult_t finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   ncclKernelPlanner::WipPlan::Channel* wipChannels = comm->planner.wipPlan.channels;
   size_t workBytes = plan->workBytes;
   size_t batchBytes = plan->nWorkBatches * sizeof(struct ncclDevWorkBatch);
 
-  if (plan->isSymColl) return;
+  if (plan->isSymColl) return ncclSuccess;
   plan->threadPerBlock = std::max(plan->threadPerBlock, NCCL_MIN_NTHREADS);
 
   // If we can fit everything into the kernel args we do so.
@@ -422,8 +430,11 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
       int c = __builtin_ctzll(rest);
       if (comm->channels[c].ringRecvSlots) plan->buffers.dynamicRecv |= 1ULL << c;
     }
-    if (plan->buffers.dynamicRecv)
-      plan->buffers.placeRing(comm->channels, comm->p2pLayoutCursor++, plan->kernelArgs->ringSlots);
+    if (plan->buffers.dynamicRecv &&
+        !plan->buffers.placeRing(comm->channels, comm->p2pLayoutCursor++, plan->kernelArgs->ringSlots)) {
+      WARN("Invalid or oversubscribed P2P page for active Ring channels");
+      return ncclInternalError;
+    }
   }
 #endif
 #ifdef NCCL_BUFFER_PLAN_TRACE
@@ -504,6 +515,7 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     nHeads -= opNext ? 0 : 1;
     ncclIntruQueueEnqueue(&plan->proxyOpQueue, op);
   }
+  return ncclSuccess;
 }
 
 NCCL_PARAM(GraphRegister, "GRAPH_REGISTER", 1);
@@ -1798,6 +1810,7 @@ static void CUDART_CB hostStreamPlanCallback(void* plan_) {
 static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* me) {
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
   if (plan->persistent) {
+    if (plan->buffers.bindings.retained) ncclBufferPlanRelease(comm, plan);
     comm->sharedRes->persistentRefs -= 1;
     comm->localPersistentRefs -= 1;
     if (plan->workStorageType == ncclDevWorkStorageTypePersistent) {
@@ -1950,6 +1963,12 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       plan->comm = comm;
       plan->reclaimer.fn = reclaimPlan;
       plan->persistent = persistent;
+      if (ncclParamDevicePool() == 1) {
+        auto& bindings = plan->buffers.bindings;
+        bindings.local = comm->registryEntry.row.localId;
+        bindings.resource = comm->registryEntry.row.resourceId;
+        bindings.seq = ++comm->bufferPlanSeq;
+      }
 #ifdef NCCL_BUFFER_PLAN_TRACE
       ncclBufferPlanBegin(comm, plan);
 #endif
@@ -1992,7 +2011,13 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
         }
 
         if (!plan->isSymColl) plan->buffers.table = comm->devComm;
-        finishPlan(comm, plan);
+        NCCLCHECKGOTO(finishPlan(comm, plan), result, failure);
+        if (plan->buffers.bindings.first && !ncclBufferPlanResolve(comm, plan)) {
+          WARN("Conflicting or invalid buffer plan for rank %d plan %llu",
+               comm->rank, (unsigned long long)plan->buffers.bindings.seq);
+          result = ncclInternalError;
+          goto failure;
+        }
         if (plan->workBytes != 0) {
           if (plan->kernelFn != nullptr) {
             NCCLCHECKGOTO(ncclEnsureKernelConfigured(comm->context, plan->kernelFn), result, failure);
@@ -2108,6 +2133,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       comm->localPersistentRefs += nPlans;
       NCCLCHECKGOTO(ncclCudaGraphAddDestructor(planner->capturingGraph, persistentDestructor, (void*)planHead), result,
                     failure);
+      for (auto* p = planHead; p; p = p->next) {
+        if (p->buffers.bindings.first) ncclBufferPlanPersist(comm, p);
+      }
     }
   }
 failure:

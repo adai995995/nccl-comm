@@ -98,6 +98,7 @@ struct ncclPeerInfo {
   bool p2pSimpleGrant;
   bool p2pSimpleAlias;
   bool p2pSimpleDynamic;
+  uint8_t devicePoolMask;
 };
 
 #define CONNECT_SIZE 256

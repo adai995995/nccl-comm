@@ -965,3 +965,44 @@ alive until the query completes. IDs have meaning only within it.
   outside this total. An owner row can exist before a connector is bound
   or after its last user exits. A snapshot alone cannot authorize reuse
   or release.
+
+## Integrated device buffer pool
+
+The integration is opt-in. Set `NCCL_DEVICE_POOL=1` on all ranks to
+activate plan bindings and ordered NET staging in a shared Fabric. Add
+`P2P_CREDITS=1` at build time for the optional dynamic P2P Write kernels.
+See [the two-node test](integrated/README.md) for an executable example.
+
+- Whole-protocol coverage is the default. With an explicit `NCCL_PROTO`
+  list, the union across functions and ranks plus SIMPLE is retained on
+  eligible pooled NET views. Plugins and unmatched views keep all FIFOs.
+  LL and LL128 never borrow another connection's flagged lines.
+- Only direct GDR Ring connections with ordered local execution opt into
+  the new NET queues. Each slot has separate pages per producer, channel,
+  logical neighbor and direction. Other algorithms may reuse established
+  connectors. Both endpoint positions and the negotiated protocol mask
+  distinguish incompatible views. New views preserve older graph addresses.
+- A request to send via the shared SIMPLE FIFO starts without advance
+  credit. Proxy grants credit while the request owns a ticket, then returns
+  the page after the final send completion. RX waits for GPU consumption
+  and network completion. Direct registered buffers can bypass the queue.
+  Aborted in-flight tickets block reuse until teardown.
+- A capture retains its resolved layout. A replay obtains a fresh ticket
+  at execution. Device API windows and offloaded operations keep their
+  native lifetime rules. Unknown ranges are never treated as free.
+  Physical reclamation at collective finalize remains separately opt-in
+  with `NCCL_FABRIC_RECLAIM=1`. Set it only for collectively ordered teardown.
+
+CPU checks from the repository root:
+
+```bash
+mkdir -p build/test/device_context
+for name in device_pool plan_bindings; do
+  c++ -std=c++17 -O2 -pthread -DNCCL_P2P_CREDITS \
+    -Isrc/fabric -Isrc/include -Isrc/device \
+    "tests/device_context/test_$name.cc" src/fabric/comm_registry.cc \
+    src/fabric/resource_registry.cc src/fabric/buffer_manager.cc \
+    -o "build/test/device_context/$name"
+  "build/test/device_context/$name"
+done
+```

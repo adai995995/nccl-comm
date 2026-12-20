@@ -150,6 +150,7 @@ struct ncclSharedResources {
   struct ncclFabricPeerPages* peerPages;
   struct ncclFabricLedger* fabricLedger;
   std::mutex p2pHeaderMutex;
+  std::mutex setupPublishMutex; // Cold-path publication only.
   struct ncclP2pHeaderImport* p2pHeaderImports;
   // The Fabric slot owns one reference per prepared mapping. Protected by
   // p2pHeaderMutex, never held during allocation or peer exchange.
@@ -829,6 +830,8 @@ struct ncclComm {
   struct ncclMemoryPool memPool_ncclRawTask;
   struct ncclMemoryPool memPool_ncclProxyOp;
   struct ncclMemoryPool memPool_ncclKernelPlan;
+  struct ncclMemoryPool memPool_ncclBufferBindings;
+  uint64_t bufferPlanSeq;
 
   // Next comm in this thread's active ncclGroup[Start|End](). Holds "0x1" when
   // this comm is not yet in a group.
@@ -881,6 +884,7 @@ struct ncclComm {
   int reservedSlot; // one-based pending publication
   bool fabricTicketHeld;
   bool fabricBound;
+  uint8_t devicePoolMask; // Protocol capability negotiated by all ranks, zero for native views.
   bool fabricReclaim; // Negotiated at init. All ranks participate in opt-in collective finalize.
   uint64_t fabricLastSubmit;
   bool rebuildRequested;
@@ -1096,5 +1100,8 @@ ncclResult_t ncclParseCommConfig(ncclComm_t comm, ncclConfig_t* config);
 
 // Process-wide NCCL_CTA_POLICY env override, or NCCL_CONFIG_UNDEF_INT when unset/invalid.
 int ncclGetEnvCtaPolicy();
+int64_t ncclParamDevicePool();
+ncclResult_t ncclDevicePoolProtocols(uint8_t* mask);
+bool ncclDevicePoolOrdered(struct ncclComm* comm, int channel, int peer, bool send);
 
 #endif
