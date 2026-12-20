@@ -97,6 +97,7 @@ struct ncclPeerInfo {
   bool p2pSimplePool;
   bool p2pSimpleGrant;
   bool p2pSimpleAlias;
+  bool p2pSimpleDynamic;
 };
 
 #define CONNECT_SIZE 256

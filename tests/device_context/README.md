@@ -698,6 +698,56 @@ Use `128 2 --paired --bench` to issue AABB instead of ABAB in each complete
 block of four. The total work per group is unchanged. Repeat both orders
 with and without disjoint pages to control for scheduling effects.
 
+### Dynamic Ring receive placement (Stage 4.2-C)
+
+Build with `P2P_CREDITS=1`. Enable the alias experiment above and set
+`NCCL_P2P_SIMPLE_DYNAMIC=1` on all ranks. A missing opt-in retains the
+negotiated fixed layout. The default build does not include this GPU path.
+
+* Each negotiated page contains full SIMPLE FIFOs. Its generation and
+  capacity are agreed before use. A device-local bitmap in the control slab
+  records outstanding writes and reads. Pages with dynamic leases are kept
+  apart from ordinary fixed pages.
+* BufferPlan groups live receive channels by page. A common rotation within
+  each page gives distinct indices to potentially simultaneous CTAs. Works
+  on the same Ring channel execute in order. The captured kernel arguments
+  contain placement, never permission. Replaying a graph reuses that layout.
+* The receiver claims its bit and publishes the current aligned connection
+  step, page generation and slice before releasing bounded credit. The send
+  wait role resolves the offset after acquiring the first credit. The
+  producer cannot pre-write beyond the end of the work. The receiver drops
+  the bit after observing the final tail and completing local reads. Aborted
+  work leaves its bit unavailable. An invalid ticket or conflicting lease
+  is a device invariant violation and traps. There is no wait for pool space.
+* Only ordered Ring SIMPLE P2P Write traffic uses this mechanism. Each
+  fabric slot has its own pool. Other protocols, inter-node transfers and
+  unguarded users keep their existing storage. Graphs must obey the same
+  ordering requirements as the fixed alias experiment. Returning write
+  permission does not unmap the page or return it to the CUDA allocator.
+
+Run the layout test independently of CUDA.
+
+```sh
+c++ -std=c++14 -DNCCL_P2P_CREDITS=1 -Isrc/fabric \
+  tests/device_context/test_buffer_placement.cc -o build/test_buffer_placement
+build/test_buffer_placement
+```
+
+For a trace, repeat the preceding multi-source example with a fresh run
+directory, the dynamic switch and `BUFFER_PLAN_TRACE=1`. Include repeated
+eager submissions and multiple captures to observe different layouts.
+
+```sh
+python3 tests/device_context/check_p2p_alias.py --dynamic "$RUN_DIR"/trace*
+```
+
+The dynamic check requires both cross-source reuse and movement of a live
+connection. A change between captured plans does not imply that one graph
+node changes its placement on replay. Compare runs with the same group
+membership and different storage policies without tracing for footprint
+and timing. Trace `shared_bytes` counts locations visited by multiple sources
+and does not measure allocation savings.
+
 ### SIMPLE sender credit and receiver data waits
 
 Build with both `P2P_CREDITS=1` and `BUFFER_PLAN_TRACE=1`. Use the per-rank

@@ -28,7 +28,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
                        NvlsMinPolling = 0x1000, NetDeviceUnpack = 0x2000, AnyNetDeviceUnpack = 0x4000,
                        RoleWaitPatNvls = 0x8000, RolePostPatNvls = 0x10000;
 #ifdef NCCL_P2P_CREDITS
-  static constexpr int BoundedRecv = 0x20000, SharedSlice = 0x40000;
+  static constexpr int BoundedRecv = 0x20000, SharedSlice = 0x40000, ResolveSlice = 0x80000;
 #endif
 
   const int tid, tidInBlock;
@@ -182,6 +182,19 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
               connStepCache = ld_acquire_sys_global(connStepPtr);
             if (checkAbort(flags, Aborted, spins)) break;
           }
+        }
+        // Never wait in loadSendConn: the inbound grant must be publishable
+        // even when every outgoing edge is initially out of credit. The
+        // acquire above (or the cached initial acquire) orders both fields.
+        if ((flags & ResolveSlice) && !(flags & Aborted)) {
+          const uint64_t begin = ld_relaxed_sys_global(connStepPtr + 1);
+          const uint64_t ticket = ld_relaxed_sys_global(connStepPtr + 2);
+          const unsigned slot = ticket & 255;
+          if (begin != step - NCCL_STEPS || (ticket >> 8) != ncclShmem.channel.ringSendPage ||
+              slot >= ncclShmem.channel.ringSendSlots) __trap();
+          connEltsFifo = (T*)(ncclShmem.channel.ringSendSlice +
+                              size_t(slot) * ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE]);
+          flags &= ~ResolveSlice;
         }
       } else
 #endif
@@ -620,6 +633,13 @@ private:
     step = roundUp(step, SlicePerChunk * StepPerSlice);
 #ifdef NCCL_P2P_CREDITS
     char* slice = RingCredits && ring.recv ? ncclShmem.channel.ringRecvSlice : nullptr;
+    const bool dynamic = slice && ncclShmem.channel.ringRecvSlots;
+    unsigned slot = 0;
+    if (dynamic) {
+      slot = ncclShmem.args.ringSlots[ncclShmem.channelId];
+      if (slot >= ncclShmem.channel.ringRecvSlots) __trap();
+      slice += size_t(slot) * ncclShmem.comm.buffSizes[NCCL_PROTO_SIMPLE];
+    }
     if (slice) flags |= SharedSlice;
     const bool bounded = slice || (RingCredits && ring.recv && ncclShmem.comm.p2pSimpleGrant && conn->simpleGrantOffset);
 #endif
@@ -631,6 +651,14 @@ private:
         flags |= BoundedRecv;
         connStepPtr = slice ? conn->head + 1 : (uint64_t*)((char*)conn->head + conn->simpleGrantOffset);
         connStepCache = ring.endStep(step, SlicePerChunk * StepPerSlice);
+        if (dynamic) {
+          // One owner per receiver slot. The plan already covers all CTAs:
+          // never spin holding a partial set. Reuse after abort is forbidden.
+          const unsigned long long bit = 1ULL << slot;
+          if (atomicOr(ncclShmem.channel.ringLeases, bit) & bit) __trap();
+          st_relaxed_sys_global(connStepPtr + 1, step);
+          st_relaxed_sys_global(connStepPtr + 2, (ncclShmem.channel.ringRecvPage << 8) | slot);
+        }
 #ifdef NCCL_BUFFER_PLAN_TRACE
         if (slice && ncclShmem.args.bufferPlanId) {
           aliasBegin = globaltimer();
@@ -727,6 +755,7 @@ private:
 #endif
         // Only this wait role sees the bias. The post role saves the real
         // step and publishes the real tail. step % NCCL_STEPS is unchanged.
+        if (slice && ncclShmem.channel.ringSendSlots) flags |= ResolveSlice;
         step += NCCL_STEPS;
       }
 #endif
@@ -1013,6 +1042,18 @@ public:
     // Make sure all threads are done writing back conn->step and done using
     // ncclShmem.groups[group]
     barrier();
+#ifdef NCCL_P2P_CREDITS
+    // The final grant was capped at endStep. The barrier above follows the
+    // final tail observation and all local reads. A failed operation leaves
+    // its bit quarantined until the pool is destroyed.
+    if (RingCredits && (flags & BoundedRecv) && (flags & SharedSlice) && ncclShmem.channel.ringRecvSlots &&
+        !ncclShmem.aborted && !(flags & Aborted)) {
+      if (step != connStepCache) __trap();
+      const auto bit = 1ULL << ncclShmem.args.ringSlots[ncclShmem.channelId];
+      __threadfence();
+      atomicAnd(ncclShmem.channel.ringLeases, ~bit);
+    }
+#endif
 #ifdef NCCL_BUFFER_PLAN_TRACE
 #ifdef NCCL_P2P_CREDITS
     if (RingCredits && aliasBegin && step != aliasStep) {
@@ -1020,7 +1061,9 @@ public:
       ncclBufferGpuTrace* trace = ncclShmem.comm.bufferTrace;
       unsigned pos = atomicAdd(&trace->aliasCount, 1u);
       if (pos < ncclBufferGpuTrace::capacity)
-        trace->aliasSpans[pos] = {aliasBegin, last, aliasStep, step, int(ncclShmem.channelId), int(ncclShmem.args.bufferPlanId)};
+        trace->aliasSpans[pos] = {aliasBegin, last, aliasStep, step, int(ncclShmem.channelId),
+                                  int(ncclShmem.args.bufferPlanId),
+                                  ncclShmem.channel.ringRecvSlots ? int(ncclShmem.args.ringSlots[ncclShmem.channelId]) : 0};
     }
 #endif
     // Emit one event per participating wait role, after the existing completion barrier.

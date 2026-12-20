@@ -13,6 +13,12 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, const ncclConn
   if (op->protocol == NCCL_PROTO_SIMPLE && index == 0 && peer < comm->nRanks &&
       c->transportComm == (send ? &p2pTransport.send : &p2pTransport.recv)) {
     const auto& channel = comm->channels[op->channelId];
+#ifdef NCCL_P2P_CREDITS
+    if (!send && channel.ringRecvSlots && peer == channel.ring.prev && op->coll != ncclFuncAllGatherV &&
+        (op->pattern == ncclPatternRing || op->pattern == ncclPatternRingTwice ||
+         op->pattern == ncclPatternPipelineFrom || op->pattern == ncclPatternPipelineTo))
+      plan->buffers.dynamicRecv |= uint64_t(1) << op->channelId;
+#endif
     if (!ncclP2pCheckFixedBuffer(c, comm->buffSizes[NCCL_PROTO_SIMPLE], &fixed) ||
         (fixed && (!channel.devPeersHostPtr || !channel.devPeersHostPtr[peer]))) {
       WARN("Invalid fixed SIMPLE slot for op %llu channel %d peer %d send %d",
@@ -248,7 +254,9 @@ void ncclBufferTraceDump(ncclComm* comm) {
       const auto& a = gpu->aliasSpans[i];
       const auto& c = comm->channels[a.channel];
       fprintf(out, "A,%d,%d,%d,%" PRIu64 ",%zu,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 "\n",
-              a.plan, a.channel, c.ringSource, c.ringPageId, c.ringOffset, a.begin, a.end, a.firstStep, a.endStep);
+              a.plan, a.channel, c.ringSource, c.ringRecvPage,
+              c.ringOffset + size_t(a.slot) * comm->buffSizes[NCCL_PROTO_SIMPLE],
+              a.begin, a.end, a.firstStep, a.endStep);
     }
     failed = ferror(out);
     if (fclose(out) || failed || gpu->aliasCount > gpu->capacity) WARN("Incomplete alias trace");

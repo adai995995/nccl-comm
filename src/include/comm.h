@@ -63,7 +63,9 @@ struct ncclSendMem {
       uint64_t head;
 #ifdef NCCL_P2P_CREDITS
       uint64_t simpleGrant; // Published SIMPLE writable end. A zeroed send header grants no steps.
-      char pad1[CACHE_LINE_SIZE - 2 * sizeof(uint64_t)];
+      uint64_t simpleBegin;  // Absolute, aligned start on this connector.
+      uint64_t simpleTicket; // Receiver page generation and slice. Valid after acquiring simpleGrant.
+      char pad1[CACHE_LINE_SIZE - 4 * sizeof(uint64_t)];
 #else
       char pad1[CACHE_LINE_SIZE - sizeof(uint64_t)];
 #endif
@@ -186,8 +188,12 @@ struct ncclChannel {
 #ifdef NCCL_P2P_CREDITS
   char* ringRecvSlice;
   char* ringSendSlice;
+  // Zero capacity keeps the fixed alias path. Otherwise Slice is the
+  // mapped page base. Only the receiver owns the device lease bitmap.
+  unsigned long long* ringLeases;
+  uint64_t ringRecvPage, ringSendPage;
+  uint8_t ringRecvSlots, ringSendSlots;
 #ifdef NCCL_BUFFER_PLAN_TRACE
-  uint64_t ringPageId;
   size_t ringOffset;
   int ringSource;
 #endif
@@ -666,6 +672,8 @@ struct ncclComm {
 #ifdef NCCL_P2P_CREDITS
   bool p2pRingPrivate; // A Ring user without bounded grants needs the ordinary FIFO.
   bool p2pHasAlias;
+  bool p2pDynamic;
+  unsigned p2pLayoutCursor; // Placement hint only. Never grants permission to write.
 #endif
   unsigned p2pNeedSimple;
   unsigned p2pDeferredAlgos;

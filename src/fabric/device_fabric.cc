@@ -814,6 +814,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     comm->channels[c].devPeersHostPtr = nullptr;
 #ifdef NCCL_P2P_CREDITS
     comm->channels[c].ringRecvSlice = comm->channels[c].ringSendSlice = nullptr;
+    comm->channels[c].ringLeases = nullptr;
+    comm->channels[c].ringRecvPage = comm->channels[c].ringSendPage = 0;
+    comm->channels[c].ringRecvSlots = comm->channels[c].ringSendSlots = 0;
 #endif
     comm->channels[c].collnetPeers = nullptr;
     comm->channels[c].collnetDevPeers = nullptr;
@@ -960,6 +963,8 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   comm->p2pSetupDefer = false;
 #ifdef NCCL_P2P_CREDITS
   comm->p2pHasAlias = comm->p2pRingPrivate = false;
+  comm->p2pDynamic = false;
+  comm->p2pLayoutCursor = 0;
 #endif
   memset(comm->connectSend, 0, sizeof(uint64_t) * comm->nRanks);
   memset(comm->connectRecv, 0, sizeof(uint64_t) * comm->nRanks);

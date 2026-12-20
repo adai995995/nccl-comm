@@ -459,7 +459,9 @@ static ncclResult_t p2pMap(struct ncclComm* comm, struct ncclProxyConnector* pro
 }
 
 #ifdef NCCL_P2P_CREDITS
-static_assert(offsetof(ncclSendMem, head) == 0 && offsetof(ncclSendMem, simpleGrant) == sizeof(uint64_t),
+static_assert(offsetof(ncclSendMem, head) == 0 && offsetof(ncclSendMem, simpleGrant) == sizeof(uint64_t) &&
+              offsetof(ncclSendMem, simpleBegin) == 2 * sizeof(uint64_t) &&
+              offsetof(ncclSendMem, simpleTicket) == 3 * sizeof(uint64_t),
               "P2P grant must occupy the send header padding");
 #endif
 static constexpr int headersPerPage = CUDA_IPC_MIN / sizeof(ncclSendMem);

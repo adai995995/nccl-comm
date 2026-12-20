@@ -414,6 +414,18 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
     (struct ncclDevKernelArgs*)ncclMemoryStackAlloc(&comm->memScoped, plan->kernelArgsSize, /*align=*/16);
   plan->kernelArgs->comm = plan->buffers.table;
   plan->kernelArgs->channelMask = plan->channelMask;
+#ifdef NCCL_P2P_CREDITS
+  if (comm->p2pDynamic) {
+    // The proxy walk knows the actual recv[0] edges. Include any active
+    // channels it could not classify, so a bypass cannot alias a live CTA.
+    for (uint64_t rest = plan->channelMask & ~plan->buffers.dynamicRecv; rest; rest &= rest - 1) {
+      int c = __builtin_ctzll(rest);
+      if (comm->channels[c].ringRecvSlots) plan->buffers.dynamicRecv |= 1ULL << c;
+    }
+    if (plan->buffers.dynamicRecv)
+      plan->buffers.placeRing(comm->channels, comm->p2pLayoutCursor++, plan->kernelArgs->ringSlots);
+  }
+#endif
 #ifdef NCCL_BUFFER_PLAN_TRACE
   plan->kernelArgs->bufferPlanId = plan->bufferPlanId;
 #endif

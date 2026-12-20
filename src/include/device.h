@@ -420,6 +420,11 @@ struct alignas(16) ncclDevChannel {
   // Other users of the same connector retain their own protocol buffers.
   char* ringRecvSlice;
   char* ringSendSlice;
+  // Zero capacity keeps the fixed alias path. Otherwise Slice is the
+  // mapped page base. Only the receiver owns the device lease bitmap.
+  unsigned long long* ringLeases;
+  uint64_t ringRecvPage, ringSendPage;
+  uint8_t ringRecvSlots, ringSendSlots;
 #endif
   struct ncclDevChannelPeer** peers;
   struct ncclRing ring;
@@ -493,7 +498,7 @@ struct ncclBufferFifoSteps {
 #ifdef NCCL_P2P_CREDITS
 struct ncclBufferAliasSpan {
   uint64_t begin, end, firstStep, endStep;
-  int channel, plan;
+  int channel, plan, slot;
 };
 #endif
 struct ncclBufferGpuTrace {
@@ -562,6 +567,10 @@ struct alignas(16) ncclDevKernelArgs {
 #endif
   uint32_t workMask;
   void* workBuf;
+#ifdef NCCL_P2P_CREDITS
+  // Immutable, including on graph replay. The grant itself is never captured.
+  uint8_t ringSlots[MAXCHANNELS];
+#endif
   // A channel's first batch is at `blockIdx.x`. Use `nextJump` to follow rest of list.
   // struct ncclDevWorkBatch batches[];
 };

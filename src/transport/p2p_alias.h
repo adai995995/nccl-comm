@@ -3,6 +3,8 @@
 #ifndef NCCL_TRANSPORT_P2P_ALIAS_H_
 #define NCCL_TRANSPORT_P2P_ALIAS_H_
 
+#include "fabric/channel_slab.h"
+
 // Imports and owned pages survive individual communicators. Their handles
 // must remain stable across suspend/resume of a subset of the participants.
 struct ncclP2pAliasPool {
@@ -10,6 +12,7 @@ struct ncclP2pAliasPool {
     uint64_t id;
     ncclP2pBuff descriptor;
     ncclP2pSimplePage* storage;
+    unsigned long long* leases; // One bit per full FIFO, local to the receiving GPU.
   };
   struct View {
     int peer;
@@ -49,7 +52,10 @@ static void destroyAliases(ncclComm* comm) {
     ncclCuMemFreeImported(v.storage->base, comm->memManager);
     free(v.storage);
   }
-  for (auto& p : pool->pages) releaseSimplePage(comm, p.storage);
+  for (auto& p : pool->pages) {
+    if (p.leases) (void)ncclControlSlabFreeDev(comm->context, p.leases, comm->memManager);
+    releaseSimplePage(comm, p.storage);
+  }
   delete pool;
   pool = nullptr;
 }
@@ -108,7 +114,7 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
     const unsigned demand = layouts[j].demand;
     unsigned resident = 0;
     for (const auto& p : pool->pages)
-      if (p.storage->slice == bytes && p.storage->physicalPeer == source)
+      if (bool(p.leases) == comm->p2pDynamic && p.storage->slice == bytes && p.storage->physicalPeer == source)
         resident += p.descriptor.size / bytes;
     if (demand > resident) {
       static std::atomic<uint64_t> nextId{1};
@@ -117,6 +123,14 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
       if (allocateSimplePage(comm, -1, bytes, extra, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
         INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
         return ncclSuccess;
+      }
+      // An isolated eight-byte cuMem allocation can cost an entire page.
+      // Use the same context slab and lifetime as other slot metadata.
+      if (comm->p2pDynamic &&
+          ncclControlSlabAllocDev(comm->context, (void**)&p.leases, sizeof(*p.leases), nullptr,
+                                  comm->memManager) != ncclSuccess) {
+        releaseSimplePage(comm, p.storage);
+        return ncclSuccess; // No offer was published. Keep the ordinary path.
       }
       p.id = nextId.fetch_add(1, std::memory_order_relaxed);
       p.storage->slice = bytes;
@@ -134,7 +148,8 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
     auto& index = layout.index;
     while (mask) {
       while (page < pool->pages.size() &&
-             (pool->pages[page].storage->slice != bytes || pool->pages[page].storage->physicalPeer != layout.source ||
+             (bool(pool->pages[page].leases) != comm->p2pDynamic || pool->pages[page].storage->slice != bytes ||
+              pool->pages[page].storage->physicalPeer != layout.source ||
               index == pool->pages[page].descriptor.size / bytes)) {
         ++page;
         index = 0;
@@ -157,7 +172,8 @@ static bool acceptAliases(ncclComm* comm, ncclP2pAliasPool* pool, int rank, uint
   for (unsigned j = 0; j < offer.count; j++) {
     auto& e = offer.exports[j];
     auto& d = e.descriptor;
-    if (!e.id || !d.directPtr || !d.size || d.size % bytes || d.size / bytes > MAXCHANNELS) return false;
+    if (!e.id || e.id > (UINT64_MAX >> 8) || !d.directPtr || !d.size || d.size % bytes ||
+        d.size / bytes > MAXCHANNELS) return false;
     for (const auto& v : pool->views) {
       if (v.peer == peer && v.id == e.id) {
         if (v.storage->bytes != d.size || v.storage->owner != d.directPtr) return false;
@@ -181,13 +197,20 @@ static bool acceptAliases(ncclComm* comm, ncclP2pAliasPool* pool, int rank, uint
   }
   for (uint64_t mask = offer.channels; mask; mask &= mask - 1) {
     int c = __builtin_ctzll(mask);
-    comm->channels[c].ringSendSlice = bases[offer.page[c]] + bytes * offer.slice[c];
+    auto& ch = comm->channels[c];
+    const auto& e = offer.exports[offer.page[c]];
+    ch.ringSendSlice = bases[offer.page[c]] + (comm->p2pDynamic ? 0 : bytes * offer.slice[c]);
+    ch.ringSendPage = e.id;
+    ch.ringSendSlots = comm->p2pDynamic ? e.descriptor.size / bytes : 0;
   }
   comm->p2pHasAlias = true;
   return true;
 }
 
 static ncclResult_t prepareAliases(ncclComm* comm, PoolSetup& setup) {
+  static_assert(MAXCHANNELS <= 64, "One bitmap must cover an entire page");
+  comm->p2pDynamic = true;
+  for (int r = 0; r < comm->nRanks; ++r) comm->p2pDynamic &= comm->peerInfo[r].p2pSimpleDynamic;
   // The existing strong stream orders independent launch cliques on this
   // slot. Exclude cliques with multiple in-process ranks. Other slots use
   // separate pages. No rank changes layout based on local stream readiness.
@@ -226,15 +249,25 @@ static ncclResult_t prepareAliases(ncclComm* comm, PoolSetup& setup) {
       const int c = __builtin_ctzll(mask);
       auto& ch = comm->channels[c];
       const auto& e = o.exports[o.page[c]];
-      size_t offset = size_t(comm->buffSizes[NCCL_PROTO_SIMPLE]) * o.slice[c];
+      const size_t bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+      // The setup ordinal only proves capacity. Dynamic layouts select
+      // offsets later against the union of live channels in a kernel plan.
+      const size_t offset = comm->p2pDynamic ? 0 : bytes * o.slice[c];
+      ch.ringRecvPage = e.id;
+      ch.ringRecvSlots = comm->p2pDynamic ? e.descriptor.size / bytes : 0;
+      if (comm->p2pDynamic) {
+        for (const auto& p : pool->pages)
+          if (p.id == e.id) ch.ringLeases = p.leases;
+        if (!ch.ringLeases) return ncclInternalError;
+      }
       ch.ringRecvSlice = static_cast<char*>(e.descriptor.directPtr) + offset;
 #ifdef NCCL_BUFFER_PLAN_TRACE
-      ch.ringPageId = e.id;
       ch.ringOffset = offset;
       ch.ringSource = comm->peerIds[rank];
 #endif
-      INFO(NCCL_ALLOC, "P2P_ALIAS recv comm=%llx peer=%d channel=%d page=%llu offset=%zu",
-           (unsigned long long)comm->commHash, comm->peerIds[rank], c, (unsigned long long)e.id, offset);
+      INFO(NCCL_ALLOC, "P2P_ALIAS recv comm=%llx peer=%d channel=%d page=%llu offset=%zu dynamicSlots=%u",
+           (unsigned long long)comm->commHash, comm->peerIds[rank], c, (unsigned long long)e.id, offset,
+           unsigned(ch.ringRecvSlots));
     }
     comm->p2pHasAlias = true;
   }

@@ -3,10 +3,14 @@
 """Validate one p2p_alias run with all its per-process trace directories.
 
 Run: python3 tests/device_context/check_p2p_alias.py "$RUN_DIR"/trace*
+     python3 tests/device_context/check_p2p_alias.py --dynamic "$RUN_DIR"/trace*
      python3 tests/device_context/check_p2p_alias.py --disjoint "$RUN_DIR"/trace*
      python3 tests/device_context/check_p2p_alias.py --self-test
 
-Require actual granted FIFO data from distinct senders to the same receiver. Compare times only on
+Supply one directory per rank, even for ranks with no alias spans. A run
+can span nodes. Only granted P2P Write FIFO accesses count as evidence.
+Dynamic mode requires both cross-source sharing and reuse of one Ring
+connection at a different page or offset. Compare times only on
 the receiving GPU. The observed intervals test this run and cannot establish
 memory ordering for unobserved accesses.
 """
@@ -21,7 +25,7 @@ from check_p2p_endpoints import verify as verify_endpoints
 
 
 def read_receives(directory, members):
-    layouts, receives = {}, {}
+    layouts, receives, persistent = {}, {}, set()
     for path in directory.glob("plan-*"):
         with path.open(newline="") as stream:
             rows = csv.reader(stream, strict=True)
@@ -31,6 +35,8 @@ def read_receives(directory, members):
             members[comm, rank] = directory
             layouts[comm] = rank, size
             for row in rows:
+                if row[0] == "P" and int(row[4]):
+                    persistent.add((comm, int(row[1])))
                 if row[0] != "G" or int(row[4]) or not (int(row[6]) & 1):
                     continue
                 check(len(row) == 12, path, "missing C3 credit fields")
@@ -40,11 +46,11 @@ def read_receives(directory, members):
                 # Plan IDs can repeat. The ticket encodes the start step + 1.
                 key = comm, plan, channel, ticket - 1, stop
                 check(index == 0 and peer != rank and key not in receives, path, "ambiguous Ring receive")
-                receives[key] = peer, begin, end
+                receives[key] = peer, begin, end, (comm, plan) in persistent
     return layouts, receives
 
 
-def read_spans(directory, layouts, receives, members, slices):
+def read_spans(directory, layouts, receives, members, slices, moves):
     seen, bindings, source_ids, senders = set(), {}, {}, {}
     for path in directory.glob("alias-*"):
         with path.open(newline="") as stream:
@@ -63,7 +69,7 @@ def read_spans(directory, layouts, receives, members, slices):
                       0 < begin < end < 2**64, path, "invalid source, slice or time")
                 event = receives.pop((comm, plan, channel, first, stop), None)
                 check(event is not None, path, "missing or duplicate matching FIFO receive")
-                peer, gpu_begin, gpu_end = event
+                peer, gpu_begin, gpu_end, persistent = event
                 check(begin <= gpu_begin < end, path, "FIFO access outside receiver grant interval")
                 sender = members[comm, peer]
                 # Source IDs belong to a local peer registry. Logical rank
@@ -71,24 +77,58 @@ def read_spans(directory, layouts, receives, members, slices):
                 check(senders.setdefault((page, source), sender) == sender and
                       source_ids.setdefault((page, sender), source) == source,
                       path, "inconsistent physical source")
-                binding = page, offset, source
+                # A live Ring has a fixed recv[0] peer for a given channel.
+                # Never infer a move from a different communicator: it may
+                # use a different physical slot, even with identical peers.
+                binding = source, sender
+                if moves is None:
+                    binding += (page, offset)
                 check(bindings.setdefault((comm, channel), binding) == binding, path, "changed Ring binding")
                 # Post and wait roles sample after the same final barrier.
                 # Either role can reach its timestamp first.
-                slices[directory, page, offset].append((begin, max(end, gpu_end), sender, comm, channel))
+                done = max(end, gpu_end)
+                slices[directory, page, offset].append((begin, done, sender, comm, channel))
+                if moves is not None:
+                    moves[directory, comm, source, channel].append(
+                        (first, begin, done, page, offset, persistent))
                 actual += 1
             check(actual == count, path, "truncated alias records")
     check(not receives, directory, "granted FIFO receive missing alias span")
 
 
-def verify(directories, disjoint=False):
+def check_moves(moves):
+    moved = changes = graph_spans = graph_changes = 0
+    for (directory, comm, source, channel), records in moves.items():
+        # Trace insertion order and local plan IDs are unsuitable for
+        # replay. Sort by absolute step on this connection. The endpoint
+        # checker already verified the step ranges and matching grants.
+        previous = None
+        last = 0
+        was_graph = changed = False
+        for _, begin, done, page, offset, graph in sorted(records):
+            check(begin >= last, directory, f"overlapping uses of Ring connection {comm}/{source}/{channel}")
+            graph_spans += graph
+            if previous is not None and previous != (page, offset):
+                changes += 1
+                graph_changes += graph and was_graph
+                changed = True
+            previous, last, was_graph = (page, offset), done, graph
+        moved += changed
+    check(moved, "trace", "no Ring connection changed slice")
+    return dict(moved_connections=moved, slice_changes=changes,
+                graph_alias_spans=graph_spans, graph_slice_changes=graph_changes)
+
+
+def verify(directories, disjoint=False, dynamic=False):
+    check(not (disjoint and dynamic), "trace", "choose one layout check")
     # Validates S ranges, grants and both FIFO endpoints before joining A
     # spans to receive G events. Empty slices can leave gaps in the S ranges.
     result = verify_endpoints(directories, require_fifo=True, require_grant=True)
     members, slices, sizes = {}, defaultdict(list), {}
+    moves = defaultdict(list) if dynamic else None
     plans = {d: read_receives(d, members) for d in directories}
     for d, (layouts, receives) in plans.items():
-        read_spans(d, layouts, receives, members, slices)
+        read_spans(d, layouts, receives, members, slices, moves)
     shared = shared_bytes = handoffs = 0
     origins = defaultdict(set)
     for (directory, page, offset), spans in slices.items():
@@ -116,6 +156,8 @@ def verify(directories, disjoint=False):
         check(dual, "trace", "no receiver channel with two physical sources across communicators")
     else:
         check(shared, "trace", "no slice used by two physical sources across communicators")
+    if dynamic:
+        result.update(check_moves(moves))
     result.update(dual_source_channels=dual)
     result.update(alias_spans=sum(map(len, slices.values())), observed_slices=len(slices),
                   shared_slices=shared, shared_bytes=shared_bytes, source_handoffs=handoffs)
@@ -145,25 +187,26 @@ def self_test():
         path = dirs[0] / "alias-2"
         valid = path.read_text()
 
-        def reject_disjoint(message, subset=dirs):
+        def reject(message, subset=dirs, **mode):
             try:
-                verify(subset, disjoint=True)
+                verify(subset, **mode)
             except ValueError as e:
                 check(message in str(e), "test", str(e))
             else:
-                raise ValueError(f"disjoint test accepted {message}")
+                raise ValueError(f"test accepted {message}")
 
-        reject_disjoint("shared slice")
+        reject("shared slice", disjoint=True)
+        reject("no Ring connection changed slice", dynamic=True)
         for distinct in ["2,1,4096", "2,2,0"]:
             path.write_text(valid.replace("2,1,0,200", distinct + ",200"))
             control = verify(dirs, disjoint=True)
             check(control["dual_source_channels"] == 1 and not control["shared_slices"] and
                   control["matched_steps"] == 8, "test", "missing disjoint FIFO coverage")
         path.write_text(valid.replace("2,1,0,200", "2,2,0,200").replace("249,0,8", "249,0,7"))
-        reject_disjoint("matching FIFO")
+        reject("matching FIFO", disjoint=True)
         path.unlink()
         (dirs[0] / "plan-2").rename(dirs[0] / "saved")
-        reject_disjoint("no receiver channel", dirs[:2])
+        reject("no receiver channel", dirs[:2], disjoint=True)
         (dirs[0] / "saved").rename(dirs[0] / "plan-2")
         for bad, message in [
             ("2,1,4096,200,249,0,8", "no slice"),
@@ -173,12 +216,40 @@ def self_test():
             ("2,1,0,200,249,0,7", "matching FIFO"),
         ]:
             path.write_text(valid.replace("2,1,0,200,249,0,8", bad))
-            try:
-                verify(dirs)
-            except ValueError as e:
-                check(message in str(e), "test", str(e))
-            else:
-                raise ValueError(f"test accepted {bad}")
+            reject(message)
+
+        # Two replays of the same plan. The receiver's second grant moves
+        # to a new slice. A third rank has no local P2P Write FIFO traffic.
+        path.write_text(valid)
+        for rank, directory in enumerate(dirs[:2]):
+            start = 3 if rank else 110
+            (directory / "plan-1").write_text(
+                f"M,0,1,1,0,2,0,4096,{rank},3,2\nP,1,normal,1,1,0,0\n"
+                f"G,1,0,{1-rank},{rank},0,1,{start},{start+40},1,8,8\n"
+                f"G,1,0,{1-rank},{rank},0,1,{start+200},{start+240},9,16,16\n"
+                "S,0,0,4\nS,1,8,12\n")
+        (dirs[2] / "plan-1").write_text("M,0,1,1,0,0,0,4096,2,3,0\nP,1,normal,1,1,0,0\n")
+        alias = dirs[0] / "alias-1"
+        # Reverse trace order. Movement may change either page or offset.
+        for target in ("1,4096", "2,0"):
+            alias.write_text(f"M,1,0,2,4096\nA,1,0,1,{target},300,349,8,16\nA,1,0,1,1,0,100,149,0,8\n")
+            dynamic = verify(dirs, dynamic=True)
+            check(dynamic["shared_slices"] == dynamic["source_handoffs"] == 1 and
+                  dynamic["moved_connections"] == dynamic["slice_changes"] == 1 and
+                  dynamic["graph_alias_spans"] == 2 and dynamic["graph_slice_changes"] == 1,
+                  "test", "missing dynamic handoff")
+            reject("changed Ring binding")
+        good = alias.read_text()
+        for old, new, message in [
+                ("1,2,0,300", "9,2,0,300", "changed Ring binding"),
+                ("1,2,0,300", "1,2,0,140", "overlapping uses"),
+                ("1,2,0,300", "1,1,0,220", "overlap on page"),
+                ("1,2,0,300", "1,1,0,300", "no Ring connection changed slice")]:
+            alias.write_text(good.replace(old, new))
+            reject(message, dynamic=True)
+        alias.write_text(good)
+        path.write_text(valid.replace("2,1,0,200", "2,3,0,200"))
+        reject("no slice used", dynamic=True)
     return result
 
 
@@ -186,12 +257,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="*", type=Path)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--disjoint", action="store_true",
-                        help="require distinct physical slices across sources, retaining FIFO and grant checks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--disjoint", action="store_true",
+                      help="require distinct physical slices across sources, retaining FIFO and grant checks")
+    mode.add_argument("--dynamic", action="store_true",
+                      help="also require one connection to use different physical slices across works")
     args = parser.parse_args()
     if bool(args.directories) == args.self_test:
         parser.error("supply all trace directories or use --self-test")
     try:
-        print(json.dumps(self_test() if args.self_test else verify(args.directories, args.disjoint), sort_keys=True))
+        result = self_test() if args.self_test else verify(args.directories, args.disjoint, args.dynamic)
+        print(json.dumps(result, sort_keys=True))
     except (OSError, ValueError, csv.Error) as exc:
         parser.error(str(exc))
