@@ -2557,6 +2557,7 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     /* we have to make sure all following fields in comm have been initialized. */
     proxyState->comm = comm;
     proxyState->memManager = comm->memManager; // Set shared memory manager for proxy allocations
+    proxyState->bufferPreparation = comm->context ? &comm->context->bufferPreparation : nullptr;
     proxyState->bufferManager = comm->context ? comm->context->bufferManager : nullptr;
     proxyState->tpRank = proxyState->dynamicPeers ? comm->peerIds[comm->rank] : comm->rank;
     proxyState->tpnRanks = comm->nRanks;

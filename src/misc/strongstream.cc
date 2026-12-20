@@ -56,6 +56,14 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   }
   if (kernelTime) *kernelTime = warmupTime + (clockNano() - start);
   NCCLCHECK(ncclStrongStreamConstruct(&cxt->launchOrder));
+  cxt->bufferPreparation.trace = [](const char* event, const ncclPreparedPage& p,
+                                    const ncclBufferDemand* d, unsigned grow) {
+    const char* kind = p.kind == ncclPrepareNet ? "net" : p.kind == ncclPrepareAlias ? "alias" : "p2p";
+    INFO(NCCL_ALLOC, "BUFFER_PREPARE context=%p id=%" PRIu64 " kind=%s event=%s bytes=%zu "
+         "slice=%zu need=%u bound=%u ordered=%u growthLimit=%u grow=%u",
+         (void*)p.owner, p.id, kind, event, p.bytes, d ? d->slice : 0, d ? d->count : 0, d ? d->bound : 0,
+         d ? d->ordered : 0, d ? d->growth : 0, grow);
+  };
   if (ncclParamBufferManager() == 1) {
     cxt->bufferManager = ncclBufferManagerCreate(cxt->cudaDev);
     if (!cxt->bufferManager) WARN("Could not create the context buffer registry");
@@ -177,6 +185,14 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     // Destroy resources held in cxt
     ncclDeviceFabricDestroyRegistry(cxt);
     ncclControlSlabPoolDestroy(cxt);
+    const auto prep = cxt->bufferPreparation.snapshot();
+    if (prep.requests) {
+      INFO(NCCL_ALLOC, "BUFFER_PREPARE_END context=%p requests=%" PRIu64 " commits=%" PRIu64
+           " cancels=%" PRIu64 " frees=%" PRIu64 " bound=%" PRIu64 " ordered=%" PRIu64
+           " uncovered=%" PRIu64 " pending=%zu resident=%zu peak=%zu",
+           (void*)&cxt->bufferPreparation, prep.requests, prep.commits, prep.cancels, prep.releases,
+           prep.bound, prep.ordered, prep.uncovered, prep.pending, prep.resident, prep.peak);
+    }
     if (cxt->bufferManager) {
       const auto s = ncclBufferSummary(cxt->bufferManager);
       INFO(NCCL_ALLOC, "BUFFER_MANAGER device=%d registered=%" PRIu64 " unregistered=%" PRIu64

@@ -11,9 +11,12 @@ struct ncclP2pPoolPlan {
   unsigned resident;
   unsigned demand;
 
-  uint64_t reserve(uint64_t candidates) {
+  unsigned headroom() const { return demand > resident ? demand - resident : 0; }
+
+  uint64_t reserve(uint64_t candidates, unsigned granted = 64) {
     uint64_t selected = 0;
-    while (candidates && resident < demand) {
+    while (candidates && granted && resident < demand) {
+      --granted;
       selected |= candidates & -candidates;
       candidates &= candidates - 1;
       ++resident;

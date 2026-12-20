@@ -96,6 +96,7 @@ struct ncclP2pHeaderImport {
 };
 
 struct ncclP2pSimplePage {
+  ncclPreparedPage allocation;
   void* base;
   void* owner; // Imported pages validate all slices against the same exporter.
   size_t bytes;
@@ -863,7 +864,10 @@ bool ncclP2pCanRelease(ncclConnector* connector) {
 static ncclResult_t releaseSimplePage(ncclComm* comm, ncclP2pSimplePage* page) {
   if (!page || COMPILER_ATOMIC_SUB_FETCH(&page->refs, 1, std::memory_order_acq_rel) != 0) return ncclSuccess;
   ncclResult_t result = ncclCudaFree(page->base, comm->memManager);
-  if (result == ncclSuccess) ncclBufferUnregister(page->record);
+  if (result == ncclSuccess) {
+    page->allocation.retire();
+    ncclBufferUnregister(page->record);
+  }
   free(page);
   return result;
 }
@@ -1022,6 +1026,7 @@ struct PoolOffer {
 
 struct PoolPeer {
   uint64_t recv = 0, send = 0, candidates = 0;
+  unsigned bound = 0;
   ncclP2pSimplePage* pending = nullptr;
 };
 
@@ -1116,7 +1121,8 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
       if (!canSplitSimple(comm, me, other, read, intermediate)) continue;
       plan.demand += __builtin_popcountll(peer.recv);
       const uint64_t ready = peer.recv & setup.existing(rank, false);
-      covered += __builtin_popcountll(ready);
+      peer.bound = __builtin_popcountll(ready);
+      covered += peer.bound;
       peer.candidates = peer.recv & ~ready;
       // Never change a live connection's layout, including an existing
       // deferred edge that another comm might upgrade.
@@ -1134,15 +1140,22 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
     if (!peer.recv) continue;
     const int rank = comm->localRankToRank[i];
     PoolOffer offer = {};
-    offer.channels = plan.reserve(peer.candidates);
-    if (offer.channels) {
-      const int n = __builtin_popcountll(offer.channels);
-      if (allocateSimplePage(comm, rank, slice, n, &offer.buff, &peer.pending) != ncclSuccess) {
-        INFO(NCCL_ALLOC, "P2P_POOL fallback peer=%d allocation failed", rank);
-        offer = {};
-      } else {
-        peer.pending->channels = offer.channels;
-        INFO(NCCL_ALLOC, "P2P_POOL prepare peer=%d channels=%d bytes=%zu", rank, n, offer.buff.size);
+    if (peer.bound || peer.candidates) {
+      const unsigned count = peer.bound + __builtin_popcountll(peer.candidates);
+      ncclBufferReservation reservation(comm->context->bufferPreparation,
+        {ncclPrepareP2p, slice, count, peer.bound, 0, plan.headroom()});
+      offer.channels = plan.reserve(peer.candidates, reservation.grow);
+      if (offer.channels) {
+        const int n = __builtin_popcountll(offer.channels);
+        if (allocateSimplePage(comm, rank, slice, n, &offer.buff, &peer.pending) != ncclSuccess) {
+          plan.resident -= n;
+          INFO(NCCL_ALLOC, "P2P_POOL fallback peer=%d allocation failed", rank);
+          offer = {};
+        } else {
+          reservation.attach(peer.pending->allocation);
+          peer.pending->channels = offer.channels;
+          INFO(NCCL_ALLOC, "P2P_POOL prepare peer=%d channels=%d bytes=%zu", rank, n, offer.buff.size);
+        }
       }
     }
     NCCLCHECK(bootstrapSend(comm->bootstrap, rank, offerTag, &offer, sizeof(offer)));
@@ -1175,6 +1188,7 @@ ncclResult_t ncclP2pPoolPrepare(ncclComm* comm) {
     int accepted = 0;
     NCCLCHECK(bootstrapRecv(comm->bootstrap, rank, ackTag, &accepted, sizeof(accepted)));
     if (accepted) {
+      p->allocation.publish(); // Import confirmed. Rejected offers retire in ~PoolSetup.
       setup.publish(p, rank, false, p->channels);
       added += __builtin_popcountll(p->channels);
       p = nullptr;

@@ -347,6 +347,7 @@ struct ncclIpcHdr {
 };
 
 struct ncclProxyState {
+  struct ncclBufferPreparation* bufferPreparation; // Context outlives the proxy service.
   struct ncclNetRecvPage* recvPages; // Service thread owns page references.
   int refCount;
   struct ncclComm* comm;

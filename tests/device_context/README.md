@@ -847,3 +847,51 @@ On a GIN-capable system, run a symmetric-window ReduceScatter with
 `NCCL_SYM_KERNEL=ReduceScatter:ReduceScatter_RailA2A_LsaLD`. Check for
 both the scheduled kernel name and `route=gin-rail`. Validate the data in
 eager and replay modes. Disable diagnostic logging before measuring latency.
+
+## Context-level buffer preparation
+
+The fixed P2P receive pool, credit-controlled P2P aliases and ordered NET
+receive pages submit their compatible capacity and required number of
+distinct SIMPLE FIFOs to the same CUDA context. An exact binding and a
+range that needs the transport's ordering protocol are different inputs.
+The context reserves the missing capacity before allocation. A failed
+reservation leaves the original setup path available. The policy works
+with `NCCL_BUFFER_MANAGER=0`. It does not transfer write authority,
+register memory or allocate from the kernel launch path.
+
+The following host test checks compatibility, rollback and simultaneous
+P2P and NET requests under an injected test limit. Normal builds do not
+impose that limit.
+
+```sh
+c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_buffer_prepare.cc -o /tmp/test_buffer_prepare
+/tmp/test_buffer_prepare
+```
+
+To exercise both backends, use one process per GPU in a multi-node job,
+with several local GPUs in each communicator and different remote peers
+in the next communicator. Enable the existing experimental paths on all
+ranks. Use a separate INFO log per process.
+
+```sh
+export NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1 NCCL_RUNTIME_CONNECT=1
+export NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_P2P_READ_ENABLE=0
+export NCCL_P2P_SIMPLE_POOL=1 NCCL_NET_RECV_POOL=1 NCCL_BUFFER_MANAGER=0
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC NCCL_DEBUG_FILE='prepare.%h.%p.log'
+```
+
+Run AllReduce on each communicator, replay CUDA graphs, destroy the first
+communicator, verify the remaining ones and then destroy them. Check the
+logs after context teardown.
+
+```sh
+python3 tests/device_context/check_buffer_prepare.py --mixed prepare.*.log
+```
+
+Use `--mixed` only when each process owns both kinds of pages. Each file
+must contain one process's logs. The checker verifies that every allocation
+is committed and freed or canceled, and that final counts agree. Bytes
+are requested SIMPLE payload capacity. A missing range can still require
+a dedicated allocation. Count dedicated banks, other protocols and allocator
+rounding separately when reporting total GPU memory. Disable logging
+before comparing performance.

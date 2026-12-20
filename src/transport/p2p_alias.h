@@ -116,10 +116,15 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
     for (const auto& p : pool->pages)
       if (bool(p.leases) == comm->p2pDynamic && p.storage->slice == bytes && p.storage->physicalPeer == source)
         resident += p.descriptor.size / bytes;
-    if (demand > resident) {
+    // A compatible alias can be used only through the existing credit protocol.
+    const unsigned ordered = demand < resident ? demand : resident;
+    ncclBufferReservation reservation(comm->context->bufferPreparation,
+      {ncclPrepareAlias, bytes, demand, 0, ordered, demand});
+    if (reservation.uncovered) return ncclSuccess; // No partial layout or offer.
+    if (reservation.grow) {
       static std::atomic<uint64_t> nextId{1};
       ncclP2pAliasPool::Page p = {};
-      const unsigned extra = demand - resident;
+      const unsigned extra = reservation.grow;
       if (allocateSimplePage(comm, -1, bytes, extra, &p.descriptor, &p.storage, ncclMemPersist) != ncclSuccess) {
         INFO(NCCL_ALLOC, "P2P_ALIAS fallback demand=%u resident=%u", demand, resident);
         return ncclSuccess;
@@ -136,6 +141,9 @@ static ncclResult_t planAliases(ncclComm* comm, PoolSetup& setup, ncclP2pAliasPo
       p.storage->slice = bytes;
       p.storage->physicalPeer = source;
       pool->pages.push_back(p);
+      // The pool owns this allocation even if a particular import is refused.
+      reservation.attach(p.storage->allocation);
+      p.storage->allocation.publish();
       INFO(NCCL_ALLOC, "P2P_ALIAS allocate page=%llu slices=%u bytes=%zu", (unsigned long long)p.id, extra, p.descriptor.size);
     }
   }

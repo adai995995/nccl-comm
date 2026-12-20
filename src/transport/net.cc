@@ -142,6 +142,7 @@ struct sendNetResources {
 // Connections may use distinct NICs and MRs. Only the backing bytes alias.
 // The service thread publishes immutable views and drops them after drain.
 struct ncclNetRecvPage {
+  ncclPreparedPage allocation;
   ncclNetRecvPage* next;
   char* base;
   size_t bytes;
@@ -155,6 +156,7 @@ struct ncclNetRecvPage {
 
 struct recvNetResources {
   bool poolEligible;
+  bool registered[NCCL_NUM_PROTOCOLS];
   ncclVirtualBuffer<ncclNetRecvPage> simple;
   struct connectMap map;
   ncclBufferRecord* bufferRecord;
@@ -871,16 +873,23 @@ static void traceRecvPage(const char* event, ncclNetRecvPage* page, ncclProxyCon
 
 static ncclResult_t bindRecvPage(ncclProxyState* state, ncclProxyConnection* conn, recvNetResources* res) {
   const size_t bytes = state->buffSizes[NCCL_PROTO_SIMPLE];
-  auto** link = &state->recvPages;
-  while (*link && ((*link)->channel != res->channelId || (*link)->producer != res->tpLocalRank ||
-                   (*link)->bytes != bytes))
-    link = &(*link)->next;
-  if (!*link) {
+  if (!state->bufferPreparation) return ncclSuccess; // Keep the dedicated bank.
+  auto* page = state->recvPages;
+  while (page && (page->channel != res->channelId || page->producer != res->tpLocalRank ||
+                  page->bytes != bytes))
+    page = page->next;
+
+  // The ordered queue, not a free reference count, allows reuse. Only
+  // registered, published pages are visible in this service's list.
+  ncclBufferReservation reservation(*state->bufferPreparation,
+    {ncclPrepareNet, bytes, 1, 0, page ? 1u : 0u, 1});
+  if (reservation.uncovered) return ncclSuccess;
+  if (reservation.grow) {
     static std::atomic<uint64_t> nextEpoch{1};
-    ncclNetRecvPage* page;
     NCCLCHECK(ncclCalloc(&page, 1));
     ncclResult_t result = ncclCudaCalloc(&page->base, bytes, state->memManager, ncclMemPersist);
     if (result != ncclSuccess) {
+      if (page->base) (void)ncclCudaFree(page->base, state->memManager);
       free(page);
       return result;
     }
@@ -895,11 +904,17 @@ static ncclResult_t bindRecvPage(ncclProxyState* state, ncclProxyConnection* con
                                         ncclBufferNetSharedRecv, page->channel, -1, 0, -1);
       if (page->record) ncclBufferRange(page->record, NCCL_PROTO_SIMPLE, page->base, bytes);
     }
-    *link = page;
+    reservation.attach(page->allocation);
     traceRecvPage("alloc", page, conn, res);
   }
-  auto* page = *link;
-  if (!res->simple.tryBind(page, 0, bytes)) return ncclInternalError;
+  if (!res->simple.tryBind(page, 0, bytes)) {
+    if (!page->allocation.published) {
+      NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
+      page->allocation.retire();
+      free(page);
+    }
+    return ncclInternalError;
+  }
   auto& bank = res->map.mems[NCCL_NET_MAP_SHARED_DEVMEM];
   bank.cpuPtr = bank.gpuPtr = res->simple.resolve();
   bank.size = bytes;
@@ -913,12 +928,15 @@ static ncclResult_t dropRecvPage(ncclProxyState* state, ncclProxyConnection* con
   if (!page) return ncclSuccess;
   conn->recvQueue = nullptr;
   if (--page->refs) return ncclSuccess;
-  auto** link = &state->recvPages;
-  while (*link && *link != page) link = &(*link)->next;
-  if (!*link) return ncclInternalError;
-  *link = page->next;
+  if (page->allocation.published) {
+    auto** link = &state->recvPages;
+    while (*link && *link != page) link = &(*link)->next;
+    if (!*link) return ncclInternalError;
+    *link = page->next;
+  }
   traceRecvPage("free", page, conn, res);
   NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
+  page->allocation.retire();
   free(page);
   return ncclSuccess;
 }
@@ -1353,6 +1371,9 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   return ncclSuccess;
 }
 
+static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxyState* proxyState,
+                                   recvNetResources* resources, void* respBuff, int respSize);
+
 static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                      void* reqBuff, int reqSize, void* respBuff, int respSize, int* done) {
   if (reqSize != sizeof(netRecvConnectArgs)) return ncclInternalError;
@@ -1415,6 +1436,29 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
 
   NCCLCHECK(proxyState->ncclNet->closeListen(resources->netListenComm));
 
+  ret = prepareRecvMap(connection, proxyState, resources, respBuff, respSize);
+  auto* page = resources->simple.view;
+  if (!page) return ret;
+  if (ret != ncclSuccess) {
+    // The service can mark a finished RPC connected even on error. Undo
+    // this view immediately, without touching registrations of other users.
+    if (resources->registered[NCCL_PROTO_SIMPLE]) {
+      NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[NCCL_PROTO_SIMPLE]));
+      resources->registered[NCCL_PROTO_SIMPLE] = false;
+    }
+    NCCLCHECK(dropRecvPage(proxyState, connection, resources));
+    return ret;
+  }
+  if (!page->allocation.published) {
+    page->allocation.publish();
+    page->next = proxyState->recvPages;
+    proxyState->recvPages = page;
+  }
+  return ncclSuccess;
+}
+
+static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxyState* proxyState,
+                                   recvNetResources* resources, void* respBuff, int respSize) {
   // Create structures
   struct connectMap* map = &resources->map;
   map->sameProcess = connection->sameProcess;
@@ -1516,6 +1560,7 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
                                              &resources->mhandles[p]));
       }
 
+      resources->registered[p] = true;
       // Copy the mhandle dptr
       if (resources->netDeviceType != NCCL_NET_DEVICE_HOST && proxyState->ncclNet->getDeviceMr) {
         NCCLCHECK(proxyState->ncclNet->getDeviceMr(resources->netRecvComm, resources->mhandles[p],
@@ -1610,12 +1655,12 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
 
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p]) {
+      if (resources->registered[p]) {
         NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[p]));
       }
     }
     struct connectMapMem* mems = resources->map.mems;
-    NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
+    if (mems[NCCL_NET_MAP_HOSTMEM].cpuPtr) NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
                             mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size,
                             resources->bufferRecord));
@@ -1650,7 +1695,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     // A failed setup can own a view before reaching connConnected.
     if (resources->simple.view && connection->state != connConnected && resources->netRecvComm) {
       for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p)
-        if (resources->mhandles[p])
+        if (resources->registered[p])
           NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[p]));
       NCCLCHECK(proxyState->ncclNet->closeRecv(resources->netRecvComm));
     }

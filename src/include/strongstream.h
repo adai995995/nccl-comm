@@ -11,6 +11,7 @@
 #include "nccl.h"
 #include "checks.h"
 #include "device_env.h"
+#include "fabric/buffer_prepare.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -155,6 +156,7 @@ struct ncclCudaContext {
   struct ncclFabricRegistry* fabricRegistry = nullptr;
   bool fabricPending[NCCL_MAX_FABRIC_SLOTS] = {};
   struct ncclControlSlabPool* controlSlabPool;
+  ncclBufferPreparation bufferPreparation; // Independent of optional allocation tracing.
   struct ncclBufferManager* bufferManager = nullptr;
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;
