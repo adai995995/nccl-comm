@@ -299,6 +299,47 @@ proxy, NIC, channel and capacity boundaries. They describe the observed run
 only. Changing the lifetime or aliasing any buffers requires separate checks
 for flow control, ordering and forward progress.
 
+### Ordered NET SIMPLE receive pool
+
+The optional receive pool shares one complete SIMPLE FIFO per ordered
+Fabric producer and channel across different physical receive connections.
+Enable `NCCL_NET_RECV_POOL=1` with `NCCL_FABRIC_SHARE=1`,
+`NCCL_FABRIC_SLOTS=1` and `NCCL_ALGO=Ring`. Use one process per GPU,
+ordered graph streams and host-progress GDR. Use `NCCL_PROTO=Simple` to
+isolate the pooled traffic during a test. The option defaults to off.
+Automatic algorithm selection deliberately retains dedicated storage because
+a connector first opened for Ring can later be used by a multi-input graph.
+
+Each binding registers the prepared FIFO with its own receive communicator.
+The GPU address and step layout stay fixed. The proxy queues work in append
+order, including graph replays. A null post retains its place without a DMA
+lease. The next connection can post only after the GPU acknowledges the last
+slice and the plugin consumes the receive completion. An aborted outstanding
+post quarantines that page. Other Fabric slots have separate pools. User
+registrations bypass the lease, and LL, LL128 and sends retain their storage.
+
+Run the standalone queue test without CUDA.
+
+```sh
+c++ -std=c++14 -Isrc/fabric tests/device_context/test_net_recv_pool.cc -o /tmp/test_net_recv_pool
+/tmp/test_net_recv_pool
+```
+
+For a device check build with `BUFFER_PLAN_TRACE=1` and write a separate
+NCCL debug log per process with `NCCL_DEBUG=INFO`, `NCCL_DEBUG_SUBSYS=ALLOC`
+and `NCCL_DEBUG_FILE="$RUN_DIR/nccl-%h-%p.log"`. Alternate two inter-node
+Ring communicators with different incoming peers on the same channels.
+Check outputs after eager launches, graph replays and destroying one comm.
+Run the checker after the final communicator has been destroyed.
+
+```sh
+python3 tests/device_context/check_net_recv_pool.py --require-reuse "$RUN_DIR"/nccl-*.log
+```
+
+The checker counts a handoff only if the connection, peer and communicator
+all change on the same allocation. Remove `--require-reuse` for an isolation
+test with independent slots. Use a separate build without tracing for timing.
+
 ### Buffer plans and shadow pool replay (Linux)
 
 Use a clean build tree. The following switch enables host and GPU tracing and

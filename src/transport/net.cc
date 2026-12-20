@@ -8,6 +8,7 @@
 #include "comm.h"
 #include "fabric/buffer_manager.h"
 #include "fabric/net_recv_trace.h"
+#include "fabric/virtual_buffer.h"
 #include "net.h"
 #include "graph.h"
 #include "proxy.h"
@@ -137,7 +138,24 @@ struct sendNetResources {
   size_t maxP2pBytes;
 };
 
+// One complete, naturally aligned SIMPLE FIFO per ordered receive lane.
+// Connections may use distinct NICs and MRs. Only the backing bytes alias.
+// The service thread publishes immutable views and drops them after drain.
+struct ncclNetRecvPage {
+  ncclNetRecvPage* next;
+  char* base;
+  size_t bytes;
+  int channel;
+  int producer;
+  int refs;
+  ncclBufferRecord* record;
+  ncclNetRecvQueue queue;
+  void retain() { ++refs; }
+};
+
 struct recvNetResources {
+  bool poolEligible;
+  ncclVirtualBuffer<ncclNetRecvPage> simple;
   struct connectMap map;
   ncclBufferRecord* bufferRecord;
   struct ncclNetPeerEntry* peerEntry;
@@ -199,6 +217,7 @@ NCCL_PARAM(NetSharedBuffers, "NET_SHARED_BUFFERS", -2);
 NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 
 struct setupReq {
+  bool poolEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   int tracePeer;
 #endif
@@ -214,6 +233,7 @@ struct setupReq {
   int sameDevice;  // proxy and kernel are on the same CUDA device
 };
 
+NCCL_PARAM(NetRecvPool, "NET_RECV_POOL", 0);
 NCCL_PARAM(NetOptionalRecvCompletion, "NET_OPTIONAL_RECV_COMPLETION", 1);
 
 static constexpr size_t netPeerOffset = sizeof(ncclNetHandle_t) + sizeof(int);
@@ -416,6 +436,15 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
   recv->conn.shared = req.shared = graph || connIndex == 0           ? 0 :
                                    ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() :
                                                                        1;
+  // The first graph to connect does not prove that a later operation
+  // won't reuse this connector for a multi-input Tree or PAT. Require
+  // process-wide Ring selection and an ordered, single-producer Fabric.
+  if (ncclParamNetRecvPool() == 1 && graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0 &&
+      comm->sharedRes->dynamicPeers && comm->intraRanks == 1 && comm->config.graphUsageMode == 2 &&
+      comm->config.graphStreamOrdering == 1) {
+    const char* algo = ncclGetEnv("NCCL_ALGO");
+    req.poolEligible = algo && strcasecmp(algo, "Ring") == 0;
+  }
   req.channelId = channelId;
   req.connIndex = connIndex;
 
@@ -811,7 +840,7 @@ static void recordNetBank(ncclProxyState* state, ncclProxyConnection* connection
                                                connection);
   if (!resources->bufferRecord) return;
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
-    if (NCCL_NET_MAP_DEV_MEM(map, buffs[p])) {
+    if (NCCL_NET_MAP_OFFSET_BANK(map, buffs[p]) == NCCL_NET_MAP_DEVMEM) {
       ncclBufferRange(resources->bufferRecord, p, NCCL_NET_MAP_GET_POINTER(map, gpu, buffs[p]),
                       resources->buffSizes[p]);
     }
@@ -825,6 +854,72 @@ static ncclResult_t freeNetBuffer(ncclProxyState* state, ncclProxyConnection* co
   NCCLCHECK(ncclCudaFree(ptr, state->memManager));
   if (record) ncclBufferUnregister(record);
   logNetOwner("free", state, connection, channel, page, ptr, requested, bytes);
+  return ncclSuccess;
+}
+
+#if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
+static void traceRecvPage(const char* event, ncclNetRecvPage* page, ncclProxyConnection* conn,
+                          recvNetResources* res, ncclProxyArgs* args = nullptr) {
+  INFO(NCCL_ALLOC, "NET_POOL event=%s epoch=%llu channel=%d conn=%p bytes=%zu generation=%llu comm=%016lx peer=%d refs=%d",
+       event, (unsigned long long)page->queue.epoch, page->channel, conn, page->bytes,
+       (unsigned long long)(args ? args->recvWaiter.ticket.generation : 0),
+       (unsigned long)(args ? args->commHash : 0), res->tracePeer, args ? -1 : page->refs);
+}
+#else
+#define traceRecvPage(...) do {} while (0)
+#endif
+
+static ncclResult_t bindRecvPage(ncclProxyState* state, ncclProxyConnection* conn, recvNetResources* res) {
+  const size_t bytes = state->buffSizes[NCCL_PROTO_SIMPLE];
+  auto** link = &state->recvPages;
+  while (*link && ((*link)->channel != res->channelId || (*link)->producer != res->tpLocalRank ||
+                   (*link)->bytes != bytes))
+    link = &(*link)->next;
+  if (!*link) {
+    static std::atomic<uint64_t> nextEpoch{1};
+    ncclNetRecvPage* page;
+    NCCLCHECK(ncclCalloc(&page, 1));
+    ncclResult_t result = ncclCudaCalloc(&page->base, bytes, state->memManager, ncclMemPersist);
+    if (result != ncclSuccess) {
+      free(page);
+      return result;
+    }
+    page->bytes = bytes;
+    page->channel = res->channelId;
+    page->producer = res->tpLocalRank;
+    page->queue.epoch = nextEpoch.fetch_add(1, std::memory_order_relaxed);
+    size_t mapped = netBufferBytes(page->base, bytes, state->bufferManager != nullptr);
+    logNetOwner("alloc", state, conn, page->channel, page->channel, page->base, bytes, mapped);
+    if (state->bufferManager) {
+      page->record = ncclBufferRegister(state->bufferManager, page->base, mapped ? mapped : bytes,
+                                        ncclBufferNetSharedRecv, page->channel, -1, 0, -1);
+      if (page->record) ncclBufferRange(page->record, NCCL_PROTO_SIMPLE, page->base, bytes);
+    }
+    *link = page;
+    traceRecvPage("alloc", page, conn, res);
+  }
+  auto* page = *link;
+  if (!res->simple.tryBind(page, 0, bytes)) return ncclInternalError;
+  auto& bank = res->map.mems[NCCL_NET_MAP_SHARED_DEVMEM];
+  bank.cpuPtr = bank.gpuPtr = res->simple.resolve();
+  bank.size = bytes;
+  conn->recvQueue = &page->queue;
+  traceRecvPage("bind", page, conn, res);
+  return ncclSuccess;
+}
+
+static ncclResult_t dropRecvPage(ncclProxyState* state, ncclProxyConnection* conn, recvNetResources* res) {
+  auto* page = res->simple.detach();
+  if (!page) return ncclSuccess;
+  conn->recvQueue = nullptr;
+  if (--page->refs) return ncclSuccess;
+  auto** link = &state->recvPages;
+  while (*link && *link != page) link = &(*link)->next;
+  if (!*link) return ncclInternalError;
+  *link = page->next;
+  traceRecvPage("free", page, conn, res);
+  NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
+  free(page);
   return ncclSuccess;
 }
 
@@ -988,6 +1083,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->shared = connection->shared = req->shared;
   resources->useGdr = req->useGdr;
   resources->needFlush = req->needFlush;
+  resources->poolEligible = req->poolEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   static std::atomic<uint64_t> nextId{1};
   resources->traceId = nextId.fetch_add(1, std::memory_order_relaxed);
@@ -1326,9 +1422,15 @@ static ncclResult_t recvProxyConnect(struct ncclProxyConnection* connection, str
   map->shared = resources->shared;
 
   if (resources->shared == 0) {
-    // Only allocate dedicated buffers for ring/tree, not for p2p
+    // Keep the native offset, step size and dedicated connection controls.
+    // One whole FIFO per page makes irecv, iflush and the device resolve
+    // the same address without adding a kernel branch or a FIFO offset load.
+    if (resources->poolEligible && resources->useGdr && resources->sameDevice &&
+        resources->netDeviceType == NCCL_NET_DEVICE_HOST && !resources->netDeviceHandle)
+      NCCLCHECK(bindRecvPage(proxyState, connection, resources));
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      NCCL_NET_MAP_ADD_POINTER(map, 0, resources->useGdr ? 1 : 0, proxyState->buffSizes[p], buffs[p]);
+      const bool pooled = p == NCCL_PROTO_SIMPLE && resources->simple.view;
+      NCCL_NET_MAP_ADD_POINTER(map, pooled, resources->useGdr ? 1 : 0, proxyState->buffSizes[p], buffs[p]);
       resources->buffSizes[p] = proxyState->buffSizes[p];
     }
   } else {
@@ -1545,6 +1647,14 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
   }
 
   if (resources) {
+    // A failed setup can own a view before reaching connConnected.
+    if (resources->simple.view && connection->state != connConnected && resources->netRecvComm) {
+      for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p)
+        if (resources->mhandles[p])
+          NCCLCHECK(proxyState->ncclNet->deregMr(resources->netRecvComm, resources->mhandles[p]));
+      NCCLCHECK(proxyState->ncclNet->closeRecv(resources->netRecvComm));
+    }
+    NCCLCHECK(dropRecvPage(proxyState, connection, resources));
     releaseNetPeer(proxyState, resources->peerEntry);
     free(resources);
     connection->transportResources = nullptr;
@@ -1739,6 +1849,14 @@ static void recordRecv(ncclProxyState* state, ncclProxyArgs* args, recvNetResour
 
 static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct ncclProxyArgs* args) {
   int checkedNetAttr = 0;
+  auto& waiter = args->recvWaiter;
+  if (waiter.queue) {
+    if (waiter.queue->poisoned || args->nsubs != 1) return ncclInternalError;
+    if (waiter.queue->first != &waiter) {
+      args->idle = 1;
+      return ncclSuccess;
+    }
+  }
   if (args->state == ncclProxyOpReady) {
     // Initialize subs and group them by same recvComm.
     void* recvComm;
@@ -1866,9 +1984,10 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         // Keep using the original address even if tracking fails. A null
         // request at step zero means that the plugin will be polled again.
         bool reserved = false;
+        if (step == 0 && waiter.queue && !waiter.queue->acquire(&waiter)) return ncclInternalError;
         if (step == 0 && proxyState->bufferManager && isDedicatedRecv(args, subGroup, resources)) {
-          reserved = ncclBufferTryAcquire(resources->bufferRecord, p, args->commHash, args->opCount,
-                                          &args->bufferLease);
+          auto* record = waiter.queue ? resources->simple.view->record : resources->bufferRecord;
+          reserved = ncclBufferTryAcquire(record, p, args->commHash, args->opCount, &args->bufferLease);
           if (!reserved) ncclBufferRecordError(proxyState->bufferManager);
         }
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
@@ -1881,7 +2000,11 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             !ncclBufferCancel(&args->bufferLease))
           ncclBufferRecordError(proxyState->bufferManager);
         NCCLCHECK(post);
+        if (step == 0 && waiter.queue && !*requestPtr && !waiter.queue->cancelPost(&waiter))
+          return ncclInternalError;
         if (*requestPtr) {
+          if (step == 0 && waiter.queue)
+            traceRecvPage("acquire", resources->simple.view, subGroup->connection, resources, args);
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
           if (startNs) recordRecv(proxyState, args, resources, startNs, 'B');
 #endif
@@ -2043,6 +2166,10 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
 #endif
               if (args->bufferLease.record && !ncclBufferRelease(&args->bufferLease))
                 ncclBufferRecordError(proxyState->bufferManager);
+              if (waiter.queue) {
+                traceRecvPage("release", resources->simple.view, sub->connection, resources, args);
+                if (!waiter.queue->complete(&waiter)) return ncclInternalError;
+              }
               args->done++;
               if (sub->ringAlgo && sub->ringAlgo->decRefCount() == 0) delete sub->ringAlgo;
               sub->ringAlgo = NULL;

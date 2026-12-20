@@ -23,7 +23,7 @@
 #endif
 #include "os.h"
 #include "profiler_event.h"
-#include "fabric/buffer_lease.h"
+#include "fabric/net_recv_pool.h"
 
 #include <atomic>
 #include <mutex>
@@ -177,6 +177,7 @@ struct ncclProxySubArgs {
 
 struct ncclProxyArgs {
   struct ncclProxySubArgs subs[NCCL_PROXY_MAX_SUBS];
+  ncclNetRecvWaiter recvWaiter;
   ncclBufferLease bufferLease; // Only a single dedicated receive can hold this ticket.
   proxyProgressFunc_t progress;
   int nsubs;
@@ -346,6 +347,7 @@ struct ncclIpcHdr {
 };
 
 struct ncclProxyState {
+  struct ncclNetRecvPage* recvPages; // Service thread owns page references.
   int refCount;
   struct ncclComm* comm;
   int tpRank;
@@ -416,6 +418,7 @@ struct proxyMemHandle {
 };
 
 struct ncclProxyConnection {
+  ncclNetRecvQueue* recvQueue; // Only for pooled, dedicated NET receive connections.
   struct ncclBufferRecord* p2pBuffer;
   int send, transport, shared;
   int tpLocalRank, sameProcess;
