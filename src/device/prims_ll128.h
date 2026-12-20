@@ -333,7 +333,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
   }
 
   __device__ __forceinline__ void loadRecvConn(struct ncclConnInfo* conn, int i) {
-    recvBuff[i] = (uint64_t*)conn->buffs[NCCL_PROTO_LL128];
+    recvBuff[i] = (uint64_t*)conn->fixedBuffer<NCCL_PROTO_LL128>();
     recvStep[i] = conn->step;
     if (wid == i) recvConn = conn;
   }
@@ -345,7 +345,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
   }
 
   __device__ __forceinline__ void loadSendConn(struct ncclConnInfo* conn, int i) {
-    sendBuff[i] = (uint64_t*)conn->buffs[NCCL_PROTO_LL128];
+    sendBuff[i] = (uint64_t*)conn->fixedBuffer<NCCL_PROTO_LL128>();
     sendStep[i] = conn->step;
     if (wid == i) sendConn = conn;
   }

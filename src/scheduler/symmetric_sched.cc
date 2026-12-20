@@ -85,6 +85,38 @@ static size_t symkMaxDevWorkArgsSize(int nChannels, int nWorks, bool profiler) {
                   ncclSymkDevWorkArgsSize<ncclGenkDevWorkArgs>(nChannels, nWorks, profiler));
 }
 
+// Symmetric kernels bypass the proxy query and ordinary work upload.
+// Capture exactly the owning DevComm's window and resource handles in the
+// existing argument block. No host addresses or per-replay state enter it.
+static ncclResult_t bindSymmetricBuffers(ncclComm* comm, ncclKernelPlan* plan, ncclSymkKernelId id, int blocks,
+                                         ncclSymkDevComm* dst, const ncclSymkDevComm& src) {
+  auto& b = plan->buffers;
+  b.route = ncclBufferSymmetric;
+  if (id == ncclSymkKernelId_ReduceScatter_RailA2A_LsaLD ||
+      id == ncclSymkKernelId_ReduceScatter_RailA2A_LsaLDMC) {
+    // Inbox, accumulation, and (for multi-rank LSA) outbox scratch are
+    // indexed by block. Their signal and request state stays private.
+    if (blocks <= 0 || blocks > comm->symkState.maxGinInboxBlocks || !src.devComm.resourceWindow ||
+        !src.devComm.ginContextCount || !src.rsGinAccumBytesPerBlock) {
+      WARN("Invalid GIN RailA2A fixed binding for %d blocks (capacity %d)", blocks, comm->symkState.maxGinInboxBlocks);
+      return ncclInternalError;
+    }
+    b.route = ncclBufferGinRail;
+  } else if (id == ncclSymkKernelId_AllGather_RailRing_LsaSTMC) {
+    // Uses registered work windows and rail signals, not the RailA2A inbox.
+    b.route = ncclBufferGinDirect;
+  }
+  memcpy(dst, &src, sizeof(src));
+  return ncclSuccess;
+}
+
+static ncclResult_t bindSymmetricBuffers(ncclComm*, ncclKernelPlan* plan, ncclSymkKernelId, int,
+                                         ncclGenkDevComm* dst, const ncclGenkDevComm& src) {
+  plan->buffers.route = ncclBufferGenk;
+  memcpy(dst, &src, sizeof(src));
+  return ncclSuccess;
+}
+
 static void setMinChunkPayloadBytes(struct ncclSymkDevWorkArgs* /*args*/, int /*minChunkPayloadBytes*/) {}
 
 static void setMinChunkPayloadBytes(struct ncclGenkDevWorkArgs* args, int minChunkPayloadBytes) {
@@ -473,7 +505,11 @@ static ncclResult_t ncclSymmetricTaskSchedulerImpl(
   if (!isAlltoAllLLKernel && remainCell < cellPerChannel) curChannel++;
   // At this point, curChannel indexes the first _empty_ channel.
 
-  memcpy(&argsBuf->kcomm, &kcomm, sizeof(kcomm));
+  ret = bindSymmetricBuffers(comm, plan, kernelId, curChannel, &argsBuf->kcomm, kcomm);
+  if (ret != ncclSuccess) {
+    free(argsBuf);
+    goto fail;
+  }
   plan->workBytes = totalCount * ncclTypeSize(headTask->datatype);
   // curChannel == 0 is not expected here (the caller ensures symTaskQueue is
   // non-empty), but guard it anyway to avoid the undefined behavior of shifting

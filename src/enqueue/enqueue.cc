@@ -295,9 +295,13 @@ ncclResult_t ncclEnsureSymOrGenKernelConfigured(struct ncclCudaContext* ctx, boo
 /*       Launch system : synchronization and CUDA kernel launch              */
 /*****************************************************************************/
 
-ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclProxyOp* op) {
+ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclProxyOp* op,
+                                     int regBufType) {
+  static_assert(NCCL_NUM_PROTOCOLS <= 8 && MAXCHANNELS <= 64, "buffer plan masks");
+  const bool nvls = op->pattern == ncclPatternNvls || op->pattern == ncclPatternNvlsTree;
+  plan->buffers.work(op->channelId, op->protocol, regBufType, nvls);
   bool needed = true;
-  NCCLCHECK(ncclProxySaveOp(comm, op, &needed));
+  NCCLCHECK(ncclProxySaveOp(comm, op, &needed, plan));
   if (needed) {
     struct ncclProxyOp* q = ncclMemoryPoolAlloc<struct ncclProxyOp>(&comm->memPool_ncclProxyOp, &comm->memPermanent);
     *q = *op; // C++ struct assignment
@@ -408,7 +412,7 @@ static void finishPlan(struct ncclComm* comm, struct ncclKernelPlan* plan) {
   plan->kernelArgsSize = alignUp(plan->kernelArgsSize, 16);
   plan->kernelArgs =
     (struct ncclDevKernelArgs*)ncclMemoryStackAlloc(&comm->memScoped, plan->kernelArgsSize, /*align=*/16);
-  plan->kernelArgs->comm = comm->devComm;
+  plan->kernelArgs->comm = plan->buffers.table;
   plan->kernelArgs->channelMask = plan->channelMask;
 #ifdef NCCL_BUFFER_PLAN_TRACE
   plan->kernelArgs->bufferPlanId = plan->bufferPlanId;
@@ -906,7 +910,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
         proxyOp.rank = comm->rank;
         proxyOp.eActivationMask = task->eActivationMask;
         ncclAddWorkBatchToPlan(comm, plan, c, workNode->workType, task->devFuncId, task->func, plan->workBytes);
-        NCCLCHECK(ncclAddProxyOpIfNeeded(comm, plan, &proxyOp));
+        NCCLCHECK(ncclAddProxyOpIfNeeded(comm, plan, &proxyOp, task->regBufType));
       }
     } else {
       // not task->isCollnet
@@ -1028,7 +1032,7 @@ static ncclResult_t scheduleCollTasksToPlan(struct ncclComm* comm, struct ncclKe
         // Coverity reports "proxyOp->connection" as being possibly uninitialized.  It's hard to
         // determine if that's actually true but it's also not clear if that would be an issue.
         // coverity[uninit_use_in_call:FALSE]
-        NCCLCHECK(ncclAddProxyOpIfNeeded(comm, plan, proxyOp));
+        NCCLCHECK(ncclAddProxyOpIfNeeded(comm, plan, proxyOp, task->regBufType));
       }
     }
 
@@ -1382,7 +1386,8 @@ static ncclResult_t addP2pToPlan(struct ncclComm* comm, struct ncclKernelPlan* p
         proxyOps[dir].nChannels = nChannels[dir];
         proxyOps[dir].nPeers = a2aMaxPeers;
         proxyOps[dir].minPeers = a2aMinPeers;
-        NCCLCHECKGOTO(ncclAddProxyOpIfNeeded(comm, plan, &proxyOps[dir]), ret, cleanup);
+        const int reg = (ipcRegistered[dir] ? NCCL_IPC_REG_BUFFER : 0) | (netRegistered[dir] ? NCCL_NET_REG_BUFFER : 0);
+        NCCLCHECKGOTO(ncclAddProxyOpIfNeeded(comm, plan, &proxyOps[dir], reg), ret, cleanup);
       }
     }
   }
@@ -1974,6 +1979,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
           }
         }
 
+        if (!plan->isSymColl) plan->buffers.table = comm->devComm;
         finishPlan(comm, plan);
         if (plan->workBytes != 0) {
           if (plan->kernelFn != nullptr) {
@@ -1983,6 +1989,9 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
           nPlans += 1;
         }
       }
+      if (plan->isRma) plan->buffers.route = ncclBufferRma;
+      if (plan->isCeColl) plan->buffers.route = ncclBufferCe;
+      if (ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_ALLOC, ncclDebugMask)) ncclBufferPlanReport(comm, plan);
 #ifdef NCCL_BUFFER_PLAN_TRACE
       ncclBufferPlanEnd(comm, plan);
 #endif

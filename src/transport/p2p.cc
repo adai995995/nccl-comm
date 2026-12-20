@@ -764,7 +764,9 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
   char* buff = (char*)(remDevMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     if (info->deferSimple && p == NCCL_PROTO_SIMPLE) {
-      send->conn.buffs[p] = resources->simple.resolve();
+      auto& slot = send->conn.buffs[p];
+      slot = nullptr; // A deferred connection is populated by ncclP2pPublishSimple.
+      if (resources->simple.view && !resources->simple.publish(slot, comm->buffSizes[p])) return ncclInternalError;
     } else if (info->read && p == NCCL_PROTO_SIMPLE) {
       /* For P2P Read the SIMPLE buffer is local (ncclSendMem) */
       if (resources->sendDevMem == NULL) return ncclInternalError; // We should not use read + memcpy
@@ -836,7 +838,9 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
   char* buff = (char*)(resources->recvDevMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     if ((resources->deferred || resources->simple.view) && p == NCCL_PROTO_SIMPLE) {
-      recv->conn.buffs[p] = resources->simple.resolve();
+      auto& slot = recv->conn.buffs[p];
+      slot = nullptr; // A deferred connection is populated by ncclP2pPublishSimple.
+      if (resources->simple.view && !resources->simple.publish(slot, comm->buffSizes[p])) return ncclInternalError;
     } else if (info->read && p == NCCL_PROTO_SIMPLE) {
       if (remDevMem == NULL) return ncclInternalError; // We should not use read + memcpy
       /* For P2P Read the SIMPLE buffer is remote (ncclSendMem) */
@@ -943,6 +947,12 @@ bool ncclP2pMissingSimple(const ncclConnector* connector) {
   if (connector->transportComm != &p2pTransport.recv && connector->transportComm != &p2pTransport.send) return false;
   auto* resources = static_cast<p2pResources*>(connector->transportResources);
   return resources && resources->deferred;
+}
+
+bool ncclP2pCheckFixedBuffer(const ncclConnector* connector, size_t bytes, bool* fixed) {
+  const auto* r = static_cast<const p2pResources*>(connector->transportResources);
+  *fixed = r && r->simple.view;
+  return !*fixed || r->simple.matches(connector->conn.fixedBuffer<NCCL_PROTO_SIMPLE>(), bytes);
 }
 
 const void* ncclP2pSimpleOwner(const ncclConnector* connector) {
@@ -1254,7 +1264,7 @@ ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, nccl
   auto* devPeer = comm->channels[channel].devPeersHostPtr[peer];
   auto& dst = send ? devPeer->send[0] : devPeer->recv[0];
   auto& src = connector->conn.buffs[NCCL_PROTO_SIMPLE];
-  src = r->simple.resolve();
+  if (!r->simple.publish(src, comm->buffSizes[NCCL_PROTO_SIMPLE])) return ncclInternalError;
   CUDACHECK(cudaMemcpyAsync(&dst.buffs[NCCL_PROTO_SIMPLE], &src, sizeof(src), cudaMemcpyHostToDevice, stream));
   r->deferred = false;
   INFO(NCCL_ALLOC, "P2P_SIMPLE ready channel=%d peer=%d send=%d offset=%zu", channel, peer, int(send), r->simple.offset);

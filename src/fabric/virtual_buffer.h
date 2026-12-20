@@ -30,6 +30,23 @@ struct ncclVirtualBuffer {
     return view ? static_cast<char*>(view->base) + offset : nullptr;
   }
 
+  // A descriptor can be published once during setup. A plan only checks
+  // the binding. In particular it never mutates a captured descriptor.
+  bool valid(size_t length) const {
+    return view && view->base && length && bytes == length && bytes <= view->bytes &&
+           offset <= view->bytes - bytes && offset % bytes == 0;
+  }
+
+  bool publish(char*& slot, size_t length) const {
+    if (!valid(length) || (slot && slot != resolve())) return false;
+    slot = resolve();
+    return true;
+  }
+
+  bool matches(const char* slot, size_t length) const {
+    return valid(length) && slot == resolve();
+  }
+
   // Transfer the held reference to the transport's release routine.
   View* detach() {
     View* previous = view;

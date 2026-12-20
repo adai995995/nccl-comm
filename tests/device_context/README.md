@@ -726,3 +726,33 @@ and share a warp. Compare operator latency only with tracing disabled.
 Check the fraction of granted FIFO steps with `check_p2p_endpoints.py`.
 An independent pool can fall back to ordinary credit on uncovered edges
 even when `NCCL_P2P_SIMPLE_GRANT=1`.
+
+### Fixed buffer plans
+
+Build with the default credit settings. The plan records work protocols and
+registration types even when there is no proxy endpoint, then validates each
+fixed P2P SIMPLE slot on the first connector walk. Native and fixed channel
+masks may overlap. The kernel consumes the original device peer table, and
+graph captures retain the same communicator-owned addresses. Symmetric GIN
+kernels instead capture their own DevComm resource handles. User kernels
+issuing GIN operations directly keep their original window lifetimes.
+
+Run the host checks from the repository root without a CUDA driver.
+
+```sh
+c++ -std=c++17 -O2 -Wall -Wextra -Isrc/fabric tests/device_context/test_virtual_buffer.cc -o /tmp/test_fixed_buffers
+/tmp/test_fixed_buffers
+```
+
+For a diagnostic run set `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=ALLOC,TUNING`.
+With `NCCL_P2P_SIMPLE_POOL=1`, force Ring/Simple and P2P Write on eligible
+peers to check for nonzero `fixed` in the BufferPlan lines. Repeat during
+graph capture and check `graph=1`. A replay reuses the captured plan.
+The counts describe references to available slots and do not measure
+payload traffic, allocation count or memory savings.
+
+On a GIN-capable system, run a symmetric-window ReduceScatter with
+`NCCL_SYM_GIN_KERNELS_ENABLE=1` and
+`NCCL_SYM_KERNEL=ReduceScatter:ReduceScatter_RailA2A_LsaLD`. Check for
+both the scheduled kernel name and `route=gin-rail`. Validate the data in
+eager and replay modes. Disable diagnostic logging before measuring latency.

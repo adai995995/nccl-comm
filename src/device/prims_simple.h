@@ -659,9 +659,9 @@ private:
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
 #ifdef NCCL_P2P_CREDITS
-      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+      connEltsFifo = (T*)(slice ? slice : conn->fixedBuffer<NCCL_PROTO_SIMPLE>());
 #else
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
 #endif
       if (conn->connFifo != nullptr) {
         flags |= ConnFifoEnabled;
@@ -709,9 +709,9 @@ private:
     if (flags & RolePostSend) {
       connStepPtr = conn->tail;
 #ifdef NCCL_P2P_CREDITS
-      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+      connEltsFifo = (T*)(slice ? slice : conn->fixedBuffer<NCCL_PROTO_SIMPLE>());
 #else
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
 #endif
     }
     if (flags & RoleWaitSend) {
@@ -733,9 +733,9 @@ private:
       connStepCache = loadStepValue(connStepPtr);
       connStepSize = conn->stepSize / sizeof(T);
 #ifdef NCCL_P2P_CREDITS
-      connEltsFifo = (T*)(slice ? slice : conn->buffs[NCCL_PROTO_SIMPLE]);
+      connEltsFifo = (T*)(slice ? slice : conn->fixedBuffer<NCCL_PROTO_SIMPLE>());
 #else
-      connEltsFifo = (T*)conn->buffs[NCCL_PROTO_SIMPLE];
+      connEltsFifo = (T*)conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
 #endif
       if (Direct) {
         if (ipcRegFlag) {
@@ -938,7 +938,7 @@ public:
         struct ncclPatPeer* peer = recvDims + tid;
         struct ncclConnInfo* conn = peer->conn = ncclShmem.channel.peers[recvPeer]->recv + connIndexRecv;
         peer->step = conn->step;
-        peer->buff = conn->buffs[NCCL_PROTO_SIMPLE];
+        peer->buff = conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
         peer->stepCache = loadStepValue(peer->tailPtr = conn->tail);
         peer->headPtr = conn->head;
         peer->accSize = 0;
@@ -948,7 +948,7 @@ public:
         conn = peer->conn = ncclShmem.channel.peers[sendPeer]->send + connIndexSend;
         peer->step = conn->step;
         peer->connFifo = conn->connFifo;
-        peer->buff = conn->buffs[NCCL_PROTO_SIMPLE];
+        peer->buff = conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
         peer->stepCache = loadStepValue(peer->headPtr = conn->head);
         peer->tailPtr = conn->tail;
         peer->accSize = 0;

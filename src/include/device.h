@@ -103,7 +103,14 @@ static_assert(NCCL_LL_CLEAN_MASK % NCCL_STEPS == 0, "Invalid NCCL_LL_CLEAN_MASK 
 
 struct ncclConnInfo {
   // Regular comm mechanism
+  // Fixed buffer descriptor table. Indexed by the channel, peer, direction
+  // and connection already selected by the work. Keep the layout unchanged.
   char* buffs[NCCL_NUM_PROTOCOLS]; // Local for recv, remote for send
+  template<int Protocol>
+  __host__ __device__ inline char* fixedBuffer() const {
+    static_assert(Protocol >= 0 && Protocol < NCCL_NUM_PROTOCOLS, "invalid protocol");
+    return buffs[Protocol];
+  }
   void* mhandles[NCCL_NUM_PROTOCOLS];
   uint64_t* tail;     // Local for recv, remote for send
   uint64_t* head;     // Local for send, remote for recv

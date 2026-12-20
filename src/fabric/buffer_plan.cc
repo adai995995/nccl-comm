@@ -1,11 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "comm.h"
+#include "transport.h"
 #include "fabric/buffer_plan.h"
 
+// Compile each actual edge on the first scheduler traversal, before
+// finishPlan. Fixed slots use the table already indexed by channel, peer,
+// direction, connection index and protocol. Do not allocate a second table,
+// replay the proxy walk, or republish a pointer on a live connector.
+bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, const ncclConnector* c, const ncclProxyOp* op,
+                            int peer, bool send, int index) {
+  bool fixed = false;
+  if (op->protocol == NCCL_PROTO_SIMPLE && index == 0 && peer < comm->nRanks &&
+      c->transportComm == (send ? &p2pTransport.send : &p2pTransport.recv)) {
+    const auto& channel = comm->channels[op->channelId];
+    if (!ncclP2pCheckFixedBuffer(c, comm->buffSizes[NCCL_PROTO_SIMPLE], &fixed) ||
+        (fixed && (!channel.devPeersHostPtr || !channel.devPeersHostPtr[peer]))) {
+      WARN("Invalid fixed SIMPLE slot for op %llu channel %d peer %d send %d",
+           (unsigned long long)op->opCount, int(op->channelId), peer, int(send));
+      return false;
+    }
+  }
+  plan->buffers.edge(op->channelId, send, fixed);
+  return true;
+}
+
+void ncclBufferPlanReport(const ncclComm* comm, const ncclKernelPlan* plan) {
+  const auto& b = plan->buffers;
+  const char* route = b.route == ncclBufferRma ? "rma" : b.route == ncclBufferCe ? "ce" :
+    b.route == ncclBufferGinRail ? "gin-rail" : b.route == ncclBufferGinDirect ? "gin-direct" :
+    b.route == ncclBufferGenk ? "genk" : b.route == ncclBufferSymmetric ? "symmetric" : "connectors";
+  INFO(NCCL_ALLOC, "BufferPlan rank=%d graph=%d route=%s channels=%llx edges=%u fixed=%u reg=%x protocols=%x "
+       "recv=%llx send=%llx native=%llx registered=%llx",
+       comm->rank, int(plan->persistent), route, (unsigned long long)plan->channelMask,
+       b.edges, b.fixed, unsigned(b.registration), unsigned(b.protocols),
+       (unsigned long long)b.fixedChannels[0], (unsigned long long)b.fixedChannels[1],
+       (unsigned long long)b.nativeChannels, (unsigned long long)b.registeredChannels);
+}
+
+
 #ifdef NCCL_BUFFER_PLAN_TRACE
-#include "comm.h"
 #include "alloc.h"
 #include "param.h"
-#include "transport.h"
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>

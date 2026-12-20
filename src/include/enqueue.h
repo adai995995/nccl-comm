@@ -82,7 +82,8 @@ void ncclAddWorkBatchToPlan(struct ncclComm* comm, struct ncclKernelPlan* plan, 
                             enum ncclDevWorkType workType, int devFuncId, int progressSlot, uint32_t workOffset,
                             int p2pEpoch = -1, int p2pRound = -1, bool newBatch = false);
 
-ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclProxyOp* op);
+ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan* plan, struct ncclProxyOp* op,
+                                     int regBufType = 0);
 
 ncclResult_t ncclGetRegBuff(struct ncclComm* comm, struct ncclTaskColl* info, int* regBuff);
 

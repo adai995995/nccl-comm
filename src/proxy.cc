@@ -719,8 +719,15 @@ static ncclResult_t ncclLocalOpAppend(struct ncclComm* comm, struct ncclProxyCon
   return ncclSuccess;
 }
 
+// Passed only by the planning traversal, never by a graph host callback.
+struct ProxyInquiry {
+  bool* needed;
+  ncclKernelPlan* plan;
+};
+
+template<bool Planning>
 static ncclResult_t SaveProxy(struct ncclComm* comm, struct ncclChannel* channel, int type, int peer,
-                              struct ncclProxyOp* op, int connIndex, bool* justInquire) {
+                              struct ncclProxyOp* op, int connIndex, ProxyInquiry* justInquire) {
   if (peer < 0) return ncclSuccess;
 
   struct ncclChannelPeer* peerComm = channel->peers[peer];
@@ -730,14 +737,17 @@ static ncclResult_t SaveProxy(struct ncclComm* comm, struct ncclChannel* channel
          peer, channel->id, connIndex);
     return ncclInternalError;
   }
+  if (Planning && justInquire->plan &&
+      !ncclBufferPlanBindEdge(comm, justInquire->plan, connector, op, peer, type == proxySend, connIndex))
+    return ncclInternalError;
 #ifdef NCCL_BUFFER_PLAN_TRACE
   // Inspect only the initial query. Direct GPU peers have no progress callback.
-  if (justInquire) ncclBufferPlanObserve(comm, connector, op, peer, type == proxySend, connIndex);
+  if (Planning) ncclBufferPlanObserve(comm, connector, op, peer, type == proxySend, connIndex);
 #endif
   if (connector->proxyConn.proxyProgress == NULL) return ncclSuccess;
 
-  if (justInquire) {
-    *justInquire = true;
+  if (Planning) {
+    *justInquire->needed = true;
   } else {
     op->peer = peer;
     NCCLCHECK(ncclLocalOpAppend(comm, &connector->proxyConn, op));
@@ -756,12 +766,11 @@ static int nvlsDensePeer(struct ncclComm* comm, int node, int denseLocalRank) {
   return comm->denseToUserRank == nullptr ? densePeer : comm->denseToUserRank[densePeer];
 }
 
-// justInquire != nullptr means don't actually do anything, just assertain need of
-// ncclProxySaveOp for this op.
-ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool* justInquire) {
+// Specialize the two traversals so graph replay never checks the plan.
+template<bool Planning>
+static ncclResult_t walkProxyPeers(ncclComm* comm, ncclProxyOp* op, ProxyInquiry* justInquire) {
   struct ncclChannel* channel = &comm->channels[op->channelId];
   bool needProxy = false;
-  if (justInquire) *justInquire = false;
   switch (op->pattern) {
   case ncclPatternRing:
   case ncclPatternRingTwice:
@@ -774,14 +783,14 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
         op->nsteps = op->specifics.bcast.recvSlices;
         if (op->nsteps == 0) needProxy = false;
       }
-      if (needProxy) NCCLCHECK(SaveProxy(comm, channel, proxyRecv, ring->prev, op, 0, justInquire));
+      if (needProxy) NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, ring->prev, op, 0, justInquire));
 
       needProxy = NeedProxy(proxySend, op->pattern, op->root, ring, comm->nRanks);
       if (op->coll == ncclFuncAllGatherV && op->pattern == ncclPatternRing) {
         op->nsteps = op->specifics.bcast.sendSlices;
         if (op->nsteps == 0) needProxy = false;
       }
-      if (needProxy) NCCLCHECK(SaveProxy(comm, channel, proxySend, ring->next, op, 0, justInquire));
+      if (needProxy) NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, ring->next, op, 0, justInquire));
     }
     break;
   case ncclPatternTreeUp:
@@ -792,46 +801,46 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
         // Tree up
         struct ncclTree* tree = &channel->tree;
         for (int i = 0; i < NCCL_MAX_TREE_ARITY; i++) {
-          NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->down[i], op, 0, justInquire));
+          NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, tree->down[i], op, 0, justInquire));
         }
-        NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->up, op, 0, justInquire));
+        NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, tree->up, op, 0, justInquire));
       }
       if (op->pattern != ncclPatternTreeUp) {
         // Tree down
         struct ncclTree* tree = &channel->tree;
         for (int i = 0; i < NCCL_MAX_TREE_ARITY; i++) {
-          NCCLCHECK(SaveProxy(comm, channel, proxySend, tree->down[i], op, 0, justInquire));
+          NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, tree->down[i], op, 0, justInquire));
         }
-        NCCLCHECK(SaveProxy(comm, channel, proxyRecv, tree->up, op, 0, justInquire));
+        NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, tree->up, op, 0, justInquire));
       }
     }
     break;
   case ncclPatternCollnetChain:
     {
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->collnetChain.up, op, 1, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->collnetChain.up, op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->collnetChain.up, op, 1, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->collnetChain.up, op, 0, justInquire));
     }
     break;
   case ncclPatternCollnetDirect:
     {
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->collnetDirect.out, op, 1, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->collnetDirect.out, op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->collnetDirect.out, op, 1, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->collnetDirect.out, op, 0, justInquire));
     }
     break;
   case ncclPatternNvls:
     {
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->nvls.out, op, 1, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->nvls.out, op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->nvls.out, op, 1, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->nvls.out, op, 0, justInquire));
     }
     break;
   case ncclPatternNvlsTree:
     {
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->nvls.treeDown[1], op, 0, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->nvls.treeDown[2], op, 0, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->nvls.treeUp, op, 0, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->nvls.treeDown[1], op, 0, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxySend, channel->nvls.treeDown[2], op, 0, justInquire));
-      NCCLCHECK(SaveProxy(comm, channel, proxyRecv, channel->nvls.treeUp, op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->nvls.treeDown[1], op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->nvls.treeDown[2], op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->nvls.treeUp, op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->nvls.treeDown[1], op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxySend, channel->nvls.treeDown[2], op, 0, justInquire));
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, proxyRecv, channel->nvls.treeUp, op, 0, justInquire));
     }
     break;
   case ncclPatternPatUp:
@@ -861,13 +870,13 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
           int sendNode = (nodeId + (1 << i)) % nNodes;
           int sendPeer = nvlsDensePeer(comm, sendNode, denseLocalRank);
           op->nsteps = nstepsSend[i];
-          NCCLCHECKGOTO(SaveProxy(comm, channel, proxySend, sendPeer, op, 0, justInquire), result, exit_pat_up);
+          NCCLCHECKGOTO(SaveProxy<Planning>(comm, channel, proxySend, sendPeer, op, 0, justInquire), result, exit_pat_up);
         }
         if (nstepsRecv[i]) {
           int recvNode = (nodeId - (1 << i) + nNodes) % nNodes;
           int recvPeer = nvlsDensePeer(comm, recvNode, denseLocalRank);
           op->nsteps = nstepsRecv[i];
-          NCCLCHECKGOTO(SaveProxy(comm, channel, proxyRecv, recvPeer, op, 0, justInquire), result, exit_pat_up);
+          NCCLCHECKGOTO(SaveProxy<Planning>(comm, channel, proxyRecv, recvPeer, op, 0, justInquire), result, exit_pat_up);
         }
       }
     exit_pat_up:
@@ -903,13 +912,13 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
           int sendNode = (nodeId - (1 << i) + nNodes) % nNodes;
           int sendPeer = nvlsDensePeer(comm, sendNode, denseLocalRank);
           op->nsteps = nstepsSend[i];
-          NCCLCHECKGOTO(SaveProxy(comm, channel, proxySend, sendPeer, op, 0, justInquire), result, exit_pat_down);
+          NCCLCHECKGOTO(SaveProxy<Planning>(comm, channel, proxySend, sendPeer, op, 0, justInquire), result, exit_pat_down);
         }
         if (nstepsRecv[i]) {
           int recvNode = (nodeId + (1 << i)) % nNodes;
           int recvPeer = nvlsDensePeer(comm, recvNode, denseLocalRank);
           op->nsteps = nstepsRecv[i];
-          NCCLCHECKGOTO(SaveProxy(comm, channel, proxyRecv, recvPeer, op, 0, justInquire), result, exit_pat_down);
+          NCCLCHECKGOTO(SaveProxy<Planning>(comm, channel, proxyRecv, recvPeer, op, 0, justInquire), result, exit_pat_down);
         }
       }
     exit_pat_down:
@@ -922,12 +931,19 @@ ncclResult_t ncclProxySaveOp(struct ncclComm* comm, struct ncclProxyOp* op, bool
   case ncclPatternRecv:
     {
       if (op->root == comm->rank) return ncclSuccess;
-      NCCLCHECK(SaveProxy(comm, channel, op->pattern == ncclPatternSend ? proxySend : proxyRecv, op->root, op, 1,
+      NCCLCHECK(SaveProxy<Planning>(comm, channel, op->pattern == ncclPatternSend ? proxySend : proxyRecv, op->root, op, 1,
                           justInquire));
     }
     break;
   }
   return ncclSuccess;
+}
+
+ncclResult_t ncclProxySaveOp(ncclComm* comm, ncclProxyOp* op, bool* needed, ncclKernelPlan* plan) {
+  if (!needed) return walkProxyPeers<false>(comm, op, nullptr);
+  *needed = false;
+  ProxyInquiry query{needed, plan};
+  return walkProxyPeers<true>(comm, op, &query);
 }
 
 static ncclResult_t removeOp(struct ncclProxyProgressState* state, struct ncclProxyArgs** opPtr,

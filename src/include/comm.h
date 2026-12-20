@@ -10,6 +10,7 @@
 
 // #include "transport.h"
 #include "p2p.h"
+#include "fabric/buffer_plan.h"
 #include "collectives.h"
 #include "nccl_tuner.h"
 #include "proxy.h"
@@ -438,6 +439,9 @@ struct ncclKernelPlan {
   struct ncclProfilerEventRef groupApiEventHandle;
   struct ncclProfilerEventRef kernelLaunchEventHandle;
   struct ncclProfilerEventRef groupEventHandle;
+
+  // Keep planning-only data out of the fields used by graph callbacks.
+  ncclBufferPlan buffers;
 };
 
 ////////////////////////////////////////////////////////////////////////////////

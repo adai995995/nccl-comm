@@ -197,6 +197,7 @@ struct ncclP2pSimpleImport {
 };
 ncclResult_t ncclP2pPoolPrepare(ncclComm* comm);
 void ncclP2pPoolDestroy(ncclComm* comm);
+bool ncclP2pCheckFixedBuffer(const ncclConnector*, size_t bytes, bool* fixed);
 const void* ncclP2pSimpleOwner(const ncclConnector* connector);
 ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
 ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
