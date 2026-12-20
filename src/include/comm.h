@@ -182,6 +182,7 @@ struct ncclSharedResources {
 
   /* proxy related shared res */
   struct ncclProxyState* proxyState;
+  uint64_t registryId = 0; // Assigned by the owning CUDA context on first publication.
 };
 
 struct ncclChannel {
@@ -960,6 +961,7 @@ struct ncclComm {
   struct ncclIntruQueue<struct ncclMemManagerTask, &ncclMemManagerTask::next> suspendTaskQueue;
   struct ncclIntruQueue<struct ncclMemManagerTask, &ncclMemManagerTask::next> resumeTaskQueue;
 
+  ncclCommRegistryEntry registryEntry;
   uint64_t endMagic;
 };
 

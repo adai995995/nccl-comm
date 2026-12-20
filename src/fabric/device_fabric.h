@@ -56,6 +56,7 @@ ncclResult_t ncclDeviceFabricTryBindIndependent(struct ncclComm* comm, bool cuMe
 
 // Propagate boundFabric reference to a splitShare child communicator.
 void ncclDeviceFabricBindFromParent(struct ncclComm* child, struct ncclComm* parent);
+void ncclCommRegistryPublish(struct ncclComm* comm);
 
 // Publish a newly initialized root communicator's resources into an available
 // DeviceFabric slot on the current CUDA context.

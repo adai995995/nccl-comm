@@ -312,6 +312,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
+  if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceFree(comm);
 #endif
@@ -566,6 +567,7 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
   CUDACHECK(cudaGetDevice(&comm->cudaDev));
   NCCLCHECK(ncclCudaContextTrack(&comm->context, comm->config.launchOrderImplicit, comm->commHash,
                                  comm->cudaDev, kernelTime));
+  comm->context->commRegistry.begin(&comm->registryEntry, comm->commHash, rank, ndev);
   comm->deviceFacts = comm->context->facts;
   comm->compCap = comm->deviceFacts->compCap;
   comm->cudaArch = comm->deviceFacts->cudaArch;
@@ -2451,7 +2453,8 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
          comm->cudaDev);
   }
 
-  // update communicator state
+  // Finish the registry record before exposing successful initialization.
+  ncclCommRegistryPublish(comm);
   COMPILER_ATOMIC_STORE(&comm->initState, ncclSuccess, std::memory_order_release);
   timers[TIMER_INIT_TOTAL] = clockNano() - timers[TIMER_INIT_TOTAL];
 
@@ -2494,7 +2497,10 @@ exit:
   free(parentRanks);
   return res;
 fail:
-  COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
+  if (comm) {
+    if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
+    COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
+  }
   goto exit;
 }
 
@@ -3371,6 +3377,7 @@ fail:
 static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
   struct ncclCommFinalizeAsyncJob* job = (struct ncclCommFinalizeAsyncJob*)job_;
   ncclComm_t comm = job->comm;
+  if (comm->context) comm->context->commRegistry.retire(&comm->registryEntry);
   ncclResult_t ret = ncclSuccess, drainStatus = ncclSuccess, stopStatus;
 
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), ret, fail);
@@ -3520,6 +3527,7 @@ fail:
 static ncclResult_t commReclaim(struct ncclAsyncJob* job_) {
   struct ncclCommFinalizeAsyncJob* job = (struct ncclCommFinalizeAsyncJob*)job_;
   ncclComm_t comm = job->comm;
+  if (comm->context) comm->context->commRegistry.retire(&comm->registryEntry);
   ncclResult_t ret = ncclSuccess;
 
   if (comm->intraComm0 != NULL) {
@@ -3661,6 +3669,7 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
   ncclComm_t comm = job->comm;
   ncclResult_t res = ncclSuccess;
   NCCLCHECKGOTO(PtrCheck(comm, "CommRevokeAsync", "comm"), res, exit);
+  if (comm->context) comm->context->commRegistry.retire(&comm->registryEntry);
   INFO(NCCL_DESTROY, "CommRevokeAsync START comm %p rank %d nRanks %d nNodes %d localRank %d cudaDev %d", comm,
        comm->rank, comm->nRanks, comm->nNodes, comm->localRank, comm->cudaDev);
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), res, exit);

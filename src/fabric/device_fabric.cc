@@ -688,6 +688,14 @@ void ncclDeviceFabricBindFromParent(struct ncclComm* child, struct ncclComm* par
   }
 }
 
+// Record the final binding, including split children and standalone communicators.
+// Slot hints and the original owner can both be stale by this point.
+void ncclCommRegistryPublish(struct ncclComm* comm) {
+  int slot = comm->boundFabric ? static_cast<int>(comm->boundFabric->fabricId) : 0;
+  comm->context->commRegistry.publish(&comm->registryEntry, &comm->sharedRes->registryId,
+                                      comm->localRanks, comm->nNodes, slot);
+}
+
 ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
   if (!ncclFabricShareEnabled() || comm == nullptr || comm->context == nullptr) return ncclSuccess;
   if (!comm->reservedSlot || !comm->sharedRes || !comm->sharedRes->dynamicPeers) return ncclSuccess;
@@ -789,6 +797,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     (void)cb->fn(comm, cb);
   }
   NCCLCHECK(ncclRegInvalidateTransport(comm));
+  comm->context->commRegistry.unbind(&comm->registryEntry);
   ncclFabricForget(comm);
 
   bool chanWasInited[MAXCHANNELS] = {};
@@ -1042,6 +1051,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   NCCLCHECK(ncclStrongStreamSynchronize(&newShared->deviceStream));
   NCCLCHECK(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
                                       comm->localRankToRank[0]));
+  ncclCommRegistryPublish(comm);
   return ncclSuccess;
 }
 

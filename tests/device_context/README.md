@@ -895,3 +895,40 @@ are requested SIMPLE payload capacity. A missing range can still require
 a dedicated allocation. Count dedicated banks, other protocols and allocator
 rounding separately when reporting total GPU memory. Disable logging
 before comparing performance.
+
+### Communicators per CUDA context (4.4-B, part 1)
+
+The internal registry records communicators before the first launch. A
+resource ID identifies an actual shared resource instance within that
+context. It does not indicate a buffer lease or give permission to write.
+A caller must keep the context alive throughout a snapshot. Query the
+count, allocate outside the registry lock, then retry if the count grew.
+Never send a local ID to another rank for matching.
+
+The CPU test checks rollback, rebinding, concurrent snapshots, address
+reuse and teardown. Run from the repository root.
+
+```sh
+c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_comm_registry.cc \
+  src/fabric/comm_registry.cc -o /tmp/test_comm_registry
+/tmp/test_comm_registry
+```
+
+On Linux with two compatible GPUs, use the same build options as the
+static library. The probe links into the test executable only. No new
+NCCL API or environment variable is required.
+
+```sh
+make -j src.build
+make -C src -f Makefile -f ../tests/device_context/comm_registry.mk test-comm-registry
+for share in 0 1; do
+  NCCL_RAS_ENABLE=0 NCCL_FABRIC_TRACK=0 NCCL_FABRIC_RECLAIM=0 NCCL_BUFFER_MANAGER=0 \
+    NCCL_FABRIC_SLOTS=1 NCCL_FABRIC_SHARE=$share NCCL_CUMEM_ENABLE=1 \
+    NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/bin/test_comm_registry_cuda
+done
+```
+
+Each GPU sees exactly its own two communicators. The test checks the
+actual binding, finalizes the newer communicator and destroys it first.
+The older communicator retains its original IDs. Look for one
+`CommRegistry: empty at context teardown` per context in each run.

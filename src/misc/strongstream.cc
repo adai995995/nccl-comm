@@ -182,6 +182,9 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     while (*pp != cxt) pp = &(*pp)->next;
     *pp = cxt->next; // remove from list
     lock.unlock();
+    const size_t remaining = cxt->commRegistry.snapshot(nullptr, 0);
+    if (remaining) WARN("CommRegistry: %zu communicators still registered at context teardown", remaining);
+    else INFO(NCCL_INIT, "CommRegistry: empty at context teardown");
     // Destroy resources held in cxt
     ncclDeviceFabricDestroyRegistry(cxt);
     ncclControlSlabPoolDestroy(cxt);

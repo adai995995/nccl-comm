@@ -12,6 +12,7 @@
 #include "checks.h"
 #include "device_env.h"
 #include "fabric/buffer_prepare.h"
+#include "fabric/comm_registry.h"
 
 #include <cuda.h>
 #include <cuda_runtime.h>
@@ -161,6 +162,7 @@ struct ncclCudaContext {
   bool launchOrderImplicitEverEnabled;
   bool launchOrderImplicitEverDisabled;
   struct ncclStrongStream launchOrder;
+  ncclCommRegistry commRegistry;
 };
 
 #endif
