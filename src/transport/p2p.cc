@@ -14,6 +14,7 @@
 #include "transport.h"
 #include "fabric/buffer_manager.h"
 #include "fabric/p2p_pool.h"
+#include "fabric/resource_registry.h"
 #include "fabric/virtual_buffer.h"
 #include "bootstrap.h"
 #include "mem_manager.h"
@@ -852,6 +853,13 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
       recv->conn.buffs[p] = buff;
       buff += comm->buffSizes[p];
     }
+  }
+  // Record the receiver's published slice once. The send-side import
+  // contributes no allocation to the sender's context.
+  const auto& simple = resources->simple;
+  if (simple.view && simple.view->allocation.published) {
+    comm->context->resourceRegistry.bind(recv, simple.view->allocation.id, NCCL_PROTO_SIMPLE,
+                                         simple.offset, simple.bytes);
   }
   return ncclSuccess;
 }

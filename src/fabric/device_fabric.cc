@@ -215,6 +215,8 @@ void ncclFabricFreePeerPages(ncclComm* comm) {
         for (int i = 0; i < kPeerPageSize; ++i) {
           auto& peer = page.host[i];
           for (int b = 0; b < NCCL_MAX_CONNS; ++b) {
+            comm->context->resourceRegistry.disconnect(peer.send + b);
+            comm->context->resourceRegistry.disconnect(peer.recv + b);
             if (peer.send[b].transportComm) (void)peer.send[b].transportComm->free(comm, peer.send + b);
             if (peer.recv[b].transportComm) (void)peer.recv[b].transportComm->free(comm, peer.recv + b);
           }
@@ -993,6 +995,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
         for (int i = 0; i < comm->p2pnChannelsPerPeer; i++) {
           int ch = ncclP2pChannelForPart(comm->p2pnChannels, base, i);
           if (comm->channels[ch].id == -1) NCCLCHECK(initChannel(comm, ch));
+          ncclFabricUse(comm, ch, peer, true, 1);
           comm->channels[ch].peers[peer]->send[1].hasSeen = 1;
           comm->channels[ch].peers[peer]->send[1].p2pOnly = 1;
           comm->connectSend[peer] |= (1ULL << ch);
@@ -1007,6 +1010,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
         for (int i = 0; i < comm->p2pnChannelsPerPeer; i++) {
           int ch = ncclP2pChannelForPart(comm->p2pnChannels, base, i);
           if (comm->channels[ch].id == -1) NCCLCHECK(initChannel(comm, ch));
+          ncclFabricUse(comm, ch, peer, false, 1);
           comm->channels[ch].peers[peer]->recv[1].hasSeen = 1;
           comm->channels[ch].peers[peer]->recv[1].p2pOnly = 1;
           comm->connectRecv[peer] |= (1ULL << ch);

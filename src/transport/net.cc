@@ -8,6 +8,7 @@
 #include "comm.h"
 #include "fabric/buffer_manager.h"
 #include "fabric/net_recv_trace.h"
+#include "fabric/resource_registry.h"
 #include "fabric/virtual_buffer.h"
 #include "net.h"
 #include "graph.h"
@@ -136,6 +137,9 @@ struct sendNetResources {
   ncclNetDeviceType netDeviceType;
   ncclNetDeviceHandle_t* netDeviceHandle;
   size_t maxP2pBytes;
+  ncclResourceRegistry* registry; // Owner context, never copied into the connect map.
+  uint64_t bankId;
+  bool registered[NCCL_NUM_PROTOCOLS];
 };
 
 // One complete, naturally aligned SIMPLE FIFO per ordered receive lane.
@@ -191,6 +195,8 @@ struct recvNetResources {
   ncclNetDeviceType netDeviceType;
   ncclNetDeviceHandle_t* netDeviceHandle;
   size_t maxP2pBytes;
+  ncclResourceRegistry* registry; // Owner context, never copied into the connect map.
+  uint64_t bankId;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   uint64_t traceId;
   int tracePeer;
@@ -542,6 +548,24 @@ struct netRecvConnectArgs {
   ncclNetAttr_t netAttr;
 };
 
+// Publish ranges only after a successful Connect reply and local map setup.
+// A PXN proxy can be in this process but own a different context's allocation.
+template <typename Resources>
+static Resources* bindNetBank(ncclComm* comm, ncclConnector* connector) {
+  auto* connection = connector->proxyConn.connection;
+  if (!connector->proxyConn.sameProcess || !connection ||
+      COMPILER_ATOMIC_LOAD(&connection->state, std::memory_order_acquire) != connConnected) return nullptr;
+  auto* r = static_cast<Resources*>(connection->transportResources);
+  if (!r || !comm->context || r->registry != &comm->context->resourceRegistry) return nullptr;
+  if (r->bankId) {
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
+      if (NCCL_NET_MAP_OFFSET_BANK(&r->map, buffs[p]) != NCCL_NET_MAP_DEVMEM) continue;
+      r->registry->bind(connector, r->bankId, p, r->map.offsets.buffs[p] & NCCL_NET_MAP_MASK_OFFSET, r->buffSizes[p]);
+    }
+  }
+  return r;
+}
+
 static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* connectInfo, int nranks, int rank,
                                 struct ncclConnector* send) {
   struct connectMap* map = (connectMap*)send->transportResources;
@@ -651,6 +675,7 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
     send->proxyConn.proxyProgress = sendProxyProgress;
   }
 
+  bindNetBank<sendNetResources>(comm, send);
   return ncclSuccess;
 }
 
@@ -732,6 +757,10 @@ static ncclResult_t recvConnect(struct ncclComm* comm, struct ncclConnect* conne
     recv->proxyConn.proxyProgress = recvProxyProgress;
   }
 
+  auto* r = bindNetBank<recvNetResources>(comm, recv);
+  if (r && r->simple.view) {
+    r->registry->bind(recv, r->simple.view->allocation.id, NCCL_PROTO_SIMPLE, r->simple.offset, r->simple.bytes);
+  }
   return ncclSuccess;
 }
 
@@ -832,7 +861,10 @@ template <typename Resources>
 static void recordNetBank(ncclProxyState* state, ncclProxyConnection* connection, Resources* resources) {
   auto* map = &resources->map;
   auto& mem = map->mems[NCCL_NET_MAP_DEVMEM];
-  const size_t bytes = netBufferBytes(mem.gpuPtr, mem.size, state->bufferManager != nullptr);
+  const size_t bytes = netBufferBytes(mem.gpuPtr, mem.size, state->bufferManager || resources->registry);
+  if (resources->registry && mem.gpuPtr) {
+    resources->bankId = resources->registry->addNetBank(connection->send, mem.size, ncclCuMemEnable() ? bytes : 0);
+  }
   logNetOwner("alloc", state, connection, resources->channelId, -1, mem.gpuPtr, mem.size, bytes);
   if (!state->bufferManager) return;
   const auto kind = connection->send ? ncclBufferNetSend : ncclBufferNetRecv;
@@ -1062,6 +1094,7 @@ static ncclResult_t sendProxySetup(struct ncclProxyConnection* connection, struc
   resources->channelId = req->channelId;
   resources->connIndex = req->connIndex;
   resources->sameDevice = req->sameDevice;
+  resources->registry = proxyState->bufferPreparation ? proxyState->bufferPreparation->resources : nullptr;
   ncclNetProperties_t props;
   NCCLCHECK(proxyState->ncclNet->getProperties(req->netDev, &props));
   /* DMA-BUF support */
@@ -1110,6 +1143,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->channelId = req->channelId;
   resources->connIndex = req->connIndex;
   resources->sameDevice = req->sameDevice;
+  resources->registry = proxyState->bufferPreparation ? proxyState->bufferPreparation->resources : nullptr;
   ncclNetProperties_t props;
   NCCLCHECK(proxyState->ncclNet->getProperties(req->netDev, &props));
   /* DMA-BUF support */
@@ -1357,6 +1391,7 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
                                              &resources->mhandles[p]));
       }
 
+      resources->registered[p] = true;
       // Copy the mhandle dptr, if implemented
       if (resources->netDeviceHandle && proxyState->ncclNet->getDeviceMr) {
         NCCLCHECK(proxyState->ncclNet->getDeviceMr(resources->netSendComm, resources->mhandles[p],
@@ -1591,7 +1626,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     }
 
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (resources->buffers[p]) {
+      if (resources->registered[p]) {
         NCCLCHECK(proxyState->ncclNet->deregMr(resources->netSendComm, resources->mhandles[p]));
       }
     }
@@ -1604,6 +1639,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
                             mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size,
                             resources->bufferRecord));
+    if (resources->bankId) resources->registry->release(resources->bankId);
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {
@@ -1664,6 +1700,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
                             mems[NCCL_NET_MAP_DEVMEM].cpuPtr, mems[NCCL_NET_MAP_DEVMEM].size,
                             resources->bufferRecord));
+    if (resources->bankId) resources->registry->release(resources->bankId);
     if (!resources->map.sameProcess || ncclCuMemEnable()) {
       // cuMem API support
       if (mems[NCCL_NET_MAP_DEVMEM].size) {

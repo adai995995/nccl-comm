@@ -263,12 +263,26 @@ static ncclResult_t prepareAliases(ncclComm* comm, PoolSetup& setup) {
       const size_t offset = comm->p2pDynamic ? 0 : bytes * o.slice[c];
       ch.ringRecvPage = e.id;
       ch.ringRecvSlots = comm->p2pDynamic ? e.descriptor.size / bytes : 0;
+      // The offer ID identifies a wire layout, not the local allocation.
+      // Only acknowledged offers produce a communicator-specific binding.
+      const ncclP2pAliasPool::Page* owner = nullptr;
+      for (const auto& page : pool->pages) {
+        if (page.id == e.id) {
+          owner = &page;
+          break;
+        }
+      }
       if (comm->p2pDynamic) {
-        for (const auto& p : pool->pages)
-          if (p.id == e.id) ch.ringLeases = p.leases;
-        if (!ch.ringLeases) return ncclInternalError;
+        if (!owner || !owner->leases) return ncclInternalError;
+        ch.ringLeases = owner->leases;
       }
       ch.ringRecvSlice = static_cast<char*>(e.descriptor.directPtr) + offset;
+      if (owner) {
+        // Dynamic plans may select any slice of this page. No lease is implied.
+        comm->context->resourceRegistry.bind(&ch.peers[rank]->recv[0], owner->storage->allocation.id,
+                                             NCCL_PROTO_SIMPLE, offset, comm->p2pDynamic ? e.descriptor.size : bytes,
+                                             comm->registryEntry.row.localId, comm->p2pDynamic);
+      }
 #ifdef NCCL_BUFFER_PLAN_TRACE
       ch.ringOffset = offset;
       ch.ringSource = comm->peerIds[rank];

@@ -864,7 +864,7 @@ P2P and NET requests under an injected test limit. Normal builds do not
 impose that limit.
 
 ```sh
-c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_buffer_prepare.cc -o /tmp/test_buffer_prepare
+c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_buffer_prepare.cc src/fabric/resource_registry.cc -o /tmp/test_buffer_prepare
 /tmp/test_buffer_prepare
 ```
 
@@ -924,6 +924,7 @@ make -C src -f Makefile -f ../tests/device_context/comm_registry.mk test-comm-re
 for share in 0 1; do
   NCCL_RAS_ENABLE=0 NCCL_FABRIC_TRACK=0 NCCL_FABRIC_RECLAIM=0 NCCL_BUFFER_MANAGER=0 \
     NCCL_FABRIC_SLOTS=1 NCCL_FABRIC_SHARE=$share NCCL_CUMEM_ENABLE=1 \
+    NCCL_ALGO=Ring NCCL_PROTO=Simple NCCL_NVLS_ENABLE=0 \
     NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/bin/test_comm_registry_cuda
 done
 ```
@@ -932,3 +933,35 @@ Each GPU sees exactly its own two communicators. The test checks the
 actual binding, finalizes the newer communicator and destroys it first.
 The older communicator retains its original IDs. Look for one
 `CommRegistry: empty at context teardown` per context in each run.
+
+### Physical allocation dependencies per CUDA context (4.4-B, part 2)
+
+The GPU test also launches AllReduce on each communicator. Both must
+appear as users before finalization. Only the older one may appear as a
+user after the newer one has finalized, including when tracking and
+reclaim are off. Check for `ResourceRegistry: empty at context teardown`
+as well as the communicator registry's teardown message.
+
+```sh
+c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_resource_registry.cc \
+  src/fabric/comm_registry.cc src/fabric/resource_registry.cc -o /tmp/test_resource_registry
+/tmp/test_resource_registry
+```
+
+The internal test probe `ncclTestResourceSnapshot` returns a count of
+rows. Retry with a larger array if necessary. Keep the owning context
+alive until the query completes. IDs have meaning only within it.
+
+* Charge capacity once per owner row (`connectionId == 0`). Pool pages
+  report payload capacity. Dedicated NET device banks also report mapped
+  bytes when available. Keep unknown sizes separate in physical totals.
+* Other rows associate a local communicator and a specific connector
+  with a protocol range. Never sum them as additional physical bytes.
+  Multiple ranges may have the same page ID. A candidate range does not
+  prove that a GPU work item acquired or accessed it.
+* `pageId == 0` on a dependency means the local backing is unknown.
+  Coverage includes prepared P2P and NET receive pages and dedicated NET
+  device banks. Remote mappings, other allocators and registrations are
+  outside this total. An owner row can exist before a connector is bound
+  or after its last user exits. A snapshot alone cannot authorize reuse
+  or release.

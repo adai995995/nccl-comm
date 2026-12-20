@@ -163,6 +163,7 @@ struct ncclCudaContext {
   bool launchOrderImplicitEverDisabled;
   struct ncclStrongStream launchOrder;
   ncclCommRegistry commRegistry;
+  ncclResourceRegistry resourceRegistry;
 };
 
 #endif

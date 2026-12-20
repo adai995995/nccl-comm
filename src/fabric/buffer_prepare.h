@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <mutex>
+#include "resource_registry.h"
 
 // Cold path only. The Fabric setup owner / proxy service serializes candidates
 // in its own address and ordering domain. Only disjoint, compatible ranges
@@ -43,6 +44,7 @@ struct ncclBufferPreparation {
   // An optional finite admission limit is used by host tests. Production
   // enforces existing transport layout limits, not a fixed device budget.
   explicit ncclBufferPreparation(size_t limit = SIZE_MAX) : limit(limit) {}
+  ncclResourceRegistry* resources = nullptr;
   ncclPrepareStats snapshot() {
     std::lock_guard<std::mutex> lock(mutex);
     return stats;
@@ -108,6 +110,11 @@ inline void ncclPreparedPage::publish() {
     ++s.commits;
     published = true;
   }
+  if (owner->resources) {
+    auto scope = kind == ncclPrepareNet ? ncclResourceRegistry::NetPool :
+                 kind == ncclPrepareAlias ? ncclResourceRegistry::Alias : ncclResourceRegistry::P2p;
+    owner->resources->addPage(id, scope, bytes);
+  }
   if (owner->trace) owner->trace("commit", *this, nullptr, 0);
 }
 
@@ -125,6 +132,7 @@ inline void ncclPreparedPage::retire() {
       ++s.cancels;
     }
   }
+  if (published && owner->resources) owner->resources->release(id);
   if (owner->trace) owner->trace(published ? "free" : "cancel", *this, nullptr, 0);
   *this = {};
 }

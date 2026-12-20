@@ -34,6 +34,7 @@ public:
   size_t snapshot(ncclCommSnapshot* rows, size_t capacity) const;
 
 private:
+  friend class ncclResourceRegistry; // Read-only join under both registry locks.
   mutable std::mutex mutex;
   ncclCommRegistryEntry* head = nullptr;
   size_t count = 0;

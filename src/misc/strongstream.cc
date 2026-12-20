@@ -56,6 +56,7 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   }
   if (kernelTime) *kernelTime = warmupTime + (clockNano() - start);
   NCCLCHECK(ncclStrongStreamConstruct(&cxt->launchOrder));
+  cxt->bufferPreparation.resources = &cxt->resourceRegistry;
   cxt->bufferPreparation.trace = [](const char* event, const ncclPreparedPage& p,
                                     const ncclBufferDemand* d, unsigned grow) {
     const char* kind = p.kind == ncclPrepareNet ? "net" : p.kind == ncclPrepareAlias ? "alias" : "p2p";
@@ -188,6 +189,8 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     // Destroy resources held in cxt
     ncclDeviceFabricDestroyRegistry(cxt);
     ncclControlSlabPoolDestroy(cxt);
+    if (!cxt->resourceRegistry.empty()) WARN("ResourceRegistry: remaining records at context teardown");
+    else INFO(NCCL_INIT, "ResourceRegistry: empty at context teardown");
     const auto prep = cxt->bufferPreparation.snapshot();
     if (prep.requests) {
       INFO(NCCL_ALLOC, "BUFFER_PREPARE_END context=%p requests=%" PRIu64 " commits=%" PRIu64

@@ -312,6 +312,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
+  ncclFabricForget(comm);
   if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceFree(comm);
@@ -326,7 +327,6 @@ static ncclResult_t commFree(ncclComm_t comm) {
          s.byKind[ncclBufferP2pSend], s.byKind[ncclBufferP2pHeader], s.ranges[NCCL_PROTO_SIMPLE],
          s.ranges[NCCL_PROTO_LL], s.ranges[NCCL_PROTO_LL128], s.ranges[ncclBufferControl]);
   }
-  ncclFabricForget(comm);
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
@@ -2498,6 +2498,7 @@ exit:
   return res;
 fail:
   if (comm) {
+    if (comm->context && comm->registryEntry.row.localId) ncclFabricForget(comm);
     if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
     COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
   }

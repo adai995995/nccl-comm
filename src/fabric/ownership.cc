@@ -23,24 +23,17 @@ NCCL_PARAM(FabricReclaim, "FABRIC_RECLAIM", 0);
 namespace {
 // The pointer denotes exactly one (slot, channel, physical peer, direction,
 // connIndex). Peer pages don't move. Peer IDs and pointers are never sent.
-struct Edge {
-  int peer;
-  int channel;
-  bool send;
-  int index;
-};
+using Edge = ncclResourceRegistry::Edge;
 struct Users {
   unsigned count = 0;
   bool retiring = false;
   bool pinned = false;
 };
-using Dependencies = std::unordered_map<ncclConnector*, Edge>;
 } // namespace
 
 struct ncclFabricLedger {
   std::mutex mutex;
   std::condition_variable changed;
-  std::unordered_map<ncclComm*, Dependencies> byComm;
   std::unordered_map<ncclConnector*, Users> users;
   std::atomic<uint64_t> submitEpoch{0};
 };
@@ -69,12 +62,18 @@ void ncclFabricDeleteLedger(ncclSharedResources* shared) {
 // of one communicator using the same edge contribute only one reference.
 void ncclFabricUse(ncclComm* comm, int channel, int peer, bool send, int index) {
   auto* ledger = comm->sharedRes->fabricLedger;
-  if (!ledger) return;
   auto* p = comm->channels[channel].peers[peer];
   auto* conn = (send ? p->send : p->recv) + index;
-  std::unique_lock<std::mutex> lock(ledger->mutex);
-  ledger->changed.wait(lock, [&] { return !ledger->users[conn].retiring; });
-  if (!ledger->byComm[comm].emplace(conn, Edge{peer, channel, send, index}).second) return;
+  // The optional reclaim ledger serializes a retiring connector with reuse.
+  // It alone maintains counts. All paths share the same set of dependencies.
+  std::unique_lock<std::mutex> lock;
+  if (ledger) {
+    lock = std::unique_lock<std::mutex>(ledger->mutex);
+    ledger->changed.wait(lock, [&] { return !ledger->users[conn].retiring; });
+  }
+  const int id = comm->peerIds ? comm->peerIds[peer] : comm->topParentRanks[peer];
+  if (!comm->context->resourceRegistry.use(comm->registryEntry.row.localId, conn,
+                                          Edge{peer, channel, send, index, id}) || !ledger) return;
   auto& u = ledger->users[conn];
   ++u.count;
   INFO(NCCL_ALLOC, "FABRIC_USE comm=%p slot=%p connector=%p channel=%d peer=%d dir=%s index=%d hit=%d users=%u",
@@ -104,9 +103,8 @@ struct Proposal {
 void drop(ncclComm* comm, std::vector<Candidate>* candidates) {
   auto* ledger = comm->sharedRes->fabricLedger;
   std::lock_guard<std::mutex> lock(ledger->mutex);
-  auto it = ledger->byComm.find(comm);
-  if (it == ledger->byComm.end()) return;
-  for (const auto& item : it->second) {
+  auto edges = comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
+  for (const auto& item : edges) {
     auto* conn = item.first;
     auto& u = ledger->users.at(conn);
     if (comm->context && comm->context->bufferManager && conn->proxyConn.sameProcess &&
@@ -130,7 +128,6 @@ void drop(ncclComm* comm, std::vector<Candidate>* candidates) {
       candidates->push_back({conn, item.second, -1});
     }
   }
-  ledger->byComm.erase(it);
 }
 
 // Only dedicated NET and direct interprocess cuMem P2P have a supported
@@ -201,6 +198,7 @@ ncclResult_t releaseAgreed(ncclComm* comm, std::vector<Candidate>& candidates, i
          e.send ? "send" : "recv", e.index, int(res));
     // Invalidate even on partial failure. A new setup copies the entire
     // ncclConnInfo to this stable device address before any subsequent use.
+    comm->context->resourceRegistry.disconnect(conn);
     *conn = {};
     if (res == ncclSuccess) ++*released;
     else result = res;
@@ -211,12 +209,17 @@ ncclResult_t releaseAgreed(ncclComm* comm, std::vector<Candidate>& candidates, i
 
 void ncclFabricForget(ncclComm* comm) {
   if (comm->sharedRes && comm->sharedRes->fabricLedger) drop(comm, nullptr);
+  else if (comm->context) comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
   comm->fabricReclaim = false;
 }
 
 ncclResult_t ncclFabricFinalizeEdges(ncclComm* comm, bool drained) {
   auto* ledger = comm->sharedRes->fabricLedger;
-  if (!ledger) return ncclSuccess;
+  if (!ledger) {
+    // Finalize retires the same dependencies with tracing and reclaim off.
+    comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
+    return ncclSuccess;
+  }
   std::vector<Candidate> candidates;
   drop(comm, drained ? &candidates : nullptr);
   int released = 0;

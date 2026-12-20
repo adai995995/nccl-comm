@@ -359,6 +359,10 @@ ncclResult_t freeChannel(struct ncclChannel* channel, int nRanks, int collnetNRa
     if (peer) {
       if (ncclAtomicRefCountDecrement(&peer->refCount) == 0) {
         for (int b = 0; b < NCCL_MAX_CONNS; b++) {
+          if (r < nRanks) {
+            comm->context->resourceRegistry.disconnect(peer->send + b);
+            comm->context->resourceRegistry.disconnect(peer->recv + b);
+          }
           if (peer->send[b].transportComm) NCCLCHECK(peer->send[b].transportComm->free(comm, peer->send + b));
           memset(peer->send + b, 0, sizeof(struct ncclConnector));
           if (peer->recv[b].transportComm) NCCLCHECK(peer->recv[b].transportComm->free(comm, peer->recv + b));
