@@ -11,6 +11,7 @@
 #include "utils.h"
 #include "shmutils.h"
 #include "p2p.h"
+#include "p2p_recv_layout.h"
 #include "transport.h"
 #include "fabric/buffer_manager.h"
 #include "fabric/p2p_pool.h"
@@ -20,6 +21,7 @@
 #include "mem_manager.h"
 #include "shm.h"
 #include "register_inline.h"
+#include <atomic>
 #include <vector>
 
 enum p2pType {
@@ -33,7 +35,13 @@ struct ncclP2pBuff {
   void* directPtr;
   size_t size;
   ncclIpcDesc ipcDesc;
-  int headerIndex; // One-based ncclSendMem slice, zero for a dedicated buffer.
+  int headerIndex; // One-based control slice, zero for a dedicated buffer.
+  uint64_t generation; // Distinguish successive control pages at the same VA.
+};
+
+struct ncclP2pRecvReply {
+  ncclP2pBuff data;
+  ncclP2pBuff header;
 };
 
 struct ncclP2pRequest {
@@ -50,8 +58,11 @@ struct p2pConnectInfo {
   uint8_t deferSimple; // Receiver omits SIMPLE from the original allocation.
   uint8_t poolChannel; // One-based channel for a pre-mapped slice, zero otherwise.
   struct ncclP2pBuff p2pBuff;
-  // Used by CE memcpy
-  ncclShmIpcDesc_t desc;
+  // CE send and a direct cuMem receiver never use this field together.
+  union {
+    ncclShmIpcDesc_t desc;
+    ncclP2pBuff recvHeader;
+  };
 };
 static_assert(sizeof(struct p2pConnectInfo) <= CONNECT_SIZE, "p2pConnectInfo is too large");
 
@@ -92,6 +103,7 @@ struct ncclP2pHeaderImport {
   ncclP2pHeaderImport* next;
   int peer;
   int refs;
+  uint64_t generation;
   void* ownerBase;
   void* base;
 };
@@ -118,7 +130,8 @@ struct ncclP2pSimplePage {
 };
 
 struct p2pResources {
-  // Optional second mapping. The original header and LL FIFOs never move.
+  // Stable private protocol ranges, plus an optional separate SIMPLE view.
+  ncclP2pRecvLayout<NCCL_NUM_PROTOCOLS> recvData;
   ncclVirtualBuffer<ncclP2pSimplePage> simple;
   bool deferred;
   ncclP2pHeaderImport* headerImport;
@@ -142,6 +155,7 @@ struct p2pResources {
 struct p2pCuMemProxyInfo {
   struct ncclP2pBuff p2pBuff;
   p2pCuMemProxyInfo* next;
+  p2pCuMemProxyInfo* recvHeader; // One control-page reference held by this data allocation.
   ncclBufferRecord* headerPage;
   int headerPeer;
   int refs;
@@ -468,6 +482,7 @@ static_assert(offsetof(ncclSendMem, head) == 0 && offsetof(ncclSendMem, simpleGr
 #endif
 static constexpr int headersPerPage = CUDA_IPC_MIN / sizeof(ncclSendMem);
 static_assert(CUDA_IPC_MIN % sizeof(ncclSendMem) == 0, "Invalid P2P control page layout");
+static_assert(sizeof(ncclSendMem) == sizeof(ncclRecvMem), "Control pages require equal slot sizes");
 
 static int headerPeerId(ncclComm* comm, int rank) {
   return comm->sharedRes->dynamicPeers ? comm->peerIds[rank] : comm->topParentRanks[rank];
@@ -513,7 +528,9 @@ static void describeP2pBuffer(ncclComm* comm, ncclProxyConnector* proxy, p2pConn
   ncclBufferEndpoint(record, channel, headerPeerId(comm, peer), index);
   if (connection->send && useMemcpy) return; // CE staging layout is known to the proxy.
   char* base = static_cast<char*>(info->p2pBuff.directPtr);
-  char* cursor = base + (connection->send ? sizeof(ncclSendMem) : sizeof(ncclRecvMem));
+  char* cursor = base;
+  if (connection->send) cursor += sizeof(ncclSendMem);
+  else if (!info->recvHeader.headerIndex) cursor += sizeof(ncclRecvMem);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
     // P2P Read places SIMPLE on the sender. All other slices belong to the receiver.
     if (info->deferSimple && p == NCCL_PROTO_SIMPLE) continue;
@@ -523,15 +540,18 @@ static void describeP2pBuffer(ncclComm* comm, ncclProxyConnector* proxy, p2pConn
   }
 }
 
+template<class Header>
 static ncclResult_t importHeader(ncclComm* comm, int rank, ncclP2pBuff* buff, p2pResources* resources,
-                                 ncclSendMem** header) {
-  if (buff->size != CUDA_IPC_MIN || buff->headerIndex < 1 || buff->headerIndex > headersPerPage)
+                                 Header** header) {
+  if (buff->size != CUDA_IPC_MIN || !buff->generation || buff->headerIndex < 1 || buff->headerIndex > headersPerPage)
     return ncclInternalError;
   auto* shared = comm->sharedRes;
   const int peer = headerPeerId(comm, rank);
   std::lock_guard<std::mutex> lock(shared->p2pHeaderMutex);
   auto* page = shared->p2pHeaderImports;
-  while (page && (page->peer != peer || page->ownerBase != buff->directPtr)) page = page->next;
+  while (page && (page->peer != peer || page->ownerBase != buff->directPtr ||
+                  page->generation != buff->generation))
+    page = page->next;
   if (!page) {
     NCCLCHECK(ncclCalloc(&page, 1));
     ncclResult_t res = ncclP2pImportShareableBuffer(comm, rank, buff->size, &buff->ipcDesc, &page->base,
@@ -541,6 +561,7 @@ static ncclResult_t importHeader(ncclComm* comm, int rank, ncclP2pBuff* buff, p2
       return res;
     }
     page->peer = peer;
+    page->generation = buff->generation;
     page->ownerBase = buff->directPtr;
     page->next = shared->p2pHeaderImports;
     shared->p2pHeaderImports = page;
@@ -548,7 +569,7 @@ static ncclResult_t importHeader(ncclComm* comm, int rank, ncclP2pBuff* buff, p2
   }
   page->refs++;
   resources->headerImport = page;
-  *header = static_cast<ncclSendMem*>(page->base) + (buff->headerIndex - 1);
+  *header = static_cast<Header*>(page->base) + (buff->headerIndex - 1);
   return ncclSuccess;
 }
 
@@ -695,11 +716,14 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     info->deferSimple = alias || comm->p2pSetupDefer || info->poolChannel;
     resources->deferred = info->deferSimple && !info->poolChannel;
   }
-  int recvSize = sizeof(struct ncclRecvMem);
-  // For P2P Read the SIMPLE buffer is tagged on the end of the ncclSendMem structure
-  for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-    if (p != NCCL_PROTO_SIMPLE || !(info->read || info->deferSimple)) recvSize += comm->buffSizes[p];
-  }
+  // The receiver chooses the layout. Only the direct interprocess cuMem
+  // write path uses a second descriptor. A P2P Read keeps SIMPLE on the sender.
+  const bool split = canSplitSimple(comm, myInfo, peerInfo, info->read, intermediateRank);
+  const int omitted = info->read || info->deferSimple ? NCCL_PROTO_SIMPLE : -1;
+  if (!resources->recvData.prepare(comm->buffSizes, omitted, split ? 0 : sizeof(ncclRecvMem)))
+    return ncclInvalidArgument;
+  size_t recvSize = resources->recvData.used;
+  if (!recvSize || recvSize > SIZE_MAX - (CUDA_IPC_MIN - 1)) return ncclInvalidArgument;
   ALIGN_SIZE(recvSize, CUDA_IPC_MIN);
 
   if (intermediateRank == -1) {
@@ -725,6 +749,7 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
 
   memset(&req, '\0', sizeof(req));
   req.size = recvSize;
+  if (split) req.headerPeer = headerPeerId(comm, peerInfo->rank) + 1;
   req.directMap = resources->type == P2P_DIRECT;
   req.refcount = 0;
   req.peerRank = peerInfo->rank;  // Track which peer will import this buffer
@@ -736,14 +761,29 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     req.refcount++;
   }
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_P2P, 0, info->rank, &recv->proxyConn));
+  ncclP2pRecvReply reply = {};
   NCCLCHECK(ncclProxyCallBlocking(comm, &recv->proxyConn, ncclProxyMsgSetup, &req, sizeof(struct ncclP2pRequest),
-                                  &info->p2pBuff, sizeof(struct ncclP2pBuff)));
+                                  &reply, sizeof(reply)));
+  info->p2pBuff = reply.data;
+  info->recvHeader = reply.header;
+  if (split != bool(info->recvHeader.headerIndex)) return ncclInternalError;
 
   INFO(NCCL_ALLOC, "P2P_LINK connector=%p proxyConn=%p dir=recv ownerBase=%p bytes=%zu slice=%d",
        recv, recv->proxyConn.connection, info->p2pBuff.directPtr, info->p2pBuff.size,
        info->p2pBuff.headerIndex);
+  void* data = nullptr;
   NCCLCHECK(p2pMap(comm, &recv->proxyConn, myInfo, comm->peerInfo + info->rank, &info->p2pBuff,
-                   (void**)&resources->recvDevMem, &resources->recvMemIpc));
+                   &data, &resources->recvMemIpc));
+  if (!resources->recvData.bind(data, info->p2pBuff.size)) return ncclInternalError;
+  if (split) {
+    // The allocating proxy is local to the receiving GPU.
+    const auto& h = info->recvHeader;
+    resources->recvDevMem = static_cast<ncclRecvMem*>(h.directPtr) + (h.headerIndex - 1);
+    INFO(NCCL_ALLOC, "P2P control recv page=%p generation=%llu slot=%d data=%p",
+         h.directPtr, (unsigned long long)h.generation, h.headerIndex, data);
+  } else {
+    resources->recvDevMem = static_cast<ncclRecvMem*>(data);
+  }
   resources->recvMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
   describeP2pBuffer(comm, &recv->proxyConn, info, channelId, peerInfo->rank, connIndex);
   return ncclSuccess;
@@ -756,16 +796,27 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
   struct ncclRecvMem* remDevMem = NULL;
   struct p2pConnectInfo* info = (struct p2pConnectInfo*)connectInfo;
 
+  void* data = nullptr;
   NCCLCHECK(p2pMap(comm, &send->proxyConn, comm->peerInfo + rank, comm->peerInfo + info->rank, &info->p2pBuff,
-                   (void**)&remDevMem, &resources->recvMemIpc));
+                   &data, &resources->recvMemIpc));
   resources->recvMemSameProc = P2P_SAME_PID((comm->peerInfo + rank), (comm->peerInfo + info->rank));
+  const bool split = info->recvHeader.headerIndex != 0;
+  const int omitted = info->read || info->deferSimple ? NCCL_PROTO_SIMPLE : -1;
+  if (!resources->recvData.prepare(comm->buffSizes, omitted, split ? 0 : sizeof(ncclRecvMem)) ||
+      !resources->recvData.bind(data, info->p2pBuff.size))
+    return ncclInternalError;
+  if (split) {
+    if (info->read || useMemcpy || resources->recvMemSameProc) return ncclInternalError;
+    NCCLCHECK(importHeader(comm, info->rank, &info->recvHeader, resources, &remDevMem));
+  } else {
+    remDevMem = static_cast<ncclRecvMem*>(data);
+  }
 
   if (info->poolChannel) {
     NCCLCHECK(bindPoolSlice(comm, info->rank, info->poolChannel - 1, true, resources));
     if (!resources->simple.view) return ncclInternalError; // Receiver already committed to the pool.
   }
   resources->deferred = info->deferSimple && !info->poolChannel;
-  char* buff = (char*)(remDevMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     if (info->deferSimple && p == NCCL_PROTO_SIMPLE) {
       auto& slot = send->conn.buffs[p];
@@ -776,8 +827,7 @@ static ncclResult_t p2pSendConnect(struct ncclComm* comm, struct ncclConnect* co
       if (resources->sendDevMem == NULL) return ncclInternalError; // We should not use read + memcpy
       send->conn.buffs[p] = (char*)(resources->sendDevMem + 1);
     } else {
-      send->conn.buffs[p] = buff;
-      buff += comm->buffSizes[p];
+      send->conn.buffs[p] = resources->recvData.address(p);
     }
   }
   send->conn.stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
@@ -839,7 +889,6 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
   }
   recv->conn.stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
 
-  char* buff = (char*)(resources->recvDevMem + 1);
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     if ((resources->deferred || resources->simple.view) && p == NCCL_PROTO_SIMPLE) {
       auto& slot = recv->conn.buffs[p];
@@ -850,8 +899,7 @@ ncclResult_t p2pRecvConnect(struct ncclComm* comm, struct ncclConnect* connectIn
       /* For P2P Read the SIMPLE buffer is remote (ncclSendMem) */
       recv->conn.buffs[p] = (char*)(remDevMem + 1);
     } else {
-      recv->conn.buffs[p] = buff;
-      buff += comm->buffSizes[p];
+      recv->conn.buffs[p] = resources->recvData.address(p);
     }
   }
   // Record the receiver's published slice once. The send-side import
@@ -884,6 +932,7 @@ ncclResult_t p2pSendFree(struct ncclComm* comm, struct ncclConnector* send) {
   struct p2pResources* resources = (struct p2pResources*)send->transportResources;
   if (resources) {
     NCCLCHECK(releaseSimplePage(comm, resources->simple.detach()));
+    if (resources->headerImport) NCCLCHECK(releaseHeaderImport(comm, resources->headerImport));
     if (ncclCuMemEnable()) {
       // cuMem API support
       if (resources->sendMemIpc) {
@@ -1295,7 +1344,8 @@ ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, nccl
   return ncclSuccess;
 }
 
-static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connection, void* ptr, size_t requested) {
+static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connection, void* ptr, size_t requested,
+                              bool separateHeader = false) {
   if (!state->bufferManager || !ptr) return;
   auto kind = connection->send ? ncclBufferP2pSend : ncclBufferP2pRecv;
   connection->p2pBuffer = ncclBufferRegister(state->bufferManager, ptr, p2pBufferBytes(ptr, requested),
@@ -1303,7 +1353,7 @@ static void registerP2pBuffer(ncclProxyState* state, ncclProxyConnection* connec
   if (!connection->p2pBuffer) return;
   if (connection->send && useMemcpy) {
     ncclBufferRange(connection->p2pBuffer, NCCL_PROTO_SIMPLE, ptr, requested);
-  } else {
+  } else if (!separateHeader) {
     ncclBufferRange(connection->p2pBuffer, ncclBufferControl, ptr,
                     connection->send ? sizeof(ncclSendMem) : sizeof(ncclRecvMem));
   }
@@ -1321,9 +1371,9 @@ static ncclResult_t clearHeaderPage(const ncclP2pBuff& buf) {
 
 // The proxy service serializes setup and teardown. Never recycle a slice while
 // the page is live: other connectors and captured graphs keep their addresses.
-static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* connection, ncclP2pRequest* req,
-                                ncclP2pBuff* buff) {
-  if (req->size != CUDA_IPC_MIN || req->refcount || req->directMap) return ncclInternalError;
+static ncclResult_t setupHeader(ncclProxyState* state, const ncclP2pRequest* req, ncclP2pBuff* buff,
+                                p2pCuMemProxyInfo** owner) {
+  if (req->refcount || req->directMap || !req->headerPeer) return ncclInternalError;
   auto* page = state->p2pHeaderPages;
   while (page && (page->headerPeer != req->headerPeer || page->p2pBuff.headerIndex == headersPerPage))
     page = page->next;
@@ -1346,6 +1396,10 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
       return res;
     }
     page->headerPeer = req->headerPeer;
+    // The exporter assigns this identity once. Repeated IPC imports of
+    // this page share it, including those made after a suspend/resume.
+    static std::atomic<uint64_t> generations{0};
+    buf.generation = generations.fetch_add(1, std::memory_order_relaxed) + 1;
     page->next = state->p2pHeaderPages;
     state->p2pHeaderPages = page;
     if (state->bufferManager) {
@@ -1369,7 +1423,7 @@ static ncclResult_t setupHeader(ncclProxyState* state, ncclProxyConnection* conn
   ++page->refs;
   ++page->p2pBuff.headerIndex;
   *buff = page->p2pBuff;
-  connection->transportResources = page;
+  *owner = page;
   return ncclSuccess;
 }
 
@@ -1401,7 +1455,10 @@ static ncclResult_t p2pSendProxySetup(struct ncclProxyConnection* connection, st
     if (respSize != sizeof(struct ncclP2pBuff)) return ncclInternalError;
     struct ncclP2pBuff* p2pBuff = (struct ncclP2pBuff*)respBuff;
     if (req->headerPeer) {
-      NCCLCHECK(setupHeader(proxyState, connection, req, p2pBuff));
+      if (req->size != CUDA_IPC_MIN) return ncclInternalError;
+      p2pCuMemProxyInfo* page = nullptr;
+      NCCLCHECK(setupHeader(proxyState, req, p2pBuff, &page));
+      connection->transportResources = page;
       *done = 1;
       return ncclSuccess;
     }
@@ -1427,24 +1484,31 @@ static ncclResult_t p2pSendProxySetup(struct ncclProxyConnection* connection, st
 static ncclResult_t p2pRecvProxySetup(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                       void* reqBuff, int reqSize, void* respBuff, int respSize, int* done) {
   struct ncclP2pRequest* req = (struct ncclP2pRequest*)reqBuff;
-  if (reqSize != sizeof(struct ncclP2pRequest)) return ncclInternalError;
-  int size = req->size;
-  if (respSize != sizeof(struct ncclP2pBuff)) return ncclInternalError;
-  struct ncclP2pBuff* p2pBuff = (struct ncclP2pBuff*)respBuff;
-  p2pBuff->headerIndex = 0;
-  NCCLCHECK(ncclP2pAllocateShareableBuffer(size, req->refcount, &p2pBuff->ipcDesc, &p2pBuff->directPtr, req->peerRank,
-                                           proxyState->memManager, ncclMemOffload, req->directMap));
-  p2pBuff->size = size;
-  if (ncclCuMemEnable()) {
-    // cuMem API support
-    struct p2pCuMemProxyInfo* proxyInfo;
-    NCCLCHECK(ncclCalloc(&proxyInfo, 1));
-    memcpy(&proxyInfo->p2pBuff, p2pBuff, sizeof(*p2pBuff));
+  if (reqSize != sizeof(ncclP2pRequest) || respSize != sizeof(ncclP2pRecvReply)) return ncclInternalError;
+  const bool cuMem = ncclCuMemEnable();
+  if (req->headerPeer && !cuMem) return ncclInternalError;
+  auto* reply = static_cast<ncclP2pRecvReply*>(respBuff);
+  *reply = {};
+  auto& data = reply->data;
+  data.size = req->size;
+  p2pCuMemProxyInfo* proxyInfo = nullptr;
+  if (cuMem) NCCLCHECK(ncclCalloc(&proxyInfo, 1));
+  ncclResult_t result = ncclP2pAllocateShareableBuffer(data.size, req->refcount, &data.ipcDesc, &data.directPtr,
+                                                       req->peerRank, proxyState->memManager, ncclMemOffload, req->directMap);
+  if (result == ncclSuccess && req->headerPeer)
+    result = setupHeader(proxyState, req, &reply->header, &proxyInfo->recvHeader);
+  if (result != ncclSuccess) {
+    if (cuMem && data.directPtr) ncclCudaFree(data.directPtr, proxyState->memManager);
+    free(proxyInfo);
+    return result;
+  }
+  if (cuMem) {
+    proxyInfo->p2pBuff = data;
     connection->transportResources = proxyInfo;
   } else {
-    connection->transportResources = p2pBuff->directPtr;
+    connection->transportResources = data.directPtr;
   }
-  registerP2pBuffer(proxyState, connection, p2pBuff->directPtr, p2pBuff->size);
+  registerP2pBuffer(proxyState, connection, data.directPtr, data.size, req->headerPeer != 0);
   *done = 1;
   return ncclSuccess;
 }
@@ -1484,6 +1548,20 @@ static void freeP2pBuffer(ncclProxyState* state, void* ptr, ncclBufferRecord*& r
   if (ncclCudaFree(ptr, state->memManager) == ncclSuccess) ncclBufferUnregister(record);
 }
 
+// Send connections hold a page reference directly. A split receive owns its
+// private protocol storage and holds a second reference to a control page.
+static void releaseHeader(ncclProxyState* state, p2pCuMemProxyInfo* page) {
+  if (!page || --page->refs) return;
+  auto** link = &state->p2pHeaderPages;
+  while (*link != page) link = &(*link)->next;
+  *link = page->next;
+  auto& buff = page->p2pBuff;
+  INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", buff.directPtr, buff.size);
+  ncclP2pFreeShareableBuffer(&buff.ipcDesc);
+  freeP2pBuffer(state, buff.directPtr, page->headerPage);
+  free(page);
+}
+
 static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
     struct proxyMemHandle* memHandle = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
@@ -1512,16 +1590,13 @@ static ncclResult_t p2pSendProxyFree(struct ncclProxyConnection* connection, str
       struct p2pCuMemProxyInfo* proxyInfo = (struct p2pCuMemProxyInfo*)connection->transportResources;
       if (proxyInfo) {
         if (proxyInfo->headerPeer) {
-          if (--proxyInfo->refs) return ncclSuccess;
-          auto** link = &proxyState->p2pHeaderPages;
-          while (*link != proxyInfo) link = &(*link)->next;
-          *link = proxyInfo->next;
+          releaseHeader(proxyState, proxyInfo);
+          return ncclSuccess;
         }
         struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
         INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
         ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
-        auto& record = proxyInfo->headerPeer ? proxyInfo->headerPage : connection->p2pBuffer;
-        freeP2pBuffer(proxyState, p2pBuff->directPtr, record);
+        freeP2pBuffer(proxyState, p2pBuff->directPtr, connection->p2pBuffer);
         free(proxyInfo);
       }
     } else {
@@ -1542,6 +1617,7 @@ static ncclResult_t p2pRecvProxyFree(struct ncclProxyConnection* connection, str
   if (ncclCuMemEnable()) {
     struct p2pCuMemProxyInfo* proxyInfo = (struct p2pCuMemProxyInfo*)connection->transportResources;
     if (proxyInfo) {
+      releaseHeader(proxyState, proxyInfo->recvHeader);
       struct ncclP2pBuff* p2pBuff = &proxyInfo->p2pBuff;
       INFO(NCCL_ALLOC, "P2P_OWNER event=free ownerBase=%p bytes=%zu", p2pBuff->directPtr, p2pBuff->size);
       ncclP2pFreeShareableBuffer(&p2pBuff->ipcDesc);
@@ -1915,10 +1991,10 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
       if (needUpdate) {
         cudaStream_t hostStream, deviceStream;
         NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                              &comm->sharedRes->hostStream, /*concurrent=*/false, &hostStream),
+                                              &comm->exec->hostStream, /*concurrent=*/false, &hostStream),
                       ret, fail);
         NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                              &comm->sharedRes->deviceStream, /*concurrent=*/false, &deviceStream),
+                                              &comm->exec->deviceStream, /*concurrent=*/false, &deviceStream),
                       ret, fail);
         if (regRecord->regIpcAddrs.devPeerRmtAddrs == NULL) {
           NCCLCHECKGOTO(ncclCudaCallocAsync(&regRecord->regIpcAddrs.devPeerRmtAddrs, ipcIndexSize, hostStream,
@@ -1928,12 +2004,12 @@ static ncclResult_t ipcRegisterBuffer(ncclComm* comm, const void* userbuff, size
         NCCLCHECKGOTO(ncclCudaMemcpyAsync(regRecord->regIpcAddrs.devPeerRmtAddrs,
                                           regRecord->regIpcAddrs.hostPeerRmtAddrs, ipcIndexSize, hostStream),
                       ret, fail);
-        NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->sharedRes->scratchEvent), ret, fail);
+        NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->exec->scratchEvent), ret, fail);
         NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                              &comm->sharedRes->hostStream, /*concurrent=*/false),
+                                              &comm->exec->hostStream, /*concurrent=*/false),
                       ret, fail);
         NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                              &comm->sharedRes->deviceStream, /*concurrent=*/false),
+                                              &comm->exec->deviceStream, /*concurrent=*/false),
                       ret, fail);
       }
       if (type == NCCL_IPC_COLLECTIVE) {

@@ -388,9 +388,10 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
                               struct ncclConnector* send, int channelId, int connIndex) {
   struct setupReq req = {0};
 
-  send->conn.shared = req.shared = graph || connIndex == 0           ? 0 :
-                                   ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() :
-                                                                       1;
+  // The legacy P2P NET FIFO is indexed by producer and channel, not
+  // execution group. It cannot serve concurrent independent connectors.
+  send->conn.shared = req.shared = graph || connIndex == 0 || comm->independentFabric() ? 0 :
+                                   ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() : 1;
   // Only a negotiated, isolated collective view may narrow its bank.
   // Unrestricted tuning, plugins and other roles retain all protocols.
   req.protocolMask = connIndex == 0 && graph && !comm->tuner &&
@@ -409,9 +410,9 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   req.tracePeer = (comm->sharedRes->dynamicPeers ? comm->peerIds : comm->topParentRanks)[peerInfo->rank];
 #endif
-  // A local producer with an ordered Ring role can lend its staging FIFO
-  // without changing the remote endpoint or the original NET P2P protocol.
-  if (ncclParamDevicePool() == 1 && graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0 &&
+  // Sharing the ordered staging FIFO requires common execution ordering.
+  if (!comm->independentFabric() && ncclParamDevicePool() == 1 &&
+      graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0 &&
       proxyRank == myInfo->rank && req.useGdr && comm->sharedRes->dynamicPeers && comm->intraRanks == 1 &&
       comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1)
     req.poolEligible = ncclDevicePoolOrdered(comm, channelId, peerInfo->rank, true);
@@ -472,16 +473,16 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   req.tracePeer = (comm->sharedRes->dynamicPeers ? comm->peerIds : comm->topParentRanks)[peerInfo->rank];
 #endif
-  recv->conn.shared = req.shared = graph || connIndex == 0           ? 0 :
-                                   ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() :
-                                                                       1;
+  recv->conn.shared = req.shared = graph || connIndex == 0 || comm->independentFabric() ? 0 :
+                                   ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() : 1;
   // The device pool isolates logical neighbors, including when a later
   // Tree reuses a Ring connector. The original, unpartitioned receive
   // experiment still requires process-wide Ring selection.
   req.poolLane = ncclParamDevicePool() == 1 ? peerInfo->rank : -1;
-  if (ncclParamDevicePool() == 1 && graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0) {
+  if (!comm->independentFabric() && ncclParamDevicePool() == 1 &&
+      graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0) {
     req.poolEligible = ncclDevicePoolOrdered(comm, channelId, peerInfo->rank, false);
-  } else if (!ncclParamDevicePool() && ncclParamNetRecvPool() == 1 &&
+  } else if (!comm->independentFabric() && !ncclParamDevicePool() && ncclParamNetRecvPool() == 1 &&
       graph == &comm->graphs[NCCL_ALGO_RING] && connIndex == 0 &&
       comm->sharedRes->dynamicPeers && comm->intraRanks == 1 && comm->config.graphUsageMode == 2 &&
       comm->config.graphStreamOrdering == 1) {

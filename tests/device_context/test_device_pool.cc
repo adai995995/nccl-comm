@@ -25,6 +25,16 @@ int main() {
   }
   assert(views.get(51, 2, 5, 7) == old);
 
+  // Same endpoint / rank / channel. Two groups must see different control
+  // objects; an explicit child keeps its parent's identity, even on remap.
+  for (unsigned protocols : {0u, 7u}) {
+    int a = views.get(51, 2, 5, protocols, 1);
+    int b = views.get(51, 2, 5, protocols, 2);
+    assert(a != b && a != old && a != native);
+    assert(views.get(51, 2, 5, protocols, 1) == a);
+    if (!protocols) assert(views.get(51, 0, 1, protocols, 1) == a);
+  }
+
   ncclBufferPreparation prep(8192);
   ncclPreparedPage tx = {}, rx = {};
   ncclBufferReservation send(prep, {ncclPrepareNetSend, 4096, 1, 0, 0, 1});

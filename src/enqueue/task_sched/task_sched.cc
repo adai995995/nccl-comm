@@ -19,7 +19,7 @@ ncclResult_t ncclTaskSchedule(struct ncclComm* comm, struct ncclClassifiedTaskQu
   if (comm->sharedRes == nullptr || comm->context == nullptr) return ncclInternalError;
 
   /* Keep it for future when we implement the proper schedulers
-    depStream = &comm->sharedRes->deviceStream;
+    depStream = &comm->exec->deviceStream;
     launchOrderStream = &comm->context->launchOrder;
     NCCLCHECK(ncclScheduleSymTasks(comm, &ctq->symTaskQueue, depStream, launchOrderStream));
     if (!ncclIntruQueueEmpty(&ctq->legacyTaskQueue)) {

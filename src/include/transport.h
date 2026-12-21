@@ -94,6 +94,7 @@ struct ncclPeerInfo {
   struct ncclFabricEndpoint fabricEndpoint;
   int fabricCuMemHost; // -1 for a fresh slot
   bool fabricReclaim;
+  bool fabricLegacyOrder;
   bool p2pSimpleDefer;
   bool p2pSimplePool;
   bool p2pSimpleGrant;

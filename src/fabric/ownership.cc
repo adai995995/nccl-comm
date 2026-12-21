@@ -21,7 +21,7 @@ NCCL_PARAM(FabricTrack, "FABRIC_TRACK", 0);
 NCCL_PARAM(FabricReclaim, "FABRIC_RECLAIM", 0);
 
 namespace {
-// The pointer denotes exactly one (slot, channel, physical peer, direction,
+// The pointer denotes one (execution group, channel, physical peer, direction,
 // connIndex). Peer pages don't move. Peer IDs and pointers are never sent.
 using Edge = ncclResourceRegistry::Edge;
 struct Users {

@@ -151,6 +151,52 @@ int main(int argc, char** argv) {
   CUDA(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
   CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
 
+  // Independent domains to exactly the same endpoints. Force one slot, Ring
+  // SIMPLE and P2P Write in the launcher so each edge has a staging FIFO.
+  if (mode == "independent") {
+    ncclComm_t a = nullptr, b = nullptr, child = nullptr;
+    NCCL(ncclCommInitRank(&a, nranks, getId(dir, rank, 0, "first"), rank));
+    NCCL(ncclCommInitRank(&b, nranks, getId(dir, rank, 0, "second"), rank));
+    CHECK(b->fabricBound && a->sharedRes == b->sharedRes && a->proxyState == b->proxyState);
+    CHECK(b->independentFabric() && a->exec != b->exec);
+    CHECK(a->exec->deviceStream.liveStream != b->exec->deviceStream.liveStream);
+    CHECK(a->exec->hostStream.liveStream != b->exec->hostStream.liveStream);
+    CHECK(a->exec->scratchEvent != b->exec->scratchEvent && a->exec->launchEvent != b->exec->launchEvent);
+    verifyAllReduce(a, rank, 262144, 1.0f, s0, "first");
+    verifyAllReduce(b, rank, 262144, 2.0f, s1, "second");
+    int checked = 0;
+    for (int c = 0; c < a->nChannels && c < b->nChannels; ++c) {
+      auto& x = a->channels[c];
+      auto& y = b->channels[c];
+      for (int r = 0; r < nranks; ++r) {
+        CHECK(a->peerIds[r] == b->peerIds[r]);
+        CHECK(x.peers[r] != y.peers[r] && x.devPeersHostPtr[r] != y.devPeersHostPtr[r]);
+        for (int send = 0; send < 2; ++send) {
+          auto& u = send ? x.peers[r]->send[0] : x.peers[r]->recv[0];
+          auto& v = send ? y.peers[r]->send[0] : y.peers[r]->recv[0];
+          if (!u.connected || !v.connected) continue;
+          CHECK(u.conn.head != v.conn.head && u.conn.tail != v.conn.tail);
+          CHECK(u.conn.buffs[NCCL_PROTO_SIMPLE] != v.conn.buffs[NCCL_PROTO_SIMPLE]);
+          ++checked;
+        }
+      }
+    }
+    CHECK(checked > 0);
+    ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
+    config.splitShare = 1;
+    NCCL(ncclCommSplit(a, 0, rank, &child, &config));
+    CHECK(a->exec == child->exec);
+    NCCL(ncclCommDestroy(a));
+    verifyAllReduce(child, rank, 262144, 3.0f, s0, "child-after-parent");
+    NCCL(ncclCommDestroy(child));
+    verifyAllReduce(b, rank, 262144, 4.0f, s1, "survivor");
+    NCCL(ncclCommDestroy(b));
+    CUDA(cudaStreamDestroy(s1));
+    CUDA(cudaStreamDestroy(s0));
+    printf("PASS rank %d independent edges %d\n", rank, checked);
+    return 0;
+  }
+
   // Force a non-GDR NET link on one host using a distinct NCCL_HOSTID per process.
   if (mode == "ring-socket") {
     ncclComm_t first = nullptr, second = nullptr;
@@ -160,7 +206,10 @@ int main(int argc, char** argv) {
     NCCL(ncclCommInitRank(&second, nranks, getId(dir, rank, 0, "ring-second"), rank));
     verifyAllReduce(second, rank, 262144, 2.0f, s1, "reused-ring", true);
     CHECK(second->fabricBound && second->sharedRes == first->sharedRes);
-    CHECK(second->channels[0].peers[1 - rank] == first->channels[0].peers[1 - rank]);
+    bool shared = !second->independentFabric();
+    CHECK((first->exec == second->exec) == shared);
+    CHECK((second->channels[0].peers[1 - rank] == first->channels[0].peers[1 - rank]) == shared);
+    CHECK((second->channels[0].devPeersHostPtr[1 - rank] == first->channels[0].devPeersHostPtr[1 - rank]) == shared);
     CHECK(!second->useNetPXN && !second->useGdr);
     NCCL(ncclCommDestroy(second));
     NCCL(ncclCommDestroy(first));

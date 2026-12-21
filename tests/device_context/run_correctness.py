@@ -18,6 +18,10 @@ env.setdefault("NCCL_DEBUG", "WARN")
 processes, logs, codes = [], [], []
 try:
     for rank in range(nranks):
+        if mode == "independent":
+            env.update(NCCL_FABRIC_SHARE="1", NCCL_FABRIC_SLOTS="1", NCCL_FABRIC_LEGACY_ORDER="0",
+                       NCCL_CUMEM_ENABLE="1", NCCL_P2P_READ_ENABLE="0", NCCL_NVLS_ENABLE="0",
+                       NCCL_ALGO="Ring", NCCL_PROTO="Simple", NCCL_DEVICE_POOL="1", NCCL_ELASTIC_POOL="1")
         if mode == "ring-socket":
             env.update(NCCL_HOSTID=f"ring-test-{rank}", NCCL_NET="Socket", NCCL_ALGO="Ring",
                        NCCL_PROTO="Simple", NCCL_NVLS_ENABLE="0", NCCL_MNNVL_ENABLE="0",

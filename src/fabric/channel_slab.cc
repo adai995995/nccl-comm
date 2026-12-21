@@ -403,7 +403,7 @@ ncclResult_t ncclChannelSlabAlloc(struct ncclComm* comm) {
 
   ncclResult_t ret = ncclSuccess;
   cudaStream_t deviceStream;
-  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false, &deviceStream));
 
   // Sub-allocate sharedRes->devPeers[0..MAXCHANNELS-1] from the per-context ControlSlabPool
@@ -462,7 +462,7 @@ ncclResult_t ncclChannelSlabAlloc(struct ncclComm* comm) {
   }
 
 exit:
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
   return ret;
 }

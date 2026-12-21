@@ -382,10 +382,10 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
        "NVLS comm %p headRank %d nHeads %d nvlsRanks %d buffSize %zu nvlsPerRankSize %zu nvlsTotalSize %zu", comm,
        headRank, nHeads, comm->localRanks, buffSize, nvlsPerRankSize, nvlsTotalSize);
 
-  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                         /*concurrent=*/false, &hostStream),
                 res, fail);
-  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false, &deviceStream),
                 res, fail);
   // A prior setup attempt may have bound the data slice and then failed (inited
@@ -433,11 +433,11 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
     }
   }
 
-  NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->sharedRes->scratchEvent), res, fail);
-  NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->exec->scratchEvent), res, fail);
+  NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false),
                 res, fail);
-  NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+  NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                         /*concurrent=*/false),
                 res, fail);
   // For now, the barrier is a must that guarantees all buffers are mc-mapped before accessing peer's buffer
@@ -587,11 +587,11 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
     comm->nvlsResources->treeMaxChunkSize = comm->nvlsTreeMaxChunkSize;
     resources = comm->nvlsResources;
 
-    NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+    NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                           /*concurrent=*/false, &hostStream),
                   res, fail);
     NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                          &comm->sharedRes->deviceStream, /*concurrent=*/false, &deviceStream),
+                                          &comm->exec->deviceStream, /*concurrent=*/false, &deviceStream),
                   res, fail);
     if (nChannels > 0 && comm->localRanks > 0) {
       size_t totalNvlsPeers = (size_t)nChannels * (size_t)comm->localRanks;
@@ -687,18 +687,18 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
                       res, fail);
       }
     }
-    NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->sharedRes->scratchEvent), res, fail_streams);
-    NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+    NCCLCHECKGOTO(ncclStreamWaitStream(deviceStream, hostStream, comm->exec->scratchEvent), res, fail_streams);
+    NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                           /*concurrent=*/false),
                   res, fail);
     NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                          &comm->sharedRes->deviceStream, /*concurrent=*/false),
+                                          &comm->exec->deviceStream, /*concurrent=*/false),
                   res, fail);
     goto setup_shm;
   fail_streams:
-    (void)ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+    (void)ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                   /*concurrent=*/false);
-    (void)ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+    (void)ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                   /*concurrent=*/false);
     goto fail;
   }

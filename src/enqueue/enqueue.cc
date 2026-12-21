@@ -1675,7 +1675,7 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
       // Acquire deviceStream. Since the user's graph will be launched later and it also
       // acquires the deviceStream, it will observe this upload.
       NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                            &comm->sharedRes->deviceStream, /*concurrent=*/false, &deviceStream),
+                                            &comm->exec->deviceStream, /*concurrent=*/false, &deviceStream),
                     result, fail);
 
       if (comm->memPool) {
@@ -1701,7 +1701,7 @@ static ncclResult_t uploadWork(struct ncclComm* comm, struct ncclKernelPlan* pla
       ncclIntruQueueEnqueue(&comm->eventCallbackQueue, (struct ncclCommEventCallback*)cleanup);
 
       NCCLCHECKGOTO(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode),
-                                            &comm->sharedRes->deviceStream, /*concurrent=*/false),
+                                            &comm->exec->deviceStream, /*concurrent=*/false),
                     result, fail);
       NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, /*waitSome=*/false), result, fail);
 
@@ -1791,6 +1791,10 @@ static ncclResult_t hostStreamPlanTask(struct ncclComm* comm, struct ncclKernelP
   NCCLCHECK(ncclProfilerStartTaskEvents(plan));
   NCCLCHECK(ncclProfilerPostPlanWork(comm, plan));
   if (ncclIntruQueueHead(&plan->proxyOpQueue)) {
+    // GPU work can overlap. The service still has a single producer chain
+    // per peer, shared by graph callbacks and eager submissions. Publish a
+    // complete batch with its sequence numbers before the next producer.
+    std::lock_guard<std::mutex> publish(comm->sharedRes->proxyPublishMutex);
     NCCLCHECK(uploadProxyOps(comm, plan));
     NCCLCHECK(ncclProxyStart(comm));
   }
@@ -1818,7 +1822,7 @@ static ncclResult_t reclaimPlan(struct ncclComm* comm, struct ncclCommCallback* 
   struct ncclKernelPlan* plan = (struct ncclKernelPlan*)me; // cast from first member `reclaim`
   if (plan->persistent) {
     if (plan->buffers.bindings.retained) ncclBufferPlanRelease(comm, plan);
-    comm->sharedRes->persistentRefs -= 1;
+    comm->exec->persistentRefs -= 1;
     comm->localPersistentRefs -= 1;
     if (plan->workStorageType == ncclDevWorkStorageTypePersistent) {
       cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
@@ -2057,7 +2061,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       // GRAPH_STREAM_ORDERING=0: run kernels on the graph origin (launchStream) without a
       // secondary captureStream. Serialize graph launches by waiting on serialEvent via
       // cudaEventWaitExternal, which CUDA allows on the origin stream during capture.
-      struct ncclStrongStream* ss = &comm->sharedRes->deviceStream;
+      struct ncclStrongStream* ss = &comm->exec->deviceStream;
       bool firstCapture = !COMPILER_ATOMIC_LOAD(&ss->everCaptured, std::memory_order_relaxed);
       COMPILER_ATOMIC_STORE(&ss->everCaptured, true, std::memory_order_relaxed);
       if (firstCapture) {
@@ -2069,19 +2073,19 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       CUDACHECKGOTO(cudaStreamWaitEvent(launchStream, ss->serialEvent, cudaEventWaitExternal), result, failure);
       deviceStream = launchStream;
     } else {
-      NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->sharedRes->deviceStream,
+      NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->exec->deviceStream,
                                             /*concurrent=*/false, &deviceStream),
                     result, failure);
     }
 
     // userStream[0] waits on each userStream[i]...
     for (struct ncclCudaStreamList* l = planner->streams->next; l != nullptr; l = l->next) {
-      CUDACHECKGOTO(cudaEventRecord(comm->sharedRes->scratchEvent, l->stream), result, failure);
-      CUDACHECKGOTO(cudaStreamWaitEvent(launchStream, comm->sharedRes->scratchEvent, 0), result, failure);
+      CUDACHECKGOTO(cudaEventRecord(comm->exec->scratchEvent, l->stream), result, failure);
+      CUDACHECKGOTO(cudaStreamWaitEvent(launchStream, comm->exec->scratchEvent, 0), result, failure);
     }
     // userStream[0] waits on deviceStream (skip when same to avoid a self-loop in the CUDA graph)
     if (deviceStream != launchStream) {
-      NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, deviceStream, comm->sharedRes->scratchEvent), result, failure);
+      NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, deviceStream, comm->exec->scratchEvent), result, failure);
     }
 
     enum ncclImplicitOrder implicitOrder;
@@ -2101,12 +2105,12 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
                       result, failure);
       }
       if (launchOrder != launchStream) {
-        NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, launchOrder, comm->sharedRes->scratchEvent), result, failure);
+        NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, launchOrder, comm->exec->scratchEvent), result, failure);
       }
     }
 
-    if (!persistent && comm->sharedRes->persistentRefs) {
-      status = CUDACLEARERROR(cudaEventQuery(comm->sharedRes->hostStream.serialEvent));
+    if (!persistent && comm->exec->persistentRefs) {
+      status = CUDACLEARERROR(cudaEventQuery(comm->exec->hostStream.serialEvent));
     }
     if (persistent || ncclCudaLaunchBlocking || status == cudaErrorNotReady) {
       // We have to launch host tasks to push proxy args. We are careful to only
@@ -2118,7 +2122,7 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
         if (plan->hasProxyOps || plan->hasProfilerOps) {
           if (!acquired) {
             acquired = true;
-            NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->sharedRes->hostStream,
+            NCCLCHECKGOTO(ncclStrongStreamAcquire(planner->capturingGraph, &comm->exec->hostStream,
                                                   /*concurrent=*/false, &hostStream),
                           result, failure);
           }
@@ -2128,15 +2132,15 @@ ncclResult_t ncclLaunchPrepare(struct ncclComm* comm) {
       }
       if (acquired) {
         // Make to-be-launched kernels dependent on just-launched host stream tasks.
-        NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, hostStream, comm->sharedRes->scratchEvent), result, failure);
-        NCCLCHECKGOTO(ncclStrongStreamRelease(planner->capturingGraph, &comm->sharedRes->hostStream,
+        NCCLCHECKGOTO(ncclStreamWaitStream(launchStream, hostStream, comm->exec->scratchEvent), result, failure);
+        NCCLCHECKGOTO(ncclStrongStreamRelease(planner->capturingGraph, &comm->exec->hostStream,
                                               /*concurrent=*/false),
                       result, failure);
       }
     }
 
     if (persistent) {
-      comm->sharedRes->persistentRefs += nPlans;
+      comm->exec->persistentRefs += nPlans;
       comm->localPersistentRefs += nPlans;
       NCCLCHECKGOTO(ncclCudaGraphAddDestructor(planner->capturingGraph, persistentDestructor, (void*)planHead), result,
                     failure);
@@ -2231,11 +2235,11 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
     NCCLCHECKGOTO(getImplicitOrder(&implicitOrder, comm, plan->persistent, driverVersion), ret, do_return);
     if (implicitOrder == ncclImplicitOrderLaunch) {
       launchAttrs[attrs].id = CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT;
-      launchAttrs[attrs].value.launchCompletionEvent.event = comm->sharedRes->launchEvent;
+      launchAttrs[attrs].value.launchCompletionEvent.event = comm->exec->launchEvent;
       launchAttrs[attrs].value.launchCompletionEvent.flags = 0;
       attrs++;
       if (userKernelEvent) {
-        NCCLCHECKGOTO(ncclUncapturedStreamPoolAcquire(&comm->sharedRes->uncapturedStreamPool, &relayStream), ret,
+        NCCLCHECKGOTO(ncclUncapturedStreamPoolAcquire(&comm->exec->uncapturedStreamPool, &relayStream), ret,
                       do_return);
         relayUserLaunchCompletionEvent = true;
         userKernelEventArmed = true;
@@ -2276,7 +2280,7 @@ ncclResult_t ncclLaunchKernel(struct ncclComm* comm, struct ncclKernelPlan* plan
     }
     CUCHECKGOTO(cuLaunchKernelEx(&launchConfig, fn, nullptr, extra), ret, do_return);
     if (relayUserLaunchCompletionEvent) {
-      CUDACHECKGOTO(cudaStreamWaitEvent(relayStream, comm->sharedRes->launchEvent, 0), ret, do_return);
+      CUDACHECKGOTO(cudaStreamWaitEvent(relayStream, comm->exec->launchEvent, 0), ret, do_return);
       CUDACHECKGOTO(cudaEventRecord(plan->launchCompletionEvent, relayStream), ret, do_return);
     }
 #endif
@@ -2328,7 +2332,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
 
     cudaStream_t launchStream = planner->streams->stream; // First user stream gets launch
     cudaStream_t deviceStream, launchOrder;
-    cudaEvent_t finishedEvent = comm->sharedRes->scratchEvent;
+    cudaEvent_t finishedEvent = comm->exec->scratchEvent;
     CUDACHECK(cudaEventRecord(finishedEvent, launchStream));
 
     if (comm->workFifoProduced - comm->workFifoProducedLastRecorded > comm->workFifoBytes / 8) {
@@ -2340,7 +2344,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
       cb->workFifoConsumed = comm->workFifoProduced;
       ncclIntruQueueEnqueue(&comm->eventCallbackQueue, &cb->base);
       // We just stole scratchEvent so must create a new one.
-      CUDACHECK(cudaEventCreateWithFlags(&comm->sharedRes->scratchEvent, cudaEventDisableTiming));
+      CUDACHECK(cudaEventCreateWithFlags(&comm->exec->scratchEvent, cudaEventDisableTiming));
     }
 
     bool capturing = ncclCudaGraphValid(planner->capturingGraph);
@@ -2348,7 +2352,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
 
     if (!useLaunchStream) {
       // deviceStream waits on userStream[0]
-      NCCLCHECK(ncclStrongStreamAcquiredWorkStream(planner->capturingGraph, &comm->sharedRes->deviceStream,
+      NCCLCHECK(ncclStrongStreamAcquiredWorkStream(planner->capturingGraph, &comm->exec->deviceStream,
                                                    /*concurrent=*/false, &deviceStream));
 
       // We know that deviceStream is strictly behind the launchStream because launchStream
@@ -2372,7 +2376,7 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
       bool concurrent = capturing;
       // Incorporate launch event into per-device (context) launch order.
       // NOTE: launchOrder cannot be eliminated even when NCCL_GRAPH_STREAM_ORDERING=0.
-      // comm->sharedRes->launchEvent is filled by CUDA via CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT
+      // comm->exec->launchEvent is filled by CUDA via CU_LAUNCH_ATTRIBUTE_LAUNCH_COMPLETION_EVENT
       // when cuLaunchKernelEx returns. Users cannot query a stream for the launch event of its last
       // kernel, so this ordering dependency can never be delegated to the user's stream.
       if (useLaunchStream) {
@@ -2383,16 +2387,16 @@ ncclResult_t ncclLaunchFinish(struct ncclComm* comm) {
       }
       // If we don't have launch events (requires CUDA 12.3) then just use completion event (serialize execution).
       CUDACHECK(cudaStreamWaitEvent(
-        launchOrder, implicitOrder == ncclImplicitOrderLaunch ? comm->sharedRes->launchEvent : finishedEvent));
+        launchOrder, implicitOrder == ncclImplicitOrderLaunch ? comm->exec->launchEvent : finishedEvent));
       if (!useLaunchStream) {
         // Release launchOrder as acquired in ncclLaunchPrepare()
         NCCLCHECK(ncclStrongStreamRelease(planner->capturingGraph, &comm->context->launchOrder, concurrent));
       }
     }
     if (!useLaunchStream) {
-      NCCLCHECK(ncclStrongStreamRelease(planner->capturingGraph, &comm->sharedRes->deviceStream, /*concurrent=*/false));
+      NCCLCHECK(ncclStrongStreamRelease(planner->capturingGraph, &comm->exec->deviceStream, /*concurrent=*/false));
     } else {
-      NCCLCHECK(ncclCudaGraphRecordEvent(planner->capturingGraph, comm->sharedRes->deviceStream.serialEvent,
+      NCCLCHECK(ncclCudaGraphRecordEvent(planner->capturingGraph, comm->exec->deviceStream.serialEvent,
                                          launchStream));
     }
   }

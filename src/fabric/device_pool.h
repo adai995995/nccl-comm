@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include <map>
+#include <stdint.h>
 #include <tuple>
 
 // Stable channel-peer views. Caller owns the page-directory mutex. A
@@ -9,12 +10,14 @@
 // Tree. Include both positions so the two endpoints agree on reuse, even
 // after reordering a group or replaying an older graph.
 class ncclDevicePoolViews {
-  using Key = std::tuple<int, int, int, unsigned>;
+  using Key = std::tuple<uint64_t, int, int, int, unsigned>;
   std::map<Key, int> ids;
 public:
-  int get(int endpoint, int local, int remote, unsigned protocols) {
+  // Control state belongs to the execution group, even for local peers
+  // without a protocol restriction. Only ordered users share group zero.
+  int get(int endpoint, int local, int remote, unsigned protocols, uint64_t group = 0) {
     if (!protocols) local = remote = -1;
-    const Key key(endpoint, local, remote, protocols);
+    const Key key(group, endpoint, local, remote, protocols);
     return ids.emplace(key, static_cast<int>(ids.size())).first->second;
   }
 };

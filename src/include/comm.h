@@ -143,7 +143,25 @@ struct ncclUncapturedStreamPool {
 ncclResult_t ncclUncapturedStreamPoolAcquire(struct ncclUncapturedStreamPool* pool, cudaStream_t* stream);
 ncclResult_t ncclUncapturedStreamPoolDestroy(struct ncclUncapturedStreamPool* pool);
 
+// The execution group is independent of the lifetime of the Fabric service.
+// By default only explicit resource-sharing children inherit this group.
+struct ncclCommExec {
+  int refCount = 1;
+  uint64_t localId = 0; // Local connector namespace, never sent over the wire.
+  struct ncclStrongStream deviceStream = {}, hostStream = {};
+  int persistentRefs = 0;
+  cudaEvent_t launchEvent = nullptr, scratchEvent = nullptr;
+  struct ncclUncapturedStreamPool uncapturedStreamPool = {};
+};
+
+ncclResult_t ncclCommExecCreate(struct ncclCommExec** out, uint64_t localId);
+void ncclCommExecRelease(struct ncclCommExec*& exec);
+
 struct ncclSharedResources {
+  // Optional compatibility owner for the previous ordered Fabric implementation.
+  ncclCommExec* orderedExec = nullptr;
+  std::mutex proxyPublishMutex; // Only the producer batch and its sequence numbers.
+
   int refCount;
   struct ncclComm* owner; /* comm which creates this shared res. */
   bool dynamicPeers;
@@ -175,11 +193,6 @@ struct ncclSharedResources {
 
   // top parent rank to localRank translation table
   int* tpRankToLocalRank;
-  // Internal streams
-  struct ncclStrongStream deviceStream, hostStream;
-  int persistentRefs;
-  cudaEvent_t launchEvent, scratchEvent;
-  struct ncclUncapturedStreamPool uncapturedStreamPool;
 
   /* proxy related shared res */
   struct ncclProxyState* proxyState;
@@ -638,6 +651,8 @@ struct ncclComm {
   struct ncclFabricAtlas* fabricAtlas;
   int* atlasWorldRanks;
   struct ncclSharedResources* sharedRes;
+  struct ncclCommExec* exec;
+  bool independentFabric() const { return sharedRes->dynamicPeers && !sharedRes->orderedExec; }
   /* map to top parent ranks. */
   int* peerIds; // Local to this CUDA context. Never used as a wire rank or NET tag.
   int* topParentRanks;

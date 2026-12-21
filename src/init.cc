@@ -387,6 +387,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   NCCLCHECK(ncclGinHostFinalize(comm));
   NCCLCHECK(ncclRmaProxyFinalize(comm));
 
+  ncclCommExecRelease(comm->exec);
   int sharedResRefCount = 0;
   if (comm->sharedRes) {
     sharedResRefCount = ncclAtomicRefCountDecrement(&comm->sharedRes->refCount);
@@ -403,11 +404,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
         ncclControlSlabFreeDev(comm->context, comm->sharedRes->devPeersSlab, comm->memManager);
       }
       free(comm->sharedRes->tpRankToLocalRank);
-      NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->hostStream));
-      NCCLCHECK(ncclStrongStreamDestruct(&comm->sharedRes->deviceStream));
-      NCCLCHECK(ncclUncapturedStreamPoolDestroy(&comm->sharedRes->uncapturedStreamPool));
-      CUDACHECK(cudaEventDestroy(comm->sharedRes->launchEvent));
-      CUDACHECK(cudaEventDestroy(comm->sharedRes->scratchEvent));
+      ncclCommExecRelease(comm->sharedRes->orderedExec);
       NCCLCHECK(ncclProxyDestroy(comm));
       ncclDeviceFabricOnSharedResDestroy(comm, comm->sharedRes);
       delete comm->sharedRes;
@@ -546,6 +543,38 @@ exit:
   return ret;
 }
 
+// Keep an explicit, opt-in baseline for the ordered pools. They require
+// one common completion chain for all users of a Fabric slot.
+NCCL_PARAM(FabricLegacyOrder, "FABRIC_LEGACY_ORDER", 0);
+
+void ncclCommExecRelease(ncclCommExec*& exec) {
+  auto* e = exec;
+  exec = nullptr;
+  if (!e || ncclAtomicRefCountDecrement(&e->refCount)) return;
+  if (e->hostStream.liveStream) (void)ncclStrongStreamDestruct(&e->hostStream);
+  if (e->deviceStream.liveStream) (void)ncclStrongStreamDestruct(&e->deviceStream);
+  (void)ncclUncapturedStreamPoolDestroy(&e->uncapturedStreamPool);
+  if (e->launchEvent) (void)cudaEventDestroy(e->launchEvent);
+  if (e->scratchEvent) (void)cudaEventDestroy(e->scratchEvent);
+  delete e;
+}
+
+ncclResult_t ncclCommExecCreate(ncclCommExec** out, uint64_t localId) {
+  ncclResult_t result = ncclSuccess;
+  ncclCommExec* exec = nullptr;
+  NEW_NOTHROW(exec, ncclCommExec);
+  exec->localId = localId;
+  NCCLCHECKGOTO(ncclStrongStreamConstruct(&exec->deviceStream), result, fail);
+  NCCLCHECKGOTO(ncclStrongStreamConstruct(&exec->hostStream), result, fail);
+  CUDACHECKGOTO(cudaEventCreateWithFlags(&exec->launchEvent, cudaEventDisableTiming), result, fail);
+  CUDACHECKGOTO(cudaEventCreateWithFlags(&exec->scratchEvent, cudaEventDisableTiming), result, fail);
+  *out = exec;
+  return ncclSuccess;
+fail:
+  ncclCommExecRelease(exec);
+  return result;
+}
+
 static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, int ndev, int rank,
                                uint64_t* kernelTime) {
   if (ndev < 1) {
@@ -581,19 +610,21 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
     NEW_NOTHROW(sharedRes, ncclSharedResources);
     /* most of attributes are assigned later in initTransportsRank(). */
     sharedRes->owner = comm;
-    sharedRes->uncapturedStreamPool.head = nullptr;
     sharedRes->tpNRanks = comm->nRanks;
     NCCLCHECK(ncclCalloc(&sharedRes->tpRankToLocalRank, comm->nRanks));
-    NCCLCHECK(ncclStrongStreamConstruct(&sharedRes->deviceStream));
-    NCCLCHECK(ncclStrongStreamConstruct(&sharedRes->hostStream));
-    CUDACHECK(cudaEventCreateWithFlags(&sharedRes->launchEvent, cudaEventDisableTiming));
-    CUDACHECK(cudaEventCreateWithFlags(&sharedRes->scratchEvent, cudaEventDisableTiming));
     comm->sharedRes = sharedRes;
     sharedRes->refCount = 1;
+    NCCLCHECK(ncclCommExecCreate(&comm->exec, comm->registryEntry.row.localId));
+    if (ncclParamFabricLegacyOrder() == 1) {
+      sharedRes->orderedExec = comm->exec;
+      ncclAtomicRefCountIncrement(&comm->exec->refCount);
+    }
     NCCLCHECK(ncclNetInit(comm));
     NCCLCHECK(ncclRmaInit(comm));
     NCCLCHECK(ncclGinInit(comm));
   } else {
+    comm->exec = parent->exec;
+    ncclAtomicRefCountIncrement(&comm->exec->refCount);
     comm->sharedRes = parent->sharedRes;
     ncclAtomicRefCountIncrement(&parent->sharedRes->refCount);
     ncclDeviceFabricBindFromParent(comm, parent);
@@ -759,7 +790,7 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   cudaStream_t deviceStream;
 
   memset(&tmpCommAndChans, '\0', sizeof(tmpCommAndChans));
-  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECKGOTO(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false, &deviceStream),
                 ret, fail);
   if (comm->devMetaSlab != nullptr) {
@@ -919,9 +950,9 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
     NCCLCHECKGOTO(ncclCudaMemcpyAsync(devCommAndChans, &tmpCommAndChans, 1, deviceStream), ret, fail);
   }
 exit:
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
-  NCCLCHECK(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
   if (comm->devMetaSlab != nullptr) {
     free(comm->devMetaSlab->hostStaging);
     comm->devMetaSlab->hostStaging = nullptr;
@@ -994,6 +1025,11 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->p2pSimpleDynamic = info->p2pSimpleAlias = info->p2pSimpleGrant = false;
   info->p2pSimplePool = devicePool || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
 #endif
+  // Fixed pool offsets and the experimental alias bitmap assume the slot's
+  // completion order. Retain per-connector storage on independent streams.
+  if (!info->fabricLegacyOrder) {
+    info->p2pSimpleDynamic = info->p2pSimpleAlias = info->p2pSimpleGrant = info->p2pSimplePool = false;
+  }
   info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
@@ -2033,7 +2069,8 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       }
     }
 
-    if (comm->sharedRes->dynamicPeers || comm->sharedRes->owner == comm || comm->p2pnChannels > comm->sharedRes->tpP2pNChannels) {
+    if (!comm->independentFabric() && (comm->sharedRes->dynamicPeers || comm->sharedRes->owner == comm ||
+                                       comm->p2pnChannels > comm->sharedRes->tpP2pNChannels)) {
       // Connect to local net proxy
       NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn), ret, fail);
       NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
@@ -3393,12 +3430,12 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
         (int)COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire), comm->asyncResult);
 
   if (comm->initState == ncclSuccess) {
-    if ((ret = ncclStrongStreamSynchronize(&comm->sharedRes->hostStream)) != ncclSuccess) {
+    if ((ret = ncclStrongStreamSynchronize(&comm->exec->hostStream)) != ncclSuccess) {
       if (drainStatus == ncclSuccess) drainStatus = ret;
       INFO(NCCL_DESTROY, "commDestroySync: comm 0x%" PRIx64 " rank %d sync hostStream error %d", comm->commHash,
            comm->rank, ret);
     }
-    if ((ret = ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream)) != ncclSuccess) {
+    if ((ret = ncclStrongStreamSynchronize(&comm->exec->deviceStream)) != ncclSuccess) {
       if (drainStatus == ncclSuccess) drainStatus = ret;
       INFO(NCCL_DESTROY, "commDestroySync: comm 0x%" PRIx64 " rank %d sync deviceStream error %d", comm->commHash,
            comm->rank, ret);
@@ -3680,8 +3717,8 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
   INFO(NCCL_DESTROY, "CommRevokeAsync START comm %p rank %d nRanks %d nNodes %d localRank %d cudaDev %d", comm,
        comm->rank, comm->nRanks, comm->nNodes, comm->localRank, comm->cudaDev);
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), res, exit);
-  NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->hostStream), res, exit);
-  NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
+  NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->exec->hostStream), res, exit);
+  NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->exec->deviceStream), res, exit);
   NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, /*waitSome=*/true), res, exit);
   NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), res, exit);
   {
@@ -3969,7 +4006,7 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
   // to avoid bootstrap issues
   if (shrinkFlags & NCCL_SHRINK_ABORT) {
     NCCLCHECKGOTO(setCommAbortFlags(comm, 1), res, exit);
-    NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
+    NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->exec->deviceStream), res, exit);
     NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   }
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/true, shrinkFlags, /*color=*/0, /*key=*/comm->rank,

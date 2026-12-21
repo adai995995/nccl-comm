@@ -158,11 +158,9 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
   timeLast = timeStart; // struct copy
   bool timeReported = false;
   cudaStream_t hostStream = nullptr, deviceStream = nullptr;
-  // Different domains in one group can run setup jobs on different host
-  // threads. Keep the network exchanges parallel. Only publish the new
-  // device pointers together, after the exchanges have completed. Never
-  // hold the stream mutex across bootstrap or proxy progress.
-  const bool batch = connIndex == 1 && comm->sharedRes->dynamicPeers;
+  // A legacy shared execution stream needs batched publication. Independent
+  // execution groups publish on their own streams, including first use.
+  const bool batch = connIndex == 1 && comm->sharedRes->dynamicPeers && !comm->independentFabric();
   struct PendingCopy { ncclConnInfo* dst; const ncclConnInfo* src; };
   std::vector<PendingCopy> pending;
   std::unique_lock<std::mutex> lock(comm->sharedRes->setupPublishMutex, std::defer_lock);
@@ -173,8 +171,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
   };
   auto acquire = [&]() -> ncclResult_t {
     auto graphNone = ncclCudaGraphNone(comm->config.graphUsageMode);
-    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->sharedRes->hostStream, false, &hostStream));
-    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->sharedRes->deviceStream, false, &deviceStream));
+    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->exec->hostStream, false, &hostStream));
+    NCCLCHECK(ncclStrongStreamAcquire(graphNone, &comm->exec->deviceStream, false, &deviceStream));
     return ncclSuccess;
   };
 
@@ -409,10 +407,10 @@ exit:
   } else if (!hostStream || !deviceStream) {
     return ret;
   }
-  NCCLCHECK(ncclStreamWaitStream(deviceStream, hostStream, comm->sharedRes->scratchEvent));
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->hostStream,
+  NCCLCHECK(ncclStreamWaitStream(deviceStream, hostStream, comm->exec->scratchEvent));
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->hostStream,
                                     /*concurrent=*/false));
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
   return ret;
 fail:

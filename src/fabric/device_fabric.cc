@@ -177,8 +177,9 @@ static ncclResult_t mapPhysicalPeers(ncclComm* comm) {
     if (result.second) ++registry->nextId;
     comm->peerIds[r] = result.first->second;
   }
-  INFO(NCCL_INIT, "DeviceFabric: registry ranks=%d added=%d total=%d", comm->nRanks,
-       registry->nextId - before, registry->nextId);
+  INFO(NCCL_INIT, "DeviceFabric: registry ranks=%d added=%d total=%d group=%llu independent=%d", comm->nRanks,
+       registry->nextId - before, registry->nextId, (unsigned long long)comm->exec->localId,
+       int(comm->independentFabric()));
   return ncclSuccess;
 }
 
@@ -190,19 +191,18 @@ ncclResult_t ncclFabricChannelPeers(ncclComm* comm, int c, ncclChannelPeer** hos
   std::lock_guard<std::mutex> lock(pages->mutex);
   auto& directory = pages->channels[c];
   for (int r = 0; r < comm->nRanks; ++r) {
-    int id = comm->peerIds[r];
-    if (ncclParamDevicePool() == 1) {
-      const bool remote = comm->peerInfo[r].rawHostHash != comm->peerInfo[comm->rank].rawHostHash;
-      id = pages->views.get(id, comm->rank, r, remote ? comm->devicePoolMask : 0);
-    }
+    // The endpoint is still shared. Only explicit parent/child sharing
+    // inherits an execution group's connector and its GPU step counter.
+    const bool remote = comm->peerInfo[r].rawHostHash != comm->peerInfo[comm->rank].rawHostHash;
+    const uint64_t group = comm->independentFabric() ? comm->exec->localId : 0;
+    const int id = pages->views.get(comm->peerIds[r], comm->rank, r, remote ? comm->devicePoolMask : 0, group);
     const int index = id / kPeerPageSize;
     if (static_cast<size_t>(index) >= directory.size()) directory.resize(index + 1);
     auto& page = directory[index];
     if (!page.host) {
       NCCLCHECK(ncclCalloc(&page.host, kPeerPageSize));
-      // The service owns its side of each connection until slot teardown.
-      // Retain the matching client state (including FIFO step) across gaps
-      // where no live communicator happens to name this peer.
+      // Keep the service reference until explicit retirement or slot teardown.
+      // New independent groups never inherit these connectors or their steps.
       for (int i = 0; i < kPeerPageSize; ++i) page.host[i].refCount = 1;
     }
     if (!page.device) {
@@ -298,7 +298,8 @@ static void populateFabricShell(struct ncclComm* shell, const struct ncclDeviceF
 
 static void registerNvlsCliqueOnFabric(struct ncclDeviceFabric* fabric, struct ncclComm* comm,
                                        struct ncclNvlsSharedRes* nvlsRes) {
-  if (!fabric || !comm || !comm->peerIds || !nvlsRes || comm->MNNVL) return;
+  // NVLS multicast FIFO and control words also rely on ordered execution.
+  if (!fabric || !comm || !comm->peerIds || !nvlsRes || comm->MNNVL || comm->independentFabric()) return;
 
   FabricNvlsCliqueEntry entry{};
   entry.nvlsRes = nvlsRes;
@@ -341,7 +342,8 @@ int ncclFabricShareEnabled() {
 }
 
 static bool canAttach(const ncclComm* comm, const ncclDeviceFabric* fabric) {
-  return !fabric->retired && fabric->sharedRes && fabric->ncclNet == comm->ncclNet;
+  return !fabric->retired && fabric->sharedRes && fabric->ncclNet == comm->ncclNet &&
+         bool(fabric->sharedRes->orderedExec) == bool(comm->sharedRes->orderedExec);
 }
 
 ncclFabricSlotMasks ncclDeviceFabricSlotMasks(ncclComm* comm) {
@@ -502,8 +504,6 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
     if (shell->sharedRes != nullptr) {
       sharedResRefCount = ncclAtomicRefCountDecrement(&shell->sharedRes->refCount);
       if (sharedResRefCount == 0) {
-        (void)ncclStrongStreamSynchronize(&shell->sharedRes->hostStream);
-        (void)ncclStrongStreamSynchronize(&shell->sharedRes->deviceStream);
         (void)ncclGinFinalize(shell);
         ncclFabricFreePeerPages(shell);
         for (int c = 0; c < MAXCHANNELS; c++) {
@@ -516,11 +516,7 @@ static void releaseLeasePins(struct ncclComm* holderComm, struct ncclDeviceFabri
           (void)ncclControlSlabFreeDev(shell->context, shell->sharedRes->devPeersSlab, shell->memManager);
         }
         free(shell->sharedRes->tpRankToLocalRank);
-        (void)ncclStrongStreamDestruct(&shell->sharedRes->hostStream);
-        (void)ncclStrongStreamDestruct(&shell->sharedRes->deviceStream);
-        (void)ncclUncapturedStreamPoolDestroy(&shell->sharedRes->uncapturedStreamPool);
-        (void)cudaEventDestroy(shell->sharedRes->launchEvent);
-        (void)cudaEventDestroy(shell->sharedRes->scratchEvent);
+        ncclCommExecRelease(shell->sharedRes->orderedExec);
         (void)ncclProxyDestroy(shell);
         ncclDeviceFabricOnSharedResDestroy(shell, shell->sharedRes);
         delete shell->sharedRes;
@@ -590,11 +586,7 @@ static ncclResult_t destroyTemporaryStandaloneResources(struct ncclComm* comm) {
     }
     NCCLCHECK(ncclGinFinalize(comm));
     free(tmpShared->tpRankToLocalRank);
-    NCCLCHECK(ncclStrongStreamDestruct(&tmpShared->hostStream));
-    NCCLCHECK(ncclStrongStreamDestruct(&tmpShared->deviceStream));
-    NCCLCHECK(ncclUncapturedStreamPoolDestroy(&tmpShared->uncapturedStreamPool));
-    CUDACHECK(cudaEventDestroy(tmpShared->launchEvent));
-    CUDACHECK(cudaEventDestroy(tmpShared->scratchEvent));
+    ncclCommExecRelease(tmpShared->orderedExec);
     delete tmpShared;
     comm->sharedRes = nullptr;
   }
@@ -607,6 +599,7 @@ static ncclResult_t destroyTemporaryStandaloneResources(struct ncclComm* comm) {
 
 void ncclDeviceFabricOffer(ncclComm* comm, ncclPeerInfo* info) {
   ncclFabricOfferReclaim(info);
+  info->fabricLegacyOrder = comm->sharedRes->orderedExec != nullptr;
   info->fabricCuMemHost = -1;
   info->fabricCandidateId = reserveSlot(comm);
   auto* fabric = comm->reservedFabric ? comm->reservedFabric : comm->boundFabric;
@@ -633,7 +626,7 @@ ncclResult_t ncclDeviceFabricTryBindIndependent(ncclComm* comm, bool cuMemHostEn
   bool compatible = slot && !comm->MNNVL;
   for (int r = 0; r < comm->nRanks; ++r) {
     const auto& pi = comm->peerInfo[r];
-    if (pi.fabricCandidateId != slot ||
+    if (pi.fabricCandidateId != slot || pi.fabricLegacyOrder != (comm->sharedRes->orderedExec != nullptr) ||
         (pi.fabricCuMemHost >= 0 && pi.fabricCuMemHost != int(cuMemHostEnabled))) compatible = false;
   }
   if (!compatible) {
@@ -654,6 +647,13 @@ ncclResult_t ncclDeviceFabricTryBindIndependent(ncclComm* comm, bool cuMemHostEn
   // Transfer the slot reference. Keep the attach ticket and NVLS pins until
   // initTransportsRank finishes setting up the child communicator.
   comm->sharedRes = fabric->sharedRes;
+  // Ordinary attachments retain their original execution streams. The
+  // service and the physical endpoint directory are still shared.
+  if (comm->sharedRes->orderedExec) {
+    ncclCommExecRelease(comm->exec);
+    comm->exec = comm->sharedRes->orderedExec;
+    ncclAtomicRefCountIncrement(&comm->exec->refCount);
+  }
   comm->proxyState = fabric->sharedRes->proxyState;
   if (comm->proxyState != nullptr && !lease->proxyPinned) {
     ncclAtomicRefCountIncrement(&comm->proxyState->refCount);
@@ -773,9 +773,7 @@ ncclResult_t ncclDeviceFabricPublishRoot(struct ncclComm* comm) {
 }
 
 void ncclDeviceFabricOnCommPrep(struct ncclComm* comm) {
-  // Never trigger a collective channel rebuild from a rank-local stream query;
-  // multi-stream concurrency is handled deterministically via multi-slot
-  // DeviceFabric assignment agreed across all ranks during AllGather1.
+  // Independent execution needs no collective rebuild or stream query.
   (void)comm;
 }
 
@@ -798,9 +796,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
        comm, comm->rank);
   CUDACHECK(cudaSetDevice(comm->cudaDev));
 
-  if (comm->sharedRes != nullptr) {
-    (void)ncclStrongStreamSynchronize(&comm->sharedRes->hostStream);
-    (void)ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream);
+  if (comm->exec != nullptr) {
+    (void)ncclStrongStreamSynchronize(&comm->exec->hostStream);
+    (void)ncclStrongStreamSynchronize(&comm->exec->deviceStream);
   }
 
   // Drain any pending registration callbacks and invalidate transport-level
@@ -876,8 +874,6 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   if (oldShell->sharedRes != nullptr) {
     oldSharedRef = ncclAtomicRefCountDecrement(&oldShell->sharedRes->refCount);
     if (oldSharedRef == 0) {
-      (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->hostStream);
-      (void)ncclStrongStreamSynchronize(&oldShell->sharedRes->deviceStream);
       (void)ncclGinFinalize(oldShell);
       ncclFabricFreePeerPages(oldShell);
       for (int c = 0; c < MAXCHANNELS; c++) {
@@ -890,11 +886,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
         (void)ncclControlSlabFreeDev(oldShell->context, oldShell->sharedRes->devPeersSlab, oldShell->memManager);
       }
       free(oldShell->sharedRes->tpRankToLocalRank);
-      (void)ncclStrongStreamDestruct(&oldShell->sharedRes->hostStream);
-      (void)ncclStrongStreamDestruct(&oldShell->sharedRes->deviceStream);
-      (void)ncclUncapturedStreamPoolDestroy(&oldShell->sharedRes->uncapturedStreamPool);
-      (void)cudaEventDestroy(oldShell->sharedRes->launchEvent);
-      (void)cudaEventDestroy(oldShell->sharedRes->scratchEvent);
+      ncclCommExecRelease(oldShell->sharedRes->orderedExec);
       (void)ncclProxyDestroy(oldShell);
       ncclDeviceFabricOnSharedResDestroy(oldShell, oldShell->sharedRes);
       delete oldShell->sharedRes;
@@ -937,7 +929,6 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   if (newShared == nullptr) return ncclSystemError;
   newShared->owner = comm;
   newShared->refCount = 1;
-  newShared->uncapturedStreamPool.head = nullptr;
   newShared->tpNRanks = comm->nRanks;
   newShared->tpNLocalRanks = comm->localRanks;
   newShared->magic = comm->magic;
@@ -945,10 +936,11 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   newShared->tpP2pNChannels = comm->p2pnChannels;
   NCCLCHECK(ncclCalloc(&newShared->tpRankToLocalRank, comm->nRanks));
   memcpy(newShared->tpRankToLocalRank, comm->rankToLocalRank, sizeof(int) * comm->nRanks);
-  NCCLCHECK(ncclStrongStreamConstruct(&newShared->deviceStream));
-  NCCLCHECK(ncclStrongStreamConstruct(&newShared->hostStream));
-  CUDACHECK(cudaEventCreateWithFlags(&newShared->launchEvent, cudaEventDisableTiming));
-  CUDACHECK(cudaEventCreateWithFlags(&newShared->scratchEvent, cudaEventDisableTiming));
+  // Detach also breaks any explicit parent execution dependency.
+  ncclCommExec* newExec = nullptr;
+  NCCLCHECK(ncclCommExecCreate(&newExec, comm->registryEntry.row.localId));
+  ncclCommExecRelease(comm->exec);
+  comm->exec = newExec;
   comm->sharedRes = newShared;
 
   NCCLCHECK(ncclNetInit(comm));
@@ -962,7 +954,7 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
   // Allocate fresh sharedRes->devPeersSlab and rebind channels with zeroed step counters.
   {
     cudaStream_t deviceStream;
-    NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &newShared->deviceStream,
+    NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                       /*concurrent=*/false, &deviceStream));
     size_t totalSharedPeers = (size_t)MAXCHANNELS * comm->nRanks;
     NCCLCHECK(ncclControlSlabAllocDev(comm->context, (void**)&newShared->devPeersSlab,
@@ -971,9 +963,9 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     for (int c = 0; c < MAXCHANNELS; c++) {
       newShared->devPeers[c] = newShared->devPeersSlab + (size_t)c * comm->nRanks;
     }
-    NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &newShared->deviceStream,
+    NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                       /*concurrent=*/false));
-    NCCLCHECK(ncclStrongStreamSynchronize(&newShared->deviceStream));
+    NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
   }
 
   for (int c = 0; c < MAXCHANNELS; c++) {
@@ -1066,8 +1058,8 @@ ncclResult_t ncclDeviceFabricRebuildComm(struct ncclComm* comm) {
     NCCLCHECK(ncclTransportP2pSetup(comm, nullptr, 1));
   }
 
-  NCCLCHECK(ncclStrongStreamSynchronize(&newShared->hostStream));
-  NCCLCHECK(ncclStrongStreamSynchronize(&newShared->deviceStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->hostStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
   NCCLCHECK(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
                                       comm->localRankToRank[0]));
   ncclCommRegistryPublish(comm);
@@ -1080,7 +1072,8 @@ bool ncclDeviceFabricMatchNvlsClique(struct ncclComm* comm,
                                      struct ncclDevChannelPeer* outOwnerDevPeers[64],
                                      std::vector<int>* outSlotMap) {
   *outRes = nullptr;
-  if (!ncclFabricShareEnabled() || !comm || !comm->peerIds || !comm->context || comm->MNNVL) return false;
+  if (!ncclFabricShareEnabled() || !comm || !comm->peerIds || !comm->context || comm->MNNVL ||
+      comm->independentFabric()) return false;
 
   struct ncclDeviceFabric* fabric = comm->boundFabric ? retainFabric(comm->boundFabric) : nullptr;
   if (fabric == nullptr) {

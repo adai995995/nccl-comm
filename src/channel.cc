@@ -99,9 +99,9 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
     NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
     cudaStream_t stream;
     auto graph = ncclCudaGraphNone(comm->config.graphUsageMode);
-    NCCLCHECK(ncclStrongStreamAcquire(graph, &sharedRes->deviceStream, false, &stream));
+    NCCLCHECK(ncclStrongStreamAcquire(graph, &comm->exec->deviceStream, false, &stream));
     ncclResult_t result = ncclFabricChannelPeers(comm, channelId, channel->peers, channel->devPeersHostPtr, stream);
-    NCCLCHECK(ncclStrongStreamRelease(graph, &sharedRes->deviceStream, false));
+    NCCLCHECK(ncclStrongStreamRelease(graph, &comm->exec->deviceStream, false));
     NCCLCHECK(result);
   } else if (channel->peers == NULL) {
     // The extra on nRanks+1 is for collnet root (i.e. network)
@@ -132,18 +132,18 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
     }
     if (slab->hostStaging == nullptr) {
       cudaStream_t deviceStream;
-      NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+      NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false, &deviceStream));
       NCCLCHECK(ncclCudaMemcpyAsync(channel->devPeers, channel->devPeersHostPtr, nPeers, deviceStream));
-      NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+      NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false));
-      NCCLCHECK(ncclStrongStreamSynchronize(&sharedRes->deviceStream));
+      NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
     }
     return ncclSuccess;
   }
 
   cudaStream_t deviceStream;
-  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false, &deviceStream));
 
   if (channel->devPeers == NULL) {
@@ -166,9 +166,9 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
   ncclCommPushCudaFree(comm, channel->devRingUserRanks);
 
   /* guarantee addr has been copied into channel->devPeers */
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
-  NCCLCHECK(ncclStrongStreamSynchronize(&sharedRes->deviceStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
   return ncclSuccess;
 }
 
@@ -177,7 +177,6 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
 // parentSlots[r]. Slot h < nHeads is NVLS head h, so a child maps each head to the parent slot of the same GPU.
 ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclComm* parent, const int* parentSlots) {
   struct ncclChannel* channel = &comm->channels[channelId];
-  struct ncclSharedResources* sharedRes = comm->sharedRes;
   cudaStream_t deviceStream;
 
   if (channel->nvlsPeers != NULL) return ncclSuccess;
@@ -211,7 +210,7 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
     }
   }
 
-  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false, &deviceStream));
 
   if (parentSlots != NULL) {
@@ -247,9 +246,9 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
     }
   }
 
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
-  NCCLCHECK(ncclStrongStreamSynchronize(&sharedRes->deviceStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
 
   return ncclSuccess;
 }
@@ -271,23 +270,22 @@ ncclResult_t initNvlsChannelFromFabric(struct ncclComm* comm, int channelId, str
   }
   if (comm->devMetaSlab == nullptr || comm->devMetaSlab->hostStaging == nullptr) {
     cudaStream_t deviceStream;
-    NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+    NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                       /*concurrent=*/false, &deviceStream));
     for (int r = 0; r < nvlsRanks; ++r) {
       uintptr_t addr = (uintptr_t)channel->devPeersHostPtr[comm->nRanks + 1 + r];
       NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks + 1 + r), (uintptr_t*)&addr, 1,
                                     deviceStream));
     }
-    NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->sharedRes->deviceStream,
+    NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                       /*concurrent=*/false));
-    NCCLCHECK(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream));
+    NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
   }
   return ncclSuccess;
 }
 
 ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncclComm* parent, bool share) {
   struct ncclChannel* channel = &comm->channels[channelId];
-  struct ncclSharedResources* sharedRes = comm->sharedRes;
   uintptr_t addr;
   cudaStream_t deviceStream;
 
@@ -303,11 +301,11 @@ ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncc
       channel->devPeersHostPtr[comm->nRanks] = parent->channels[channelId].collnetDevPeers;
       ncclAtomicRefCountIncrement(&parent->channels[channelId].collnetPeers->refCount);
     } else {
-      NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+      NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false, &deviceStream));
       NCCLCHECK(ncclCalloc(&channel->collnetPeers, 1));
       NCCLCHECK(ncclCudaCallocAsync(&channel->collnetDevPeers, 1, deviceStream, comm->memManager));
-      NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+      NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                         /*concurrent=*/false));
       channel->peers[comm->nRanks] = channel->collnetPeers;
       channel->devPeersHostPtr[comm->nRanks] = channel->collnetDevPeers;
@@ -316,7 +314,7 @@ ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncc
     return ncclSuccess;
   }
 
-  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false, &deviceStream));
 
   if (share) {
@@ -337,9 +335,9 @@ ncclResult_t initCollnetChannel(struct ncclComm* comm, int channelId, struct ncc
     ncclAtomicRefCountIncrement(&channel->collnetPeers->refCount);
   }
 
-  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &sharedRes->deviceStream,
+  NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
                                     /*concurrent=*/false));
-  NCCLCHECK(ncclStrongStreamSynchronize(&sharedRes->deviceStream));
+  NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
 
   return ncclSuccess;
 }

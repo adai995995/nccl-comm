@@ -86,7 +86,28 @@ the timed interval. A successful process prints a PASS line after teardown.
   profiling run, use the fraction of device busy time with two or more active
   NCCL kernels. Track proxy or NIC progress separately.
 
-## Enabling elastic staging
+## Checking independent execution
+
+Ordinary communicators in one Fabric slot share the endpoint directory,
+allocator and proxy service. Each has its own execution streams, events,
+logical connectors and data ranges. Explicit resource-sharing children
+keep the parent execution group. A shared control page allocates different
+offsets for each direct interprocess cuMem write connector.
+
+Run the same workload with SHIFT=0 and SHIFT=1, then check concurrent
+kernel activity in a separate profiling run. Compare overlapping time and
+batch completion against upstream and the ordered baseline. Run the
+`independent` mode of `run_correctness.py` to check pointer isolation,
+shared parent execution and lifetime. Match the internal test build's
+`NCCL_P2P_CREDITS` definition to the linked static library.
+
+## Enabling ordered elastic staging
+
+The earlier FIFO and alias policies require shared execution. To reproduce
+them, set `NCCL_FABRIC_LEGACY_ORDER=1` on every rank before initialization.
+Leave this option unset to test independent execution with private data.
+The ordered pool options alone cannot enable cross-domain data aliases.
+
 
 Set both `NCCL_DEVICE_POOL=1` and `NCCL_ELASTIC_POOL=1` on all ranks.
 For a control set only `NCCL_ELASTIC_POOL=0` on the same build. The

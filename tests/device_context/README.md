@@ -38,6 +38,7 @@ NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT build/test/device_context/context_lazy
 python3 tests/device_context/run_multi.py build/test/device_context/multi_comm 8
 python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 4k
 python3 tests/device_context/run_concurrency.py build/test/device_context/fabric_concurrency 8 64
+python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 independent
 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 all
 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 subfirst
 NCCL_FABRIC_SLOTS=2 python3 tests/device_context/run_correctness.py build/test/device_context/fabric_correctness 8 subfirst
