@@ -22,6 +22,11 @@
 #include "register_inline.h"
 #include <atomic>
 #include <mutex>
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+#include "os.h"
+#include "param.h"
+#include <cstdio>
+#endif
 
 enum p2pType {
   P2P_DIRECT,
@@ -485,6 +490,85 @@ static void requestHeader(ncclP2pRequest* req, const ncclPeerInfo* peer) {
   req->peer = {peer->rawPidHash, peer->busId, peer->gpuUuid};
 }
 
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+static size_t p2pBufferBytes(void* ptr, size_t requested);
+
+// One file per process. Every row describes a local slice, never an imported
+// view. Count requested/allocated only once per page, even across comms.
+namespace {
+struct P2pOwnerFile {
+  FILE* out = nullptr;
+  P2pOwnerFile() {
+    const char* dir = ncclGetEnv("NCCL_BUFFER_PLAN_TRACE_DIR");
+    if (!dir || !*dir) return;
+    char path[4096];
+    int n = snprintf(path, sizeof(path), "%s/owner-%llu.csv", dir, (unsigned long long)ncclOsGetPid());
+    if (n > 0 && size_t(n) < sizeof(path)) out = fopen(path, "wx");
+    if (!out) {
+      WARN("Cannot create P2P footprint trace");
+      return;
+    }
+    setvbuf(out, nullptr, _IOLBF, 0);
+    fprintf(out, "device,comm,rank,channel,peer,send,index,protocol,page,offset,bytes,requested,allocated,read\n");
+  }
+  ~P2pOwnerFile() {
+    if (out) fclose(out);
+  }
+};
+
+struct P2pOwnerPage {
+  uint64_t id;
+  size_t requested, allocated;
+
+  // Odd IDs reuse the export generation shared by all control-page slices.
+  // Even IDs count independent allocations, including multi-channel SIMPLE.
+  P2pOwnerPage(void* base, size_t size, uint64_t generation = 0) : requested(size), allocated(p2pBufferBytes(base, size)) {
+    static std::atomic<uint64_t> pages{0};
+    id = generation ? 2 * generation + 1 : 2 * (pages.fetch_add(1, std::memory_order_relaxed) + 1);
+  }
+
+  void slice(const ncclComm* comm, int c, int peer, bool send, int index, bool read, int proto, size_t offset,
+             size_t size) const {
+    static P2pOwnerFile file;
+    if (!file.out || !size) return;
+    if (fprintf(file.out, "%d,%llu,%d,%d,%d,%d,%d,%d,%llu,%zu,%zu,%zu,%zu,%d\n", comm->cudaDev,
+                (unsigned long long)comm->commHash, comm->rank, c, peer, int(send), index, proto,
+                (unsigned long long)id, offset, size, requested, allocated, int(read)) < 0)
+      WARN("Incomplete P2P footprint trace");
+  }
+};
+
+static void traceP2pOwner(const ncclComm* comm, const p2pConnectInfo& info, const p2pResources& r, int c, int peer,
+                          int index, bool send) {
+  if (info.rank != comm->rank) return; // No owner attribution for intermediate GPUs.
+  if (send && useMemcpy) {
+    const size_t bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+    P2pOwnerPage(r.proxyInfo.ceDevBuff, bytes).slice(comm, c, peer, true, index, false, NCCL_PROTO_SIMPLE, 0, bytes);
+    return;
+  }
+  const auto& data = info.p2pBuff;
+  const auto& header = send ? data : info.recvHeader;
+  const size_t control = send ? sizeof(ncclSendMem) : sizeof(ncclRecvMem);
+  if (header.headerIndex) {
+    P2pOwnerPage(header.directPtr, header.size, header.generation)
+      .slice(comm, c, peer, send, index, info.read, ncclBufferControl, (header.headerIndex - 1) * control, control);
+    if (send) return;
+  }
+  P2pOwnerPage page(data.directPtr, data.size);
+  if (!header.headerIndex) page.slice(comm, c, peer, send, index, info.read, ncclBufferControl, 0, control);
+  if (send) {
+    if (info.read)
+      page.slice(comm, c, peer, true, index, true, NCCL_PROTO_SIMPLE, control, comm->buffSizes[NCCL_PROTO_SIMPLE]);
+  } else {
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
+      const auto& range = r.recvData.ranges[p];
+      page.slice(comm, c, peer, false, index, info.read, p, range.offset, range.bytes);
+    }
+  }
+}
+} // namespace
+#endif
+
 // Only the allocating proxy owns a record. The setup RPC carries an aligned size,
 // so the read/write layout cannot in general be reconstructed from its request.
 // Fill in the actual slices for a local owner once the service publishes setup.
@@ -645,6 +729,9 @@ ncclResult_t p2pSendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
     resources->sendMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
   }
   describeP2pBuffer(comm, &send->proxyConn, info, channelId, peerInfo->rank, connIndex);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  traceP2pOwner(comm, *info, *resources, channelId, peerInfo->rank, connIndex, true);
+#endif
 
   return ncclSuccess;
 }
@@ -739,6 +826,9 @@ ncclResult_t p2pRecvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, st
   }
   resources->recvMemSameProc = P2P_SAME_PID(myInfo, (comm->peerInfo + info->rank));
   describeP2pBuffer(comm, &recv->proxyConn, info, channelId, peerInfo->rank, connIndex);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  traceP2pOwner(comm, *info, *resources, channelId, peerInfo->rank, connIndex, false);
+#endif
   return ncclSuccess;
 }
 
@@ -1022,6 +1112,9 @@ ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclC
   desc.slice = comm->buffSizes[NCCL_PROTO_SIMPLE];
   ncclP2pSimplePage* page = nullptr;
   NCCLCHECK(allocateSimplePage(comm, peer, desc.slice, count, &desc.buff, &page));
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  P2pOwnerPage owner(page->base, page->bytes);
+#endif
 
   for (int c = 0; c < MAXCHANNELS; ++c) {
     if (!(mask & (1ULL << c))) continue;
@@ -1032,6 +1125,9 @@ ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclC
         return ncclInternalError;
       }
       memcpy(data, &desc, sizeof(desc));
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+      owner.slice(comm, c, peer, false, 0, false, NCCL_PROTO_SIMPLE, desc.offset, desc.slice);
+#endif
       desc.offset += desc.slice;
     }
     ++data;

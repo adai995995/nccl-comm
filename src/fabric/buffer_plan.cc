@@ -273,6 +273,25 @@ void ncclBufferTraceDump(ncclComm* comm) {
   unsigned dropped = t->dropped + t->building + (gpu->count - events) + (gpu->runs - runs);
   fprintf(out, "M,%d,%" PRIu64 ",%u,%u,%u,%u,%d,%d,%d,%u\n", comm->cudaDev, comm->commHash, t->plans, t->edges,
           events, dropped, comm->buffSizes[NCCL_PROTO_SIMPLE], comm->rank, comm->nRanks, runs);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  // The host address of a multicast window is not another allocation.
+  // This format covers independent comms. Refuse shared-parent accounting
+  // in the reader rather than charging the same segment to each child.
+  size_t credit = 0, data = 0, fifo = 0;
+  int channels = 0, heads = 0, refs = 0;
+#if CUDART_VERSION >= 12010
+  if (auto* r = comm->nvlsResources) {
+    credit = r->creditUc.size;
+    data = r->dataUc.size;
+    channels = r->nChannels;
+    heads = r->nHeads;
+    fifo = size_t(r->chunkSize) * NCCL_STEPS;
+    refs = r->refCount;
+  }
+#endif
+  fprintf(out, "V,%d,%zu,%zu,%zu,%d,%d,%zu,%d,%d\n", int(getpid()), sizeof(*gpu), credit, data,
+          channels, heads, fifo, refs, comm->node);
+#endif
   for (unsigned i = 0; i < t->plans; ++i) {
     const Schedule& s = t->schedules[i];
     fprintf(out, "P,%u,%s,%" PRIu64 ",%d,%u,%u\n", i + 1, s.kind, s.mask, int(s.persistent), s.n, s.blocks);

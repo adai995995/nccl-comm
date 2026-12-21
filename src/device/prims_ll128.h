@@ -6,6 +6,9 @@
  *************************************************************************/
 
 #include "op128.h"
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+#include "prims_ll_trace.h"
+#endif
 
 #define NCCL_LL128_FLAGTHREAD (NCCL_LL128_LINEELEMS - 1)
 
@@ -66,6 +69,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
   }
 
   int abort = 0;
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  ncclLlFifoTrace fifoTrace;
+#endif
 
   inline __device__ void waitSend(int nbytes) {
     if (sendConnHeadPtr) {
@@ -302,6 +308,10 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
     int wireOffset = WireWordPerSlice * warp + 2 * wid;
     const int nwarps = nthreads / WARP_SIZE;
     nelem = nelem < 0 ? 0 : nelem;
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    if (RECV && nelem) fifoTrace.received = true;
+    if (SEND && nelem) fifoTrace.sent = true;
+#endif
 
     if (SEND) waitSend(divUp(nelem, DataEltPerSlice) * WireWordPerSlice * sizeof(uint64_t));
     barrier();
@@ -383,6 +393,9 @@ public:
       nsend++;
     }
     this->fan = Fan(nrecv, nsend);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    fifoTrace.begin(tid, nrecv, nsend, recvPeers, sendPeers, connIndexRecv, connIndexSend);
+#endif
     // Coverity reports recvConn and sendConn being possibly NULL at this point but that won't actually
     // happen given the two "while" loops just above.
     // coverity[var_deref_model:FALSE]
@@ -398,6 +411,9 @@ public:
     if (tid < fan.nsend()) sendConn->step = sendConnHead;
     // Ensure all steps written back
     barrier();
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    if (!abort) fifoTrace.finish(32);
+#endif
   }
 
   __device__ void setDataPtrs(void const* inputBuf, void* outputBuf) {

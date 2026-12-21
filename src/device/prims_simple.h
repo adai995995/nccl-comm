@@ -739,7 +739,11 @@ public:
                      sendNetReg);
 #ifdef NCCL_BUFFER_PLAN_TRACE
       if (ncclShmem.args.bufferPlanId && (flags & (RoleWaitRecv | RoleWaitSend)) &&
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+          ncclShmem.comm.bufferTrace && connEltsFifo) {
+#else
           (conn->flags & NCCL_P2P_WRITE) && conn->ptrExchange && !connFifo && connEltsFifo) {
+#endif
         bufferPeer = peer;
         bufferIndex = (flags & RoleWaitSend) ? connIndexSend : connIndexRecv;
       }

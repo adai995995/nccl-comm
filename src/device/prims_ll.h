@@ -5,6 +5,10 @@
  * See LICENSE.txt for more license information
  *************************************************************************/
 
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+#include "prims_ll_trace.h"
+#endif
+
 template <typename T, typename RedOp, typename Fan, int Direct, int P2p, bool isNetOffload>
 class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   : public PrimitivesWithoutDirect<Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>> {
@@ -63,6 +67,9 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   }
 
   int abort = 0;
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  ncclLlFifoTrace fifoTrace;
+#endif
 
   inline __device__ void waitSend(int nbytes) {
     if (sendConnHeadPtr) {
@@ -244,6 +251,12 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
 
     // Always waitSend in case of cleanup
     nelem = nelem < 0 ? 0 : nelem;
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    if (RECV && nelem) fifoTrace.received = true;
+    // The head owner for each send edge has the step before waitSend advances it.
+    if (SEND && sendConnHeadPtr && (nelem || (sendConnHead & NCCL_LL_CLEAN_MASK) == NCCL_LL_CLEAN_MASK))
+      fifoTrace.sent = true;
+#endif
     if (SEND) waitSend(divUp(nelem, EltPerLine) * sizeof(ncclLLFifoLine));
 
     nelem -= tid * EltPerLine;
@@ -357,6 +370,9 @@ public:
       nsend++;
     }
     this->fan = Fan(nrecv, nsend);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    fifoTrace.begin(tid, nrecv, nsend, recvPeers, sendPeers, connIndexRecv, connIndexSend);
+#endif
     // Coverity reports recvConn and sendConn being possibly NULL at this point but that won't actually
     // happen given the two "while" loops just above.
     // coverity[var_deref_model:FALSE]
@@ -372,6 +388,9 @@ public:
     if (tid < fan.nsend()) sendConn->step = sendConnHead;
     // Ensure all steps written back
     barrier();
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    if (!abort) fifoTrace.finish(16);
+#endif
   }
 
   __device__ void setDataPtrs(void const* inputBuf, void* outputBuf) {

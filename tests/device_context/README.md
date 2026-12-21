@@ -1,5 +1,8 @@
 # Per-communicator execution and context buffer tests
 
+See [Measuring concurrent FIFO demand](footprint.md) for diagnostic builds,
+per-GPU allocation accounting and access windows across streams and CUDA Graphs.
+
 Run from the repository root on a Linux CUDA machine. The internal lifecycle
 test needs two GPUs, the current-context test needs one GPU, and the process
 test defaults to eight GPUs. Use the correctness checks first, then collect timings and memory changes

@@ -477,6 +477,11 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
     break;
   }
   __syncthreads(); // publish ncclShmem
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  // Separate work overlap from FIFO overlap. Sample thread zero once per
+  // channel without imposing any extra block or inter-kernel synchronization.
+  uint64_t blockStart = tid == 0 ? globaltimer() : 0;
+#endif
 
   while (ncclShmem.aborted == 0) {
     profiler(START);
@@ -499,6 +504,16 @@ __device__ __forceinline__ void ncclKernelMain(struct ncclDevKernelArgs const* a
   // timestamping the last batch's completion and publishing its progress counters.
   if (ncclShmem.comm.progressCounters != nullptr || (ncclShmem.nWorks > 0 && profilerEnabled(0))) __syncthreads();
   profiler(FINI);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  if (tid == 0 && ncclShmem.args.bufferPlanId && ncclShmem.comm.bufferTrace) {
+    auto* trace = ncclShmem.comm.bufferTrace;
+    const uint64_t end = globaltimer();
+    const unsigned pos = atomicAdd(&trace->count, 1u);
+    if (pos < ncclBufferGpuTrace::capacity) {
+      trace->events[pos] = {blockStart, end, -1, ncclShmem.args.bufferPlanId, uint8_t(ncclShmem.channelId), 0, 0, 64};
+    }
+  }
+#endif
 }
 
 __global__ void ncclDevKernel_Generic(ncclDevKernelArgs4K NCCL_GRID_CONSTANT const args4K);

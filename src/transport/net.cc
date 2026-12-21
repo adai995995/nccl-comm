@@ -22,6 +22,15 @@
 #include "shm.h"
 #include "compiler.h"
 #include "register_inline.h"
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+#include "os.h"
+#include "param.h"
+#include <atomic>
+#include <cstdio>
+#include <ctime>
+#include <new>
+struct NetFootprint;
+#endif
 
 static_assert(sizeof(ncclNetHandle_t) <= CONNECT_SIZE, "NET Connect info is too large");
 
@@ -91,6 +100,9 @@ struct connectMap {
 };
 
 struct sendNetResources {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  NetFootprint* footprint;
+#endif
   struct connectMap map;
   ncclBufferRecord* bufferRecord;
   void* netSendComm;
@@ -132,6 +144,9 @@ struct sendNetResources {
 // Only idle, unregistered SIMPLE data pages are linked into the context.
 // A live connection owns its page exclusively, including during graph replay.
 struct ncclNetFifoPage {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  uint64_t footprintId; // Stable when this physical page returns to the pool.
+#endif
   ncclPreparedPage allocation;
   ncclNetFifoPage* next;
   char* base;
@@ -144,6 +159,9 @@ struct ncclNetFifoPage {
 };
 
 struct recvNetResources {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  NetFootprint* footprint;
+#endif
   bool poolEligible;
   bool registered[NCCL_NUM_PROTOCOLS];
   ncclVirtualBuffer<ncclNetFifoPage> simple;
@@ -509,6 +527,143 @@ struct netRecvConnectArgs {
   ncclNetAttr_t netAttr;
 };
 
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+static size_t netBufferBytes(void* ptr, size_t requested, bool managed);
+
+struct NetFootprintFiles {
+  FILE *owner = nullptr, *use = nullptr, *shared = nullptr;
+  NetFootprintFiles() {
+    const char* dir = ncclGetEnv("NCCL_BUFFER_PLAN_TRACE_DIR");
+    if (!dir || !*dir) return;
+    auto create = [dir](const char* kind) -> FILE* {
+      char path[4096];
+      int n = snprintf(path, sizeof(path), "%s/net%s-%llu.csv", dir, kind, (unsigned long long)ncclOsGetPid());
+      return n > 0 && size_t(n) < sizeof(path) ? fopen(path, "wx") : nullptr;
+    };
+    owner = create("owner");
+    use = create("use");
+    shared = create("shared");
+    if (!owner || !use || !shared) {
+      WARN("Cannot create NET footprint trace");
+      return;
+    }
+    fprintf(owner, "device,comm,rank,channel,peer,send,index,protocol,page,offset,bytes,requested,allocated,read\n");
+    fprintf(shared, "device,send,requested,allocated,published\n");
+    fprintf(use, "device,comm,rank,channel,peer,send,index,protocol,page,op,start_ns,end_ns\n");
+  }
+  ~NetFootprintFiles() {
+    if (owner) fclose(owner);
+    if (use) fclose(use);
+    if (shared) fclose(shared);
+  }
+  void incomplete(unsigned count) {
+    fprintf(use, "0,0,0,0,0,0,0,0,0,0,0,%u\n", count);
+    fflush(use);
+    WARN("Incomplete NET footprint trace (%u skipped or unfinished intervals)", count);
+  }
+};
+
+// One writer per private connector. Reserve storage at Connect and dump after
+// proxy progress stops. Neither file I/O nor allocation occurs in progress.
+struct NetFootprint {
+  struct Event {
+    uint64_t op, start, end;
+    int protocol;
+  };
+  static constexpr unsigned capacity = 8192;
+  Event events[capacity];
+  unsigned count = 0, dropped = 0;
+  uint64_t start = 0, page[NCCL_NUM_PROTOCOLS] = {};
+  NetFootprintFiles* files;
+  unsigned long long comm;
+  int dev, rank, channel, peer, send, index;
+
+  static NetFootprintFiles& output() {
+    static NetFootprintFiles f;
+    return f;
+  }
+  static uint64_t nextId() {
+    static std::atomic<uint64_t> id{0};
+    return id.fetch_add(1, std::memory_order_relaxed) + 1;
+  }
+  static uint64_t now() {
+    struct timespec ts;
+    return clock_gettime(CLOCK_MONOTONIC, &ts) == 0 ? uint64_t(ts.tv_sec) * 1000000000 + ts.tv_nsec : 0;
+  }
+
+  template<typename R>
+  static void attach(ncclComm* c, ncclProxyConnection* conn, R* r) {
+    // Exclude PXN/imports, native multiplexed P2P banks, and offloaded NICs.
+    if (!r || r->footprint || !r->sameDevice || r->shared || !r->useGdr ||
+        !conn->needsProxyProgress || r->netDeviceHandle) return;
+    auto& files = output();
+    if (!files.owner || !files.use) return;
+    int peer = 0;
+    while (peer < c->nRanks && c->topParentRanks[peer] != r->tpRemoteRank) ++peer;
+    if (peer == c->nRanks) return files.incomplete(1);
+    auto* t = new (std::nothrow) NetFootprint;
+    if (!t) return files.incomplete(1);
+    t->files = &files;
+    t->dev = c->cudaDev;
+    t->comm = c->commHash;
+    t->rank = c->rank;
+    t->channel = r->channelId;
+    t->peer = peer;
+    t->send = conn->send;
+    t->index = r->connIndex;
+    const uint64_t id = nextId();
+    for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
+      if (!NCCL_NET_MAP_DEV_MEM(&r->map, buffs[p])) continue; // E.g. LL sends use host memory.
+      const int bank = NCCL_NET_MAP_OFFSET_BANK(&r->map, buffs[p]);
+      const auto& m = r->map.mems[bank];
+      if (bank == NCCL_NET_MAP_DEVMEM) {
+        t->page[p] = id;
+      } else if (bank == NCCL_NET_MAP_SHARED_DEVMEM && p == NCCL_PROTO_SIMPLE && r->simple.view) {
+        auto& pooled = r->simple.view->footprintId;
+        if (!pooled) pooled = nextId();
+        t->page[p] = pooled;
+      } else {
+        ++t->dropped;
+        continue;
+      }
+      size_t bytes = netBufferBytes(m.gpuPtr, m.size, true);
+      if (fprintf(files.owner, "%d,%llu,%d,%d,%d,%d,%d,%d,%llu,%u,%zu,%zu,%zu,0\n", t->dev, t->comm,
+                  t->rank, t->channel, t->peer, t->send, t->index, p, (unsigned long long)t->page[p],
+                  unsigned(r->map.offsets.buffs[p] & NCCL_NET_MAP_MASK_OFFSET), size_t(r->buffSizes[p]),
+                  size_t(m.size), bytes ? bytes : size_t(m.size)) < 0) ++t->dropped;
+    }
+    if (fflush(files.owner)) ++t->dropped;
+    r->footprint = t;
+  }
+
+  bool uses(int p, ncclProxySubArgs* sub) const {
+    return page[p] && !(p == NCCL_PROTO_SIMPLE && sub->reg);
+  }
+  void begin(uint64_t ns) {
+    if (!ns || start) ++dropped;
+    start = ns;
+  }
+  void finish(ncclProxyArgs* args, ncclProxySubArgs* sub) {
+    if (!uses(args->protocol, sub)) return;
+    const uint64_t end = now();
+    if (!start || start >= end || count == capacity || args->commHash != comm) ++dropped;
+    else events[count++] = {args->opCount, start, end, args->protocol};
+    start = 0;
+  }
+  ~NetFootprint() {
+    if (start) ++dropped;
+    for (unsigned i = 0; i < count; ++i) {
+      const auto& e = events[i];
+      if (fprintf(files->use, "%d,%llu,%d,%d,%d,%d,%d,%d,%llu,%llu,%llu,%llu\n", dev, comm, rank,
+                  channel, peer, send, index, e.protocol, (unsigned long long)page[e.protocol],
+                  (unsigned long long)e.op, (unsigned long long)e.start, (unsigned long long)e.end) < 0) ++dropped;
+    }
+    if (fflush(files->use)) ++dropped;
+    if (dropped) files->incomplete(dropped);
+  }
+};
+#endif
+
 // Publish ranges only after a successful Connect reply and local map setup.
 // A PXN proxy can be in this process but own a different context's allocation.
 template <typename Resources>
@@ -517,6 +672,9 @@ static Resources* bindNetBank(ncclComm* comm, ncclConnector* connector) {
   if (!connector->proxyConn.sameProcess || !connection ||
       COMPILER_ATOMIC_LOAD(&connection->state, std::memory_order_acquire) != connConnected) return nullptr;
   auto* r = static_cast<Resources*>(connection->transportResources);
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  NetFootprint::attach(comm, connection, r);
+#endif
   if (!r || !comm->context || r->registry != &comm->context->resourceRegistry) return nullptr;
   if (r->bankId) {
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p) {
@@ -953,6 +1111,9 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
 
   if (size) *size = state->size;
 
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  const bool created = cuda && !state->cudaBuff;
+#endif
   if (cuda && state->cudaBuff == NULL) {
     if (sameProcess == 0 || ncclCuMemEnable()) {
       NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff,
@@ -970,6 +1131,20 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
       if (state->bufferRecord) ncclBufferRange(state->bufferRecord, NCCL_PROTO_SIMPLE, state->cudaBuff, state->size);
     }
   }
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  // SharedInit can allocate a bank before any connector has a pointer to it.
+  // Account once on allocation. A later publication invalidates any idle claim.
+  if (cuda && (created || gpuPtr)) {
+    auto& files = NetFootprint::output();
+    if (files.shared) {
+      size_t bytes = created ? netBufferBytes(state->cudaBuff, state->size, true) : 0;
+      if (fprintf(files.shared, "%d,%d,%zu,%zu,%d\n", proxyState->cudaDev, int(type == 0),
+                  created ? size_t(state->size) : 0, created && !bytes ? size_t(state->size) : bytes,
+                  int(gpuPtr != nullptr)) < 0 || fflush(files.shared))
+        WARN("Incomplete NET shared footprint trace");
+    }
+  }
+#endif
   if (!cuda && state->hostBuff == NULL) {
     NCCLCHECK(ncclCudaHostCalloc(&state->hostBuff, state->size));
   }
@@ -1589,6 +1764,9 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
       NCCLCHECK(proxyState->ncclNet->closeSend(resources->netSendComm));
     }
     NCCLCHECK(dropFifoPage(proxyState, connection, resources, true));
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    delete resources->footprint;
+#endif
     free(resources);
     connection->transportResources = nullptr;
   }
@@ -1655,6 +1833,9 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
       NCCLCHECK(proxyState->ncclNet->closeRecv(resources->netRecvComm));
     }
     NCCLCHECK(dropFifoPage(proxyState, connection, resources, true));
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+    delete resources->footprint;
+#endif
     free(resources);
     connection->transportResources = nullptr;
   }
@@ -1695,6 +1876,12 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
       char* localBuff = NCCL_NET_MAP_GET_POINTER(&resources->map, cpu, buffs[p]);
       // Post buffers to the GPU
       if (sub->posted < sub->nsteps && sub->posted < sub->done + maxDepth) {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+        // Dedicated send FIFOs already carry credit. This is the proxy's
+        // first post, not a timestamp for the GPU's first write.
+        if (!sub->posted && resources->footprint && resources->footprint->uses(p, sub))
+          resources->footprint->begin(NetFootprint::now());
+#endif
         if (sub->posted == 0 && resources->simple.view && p == NCCL_PROTO_SIMPLE && !sub->reg) {
           auto* record = resources->simple.view->record;
           if (record && !ncclBufferTryAcquire(record, p, args->commHash, args->opCount, &args->bufferLease))
@@ -1820,6 +2007,9 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
           }
           args->idle = 0;
           if (sub->done == sub->nsteps) {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+            if (resources->footprint) resources->footprint->finish(args, sub);
+#endif
             if (args->bufferLease.record && !ncclBufferRelease(&args->bufferLease))
               ncclBufferRecordError(proxyState->bufferManager);
             args->done++;
@@ -1993,6 +2183,13 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         // Failed posts do not start ownership. Include time inside the successful irecv.
         uint64_t startNs = step == 0 && isDedicatedRecv(args, subGroup, resources) ? ncclNetRecvTrace::now() : 0;
 #endif
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+        // Dedicated connections own distinct recvComms. Ignore unsuccessful
+        // post attempts, but include time spent inside the accepted irecv.
+        auto* footprint = resources->footprint;
+        bool firstPost = footprint && !step && subGroup->groupSize == 1 && footprint->uses(p, subGroup);
+        uint64_t netStart = firstPost ? NetFootprint::now() : 0;
+#endif
         ncclResult_t post = proxyState->ncclNet->irecv(resources->netRecvComm, subCount, ptrs, sizes, tags, mhandles,
                                                         phandles, requestPtr);
         if (reserved && ((post != ncclSuccess && post != ncclInProgress) || !*requestPtr) &&
@@ -2000,6 +2197,9 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
           ncclBufferRecordError(proxyState->bufferManager);
         NCCLCHECK(post);
         if (*requestPtr) {
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+          if (firstPost) footprint->begin(netStart);
+#endif
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
           if (startNs) recordRecv(proxyState, args, resources, startNs, 'B');
 #endif
@@ -2155,6 +2355,9 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
             args->idle = 0;
             if (sub->done == sub->nsteps) {
               // The GPU acknowledged the last slice and irecvConsumed has returned.
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+              if (resources->footprint) resources->footprint->finish(args, sub);
+#endif
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
               if (isDedicatedRecv(args, sub, resources))
                 recordRecv(proxyState, args, resources, ncclNetRecvTrace::now(), 'E');
