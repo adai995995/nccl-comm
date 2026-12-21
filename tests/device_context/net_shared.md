@@ -63,11 +63,11 @@ the initialization path even if no later connector requires shared storage.
 
 ## Independent streams and CUDA Graph
 
-The executable accepts the following arguments. The three trailing parameters
-default to 64, 1 and 0 respectively.
+The executable accepts the following arguments. The four trailing parameters
+default to 64, 1, 0 and 0 respectively.
 
 ```text
-net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH]]]
+net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH [RAMP]]]]
 ```
 
 - `WORLD_COMMS` creates 1 to 64 independent full communicators. Set `HALF=1`
@@ -80,6 +80,14 @@ net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MAST
   The first measured wave, warmup, steady and burst phases then replay graphs.
   Cycle through both modes with identical communicator counts and widths.
   This does not test capture before first use.
+- `RAMP=1` replaces the cold fixed-width sweep with widths from 1 through
+  WIDTH and back to 1 in one process. Each level records `ramp_first` and
+  optionally `ramp_burst` on the first WIDTH-at-that-level communicators.
+  The normal warmup and steady phases then use the requested maximum width.
+  After destroying any graphs, this mode closes communicators oldest first.
+  Each `survivor` row verifies a new eager transfer on the last communicator
+  after an earlier communicator closes. Use separate fixed-width launches for
+  cold comparisons. A ramp retains the memory allocated at its widest point.
 - For collective FIFO comparisons use `OP=allreduce` and automatic routing.
   Unset the path overrides from the shared send/receive example, including
   `NCCL_CUMEM_ENABLE`, `NCCL_NVLS_ENABLE` and `NCCL_NET_SHARED_BUFFERS`.
@@ -96,7 +104,8 @@ waves. Set BURST to zero to skip the bandwidth phase.
 - `init` measures each communicator after the unique ID exchange.
 - `first` includes connection work triggered by each initial operation.
   This stage always runs one communicator at a time. CSV fields `width` and
-  `graph` identify the requested run configuration throughout.
+  `graph` identify the requested configuration except for ramp and survivor
+  rows, which use the actual width and replay mode.
 - `capture` records the memory snapshot after optional graph instantiation.
   Specifying WIDTH enables a `first_batch` pass before warmup at the chosen
   width. All results are checked after each wave of this pass.
@@ -153,9 +162,14 @@ Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
   capacity without acquiring the pages. `NET_POOL event=grow` reports mapped
   capacity. Multiply the final count by the stride in bytes. A demand value
   of one identifies growth during proxy execution.
-- `NET_POOL event=register` associates a page offset with a private network
-  registration. Repeated registrations can refer to the same physical page.
-  Compare acquisitions at close with the number of pages. Check zero active
+- For the built-in IB global path, `async=1` indicates worker preparation.
+  The sum of `batch` values should equal the final count within an arena.
+  `NET_POOL event=register` with `global=1` covers `slots` adjacent FIFOs
+  starting at the given offset. In a single arena on one NIC expect at most
+  one registration per slab while any compatible endpoint remains alive.
+  Other providers use private registrations. A repeated registration on a
+  different NIC does not imply an additional physical allocation.
+  Compare acquisitions at close with the number of slots. Check zero active
   leases at close, zero abandoned pages and zero residual preparation bytes.
 - Test ordinary graph registration and also repeat with
   `NCCL_GRAPH_REGISTER=0 NCCL_LOCAL_REGISTER=0` to exercise graph replay
@@ -164,7 +178,7 @@ Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
 - The older footprint CSV analyzer assumes one backing page per endpoint.
   Use the pool records and the benchmark memory snapshots for dynamic entries.
 
-The CPU test checks exclusivity and delayed completions without a GPU.
+The CPU test checks batch limits, exclusivity and delayed completions without a GPU.
 
 ```sh
 c++ -std=c++14 -pthread -Isrc/fabric tests/device_context/test_buffer_pool.cc -o build/test_buffer_pool

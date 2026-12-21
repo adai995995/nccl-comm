@@ -68,9 +68,14 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
   ncclBufferFifoCheck check = {};
   // Preflight a single work's demand. Queued works reuse capacity. This
   // is a floor only: actual overlap is determined by the progress owners.
-  ncclBufferArena* arena = nullptr;
-  uint64_t work = 0;
-  unsigned demand = 0, peak = 0;
+  // Different access modes can coexist in a plan. The common single
+  // arena needs no allocation and no persistent connector pointer.
+  struct Demand {
+    ncclBufferArena* arena;
+    uint64_t work;
+    unsigned count, peak;
+    Demand* next;
+  } first = {};
   for (auto* block = bindings.first; block; block = block->next) {
     for (unsigned i = 0; i < block->used; ++i) {
       auto& b = block->entries[i];
@@ -82,16 +87,21 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
         else ++bindings.rx;
       }
       if (b.type == ncclBufferBinding::Pooled) {
-        if (arena && arena != b.arena) return false; // One SIMPLE receive size per Comm.
-        arena = b.arena;
-        if (work != b.work) { work = b.work; demand = 0; }
-        if (++demand > peak) peak = demand;
+        auto* d = &first;
+        while (d->arena && d->arena != b.arena) {
+          if (!d->next) d->next = ncclMemoryStackAlloc<Demand>(&comm->memScoped);
+          d = d->next;
+        }
+        d->arena = b.arena;
+        if (d->work != b.work) { d->work = b.work; d->count = 0; }
+        if (++d->count > d->peak) d->peak = d->count;
         ++bindings.rx;
       }
       bindings.count(b);
     }
   }
-  if (arena && ncclPoolPrepare(arena, peak) != ncclSuccess) return false;
+  for (auto* d = &first; d && d->arena; d = d->next)
+    if (ncclPoolPrepare(d->arena, d->peak) != ncclSuccess) return false;
   // Append-only blocks are scoped to ncclGroupEnd. Eager kernels already
   // use published device tables. Keep the summary but drop scratch.
   if (!plan->persistent) bindings.first = bindings.last = nullptr;

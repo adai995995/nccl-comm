@@ -36,8 +36,8 @@ struct ncclBufferInfo {
   bool active;
 };
 
-// Page ownership follows the CUDA context. Never share connector progress,
-// proxy requests or transport registration handles through this directory.
+// Page ownership follows the CUDA context. Progress, requests and private
+// registrations remain local to each connector.
 struct ncclContextPages {
   std::mutex mutex;
   struct p2pCuMemProxyInfo* p2pHeaders = nullptr;

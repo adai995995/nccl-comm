@@ -15,7 +15,24 @@ struct FixedView {
   void retain() { assert(false); }
 };
 
+static void growth() {
+  // Activation and graph replay may observe very different demand.
+  for (unsigned work = 1; work <= 65; ++work) {
+    assert(ncclPoolBatch(0, work, 0, work) == work);
+    assert(!ncclPoolBatch(work, work, 0, 20 * work));
+    for (unsigned n = work; n < 4 * work; ++n) {
+      for (unsigned backlog = 1; backlog <= 2 * work; ++backlog) {
+        unsigned live = n + backlog;
+        unsigned b = ncclPoolBatch(n, work, backlog, live);
+        assert(b && n + b <= live && b <= work - n % work);
+        assert(ncclPoolBatch(n, work, backlog, n) == 1); // lost page
+      }
+    }
+  }
+}
+
 int main() {
+  growth();
   ncclBufferArena pool;
   char base[32];
   ncclVirtualBuffer<FixedView> v = {};

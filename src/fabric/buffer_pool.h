@@ -6,6 +6,22 @@
 #include <stdint.h>
 
 struct ncclBufferArena;
+struct ncclPoolClient;
+
+// Prepare a single work at first use. Grow only under pressure, in batches
+// bounded by the observed work size and the number of live connectors.
+// Round small bursts up to a fraction of one work to amortize driver calls.
+inline unsigned ncclPoolBatch(unsigned resident, unsigned work, unsigned pending, unsigned live) {
+  if (resident < work) return work - resident;
+  if (!pending || !work) return 0;
+  const unsigned half = work - work / 2;
+  const unsigned quarter = half - half / 2;
+  unsigned n = pending <= quarter ? quarter : (pending <= half ? half : work);
+  const unsigned boundary = work - resident % work;
+  if (n > boundary) n = boundary;
+  if (live <= resident) return 1; // A quarantined slot cannot make progress.
+  return n < live - resident ? n : live - resident;
+}
 struct ncclBufferPreparation;
 struct ncclContextPages;
 struct ncclConnector;
@@ -40,7 +56,15 @@ struct ncclPoolLease {
 
 #ifndef NCCL_POOL_HOST_TEST
 #include "nccl.h"
-ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, ncclBufferArena**, char**);
+ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**);
+struct ncclPoolRegistration {
+  void* endpoint;
+  ncclResult_t (*create)(void*, char*, size_t, void**);
+  ncclResult_t (*destroy)(void*, void*);
+};
+ncclResult_t ncclPoolJoin(ncclBufferArena*, int, ncclPoolRegistration, ncclPoolClient**);
+ncclResult_t ncclPoolLeave(ncclPoolClient*);
+ncclResult_t ncclPoolPoll(ncclPoolClient*, ncclPoolLease*, void**);
 ncclResult_t ncclPoolPrepare(ncclBufferArena*, unsigned);
 ncclResult_t ncclPoolAcquire(ncclBufferArena*, ncclPoolSlot*, ncclPoolLease*);
 void ncclPoolDestroy(ncclContextPages*);

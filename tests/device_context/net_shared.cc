@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH]]]
+// bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH [RAMP]]]]
 // OP is allreduce or pair. The shared directory must be new and private.
 // One process per GPU. Use a dedicated TCP control port and identical arguments on all ranks.
 #include <cuda_runtime.h>
@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <string>
@@ -207,15 +208,17 @@ static long long memoryDelta() {
   return static_cast<long long>(total - avail) - baseline;
 }
 int main(int argc, char** argv) {
-  ENSURE(argc >= 13 && argc <= 16);
+  ENSURE(argc >= 13 && argc <= 17);
   const std::string dir = argv[1], op = argv[7];
   rank = number(argv[2]);
   world = number(argv[3]);
   const int local = number(argv[4]), full = number(argv[5]), half = number(argv[6]), kib = number(argv[8]);
   const int warm = number(argv[9]), iters = number(argv[10]), port = number(argv[12]);
   const int burst = argc >= 14 ? number(argv[13]) : 64;
-  const int width = argc >= 15 ? number(argv[14]) : 1;
+  int width = argc >= 15 ? number(argv[14]) : 1;
   const int graph = argc >= 16 ? number(argv[15]) : 0;
+  const int ramp = argc >= 17 ? number(argv[16]) : 0;
+  ENSURE(ramp <= 1);
   ENSURE(width >= 1 && width <= full + half && graph <= 1);
   ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0 && full && full <= 64);
   ENSURE(half <= 1 && (!half || (world >= 4 && world % 2 == 0)) && iters >= full + half);
@@ -240,9 +243,10 @@ int main(int argc, char** argv) {
   ENSURE(f);
   fprintf(f, "rank,device,op,kib,stage,comm,nranks,iteration,wall_us,gpu_us,bytes_delta,submit_us,width,graph,event_span_us,event_sum_us\n");
   auto save = [&](const char* stage, int i, int it, Sample s, long long mem) {
+    const bool survivor = std::strcmp(stage, "survivor") == 0;
     ENSURE(fprintf(f, "%d,%d,%s,%d,%s,%d,%d,%d,%.3f,%.3f,%lld,%.3f,%d,%d,%.3f,%.3f\n",rank,dev,op.c_str(),kib,stage,
                    i < 0 ? -1 : domains[i].id,i < 0 ? world : domains[i].n,it,s.wall,s.gpu,mem,s.submit,
-                   width,graph,s.span,s.sum) > 0);
+                   survivor ? 1 : width, survivor ? 0 : graph, s.span, s.sum) > 0);
   };
   save("ready",-1,0,{},memoryDelta());
   for (int i = 0; i < n; ++i) {
@@ -267,7 +271,16 @@ int main(int argc, char** argv) {
     save(stage,i,times,s,memoryDelta());
     for (int j = 0; j < width; ++j) domains[(i + j) % n].verify(phase);
   };
-  if (argc >= 15) {
+  if (ramp) {
+    // Observe growth, then reuse at lower concurrency with all domains live.
+    const int limit = width;
+    for (int j = 1; j < 2 * limit; ++j) {
+      width = j <= limit ? j : 2 * limit - j;
+      wave(0, 1, 3, "ramp_first");
+      if (burst) wave(0, burst, 2, "ramp_burst");
+    }
+    width = limit;
+  } else if (argc >= 15) {
     for (int i = 0; i < n; i += width) wave(i, 1, 3, "first_batch");
   }
   std::vector<Sample> samples(iters);
@@ -291,15 +304,25 @@ int main(int argc, char** argv) {
     for (auto& d : domains) {
       CHECK(cudaGraphExecDestroy(d.exec));
       CHECK(cudaGraphDestroy(d.graph));
+      d.exec = nullptr;
     }
   }
   ctl.barrier();
-  for (int i = n-1; i >= 0; --i) {
+  for (int j = 0; j < n; ++j) {
+    const int i = ramp ? j : n - 1 - j;
     auto& d = domains[i];
     const auto t0 = nowNs();
     CHECK(ncclCommDestroy(d.comm));
     const auto dt = nowNs()-t0;
     save("destroy",i,0,{dt/1000.0,0,0},memoryDelta());
+    if (ramp && i + 1 < n) {
+      // Closing the creator of a global MR must not invalidate a survivor.
+      domains[n - 1].prepare(3);
+      ctl.barrier();
+      auto sample = measure(domains, n - 1, 1);
+      domains[n - 1].verify(3);
+      save("survivor",n - 1,i,sample,memoryDelta());
+    }
   }
   for (auto& d : domains) {
     CHECK(cudaEventDestroy(d.start));

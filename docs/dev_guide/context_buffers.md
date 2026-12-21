@@ -15,15 +15,16 @@ flowchart TD
   CA -->|private view A| P[CUDA context page pool]
   CB -->|private view B| P
   P --> H[P2P pages with separate control ranges]
-  P --> N[Idle NET SIMPLE pages]
+  P --> N[NET SIMPLE receive slabs]
+  N --> V[Registered views per compatible NIC]
 ```
 
 ## Ownership and lifetime
 
 | Owner | State | Lifetime |
 |---|---|---|
-| Ordinary communicator | Internal streams and events, rank tables, connectors, peer addresses, proxy threads, operation counters, queues and registrations | Until communicator teardown completes |
-| Connector | FIFO view, outstanding credits, head, tail, step, NIC handles | Stable while connected, including captured work |
+| Ordinary communicator | Internal streams and events, rank tables, connectors, peer addresses, proxy threads, operation counters, queues and user registrations | Until communicator teardown completes |
+| Connector | FIFO view, outstanding credits, head, tail, step, private NIC handles | Stable while connected, including captured work |
 | CUDA context | Device facts reference, kernel setup, control slabs, page directory, allocation and dependency records | From first attachment to last release in one process and library instance |
 
 1. `commAlloc` attaches the communicator to the CUDA context. Bootstrap
@@ -33,7 +34,7 @@ flowchart TD
 2. On connection setup the transport acquires storage and publishes a stable
    pointer. The plan records the selected range when enabled. The pool lock
    protects ownership changes outside the steady-state submission path.
-3. A successful NET close first deregisters memory and closes the network
+3. For the idle connection cache, NET close deregisters memory and closes the network
    connection. Only then can the page return to the idle list. A later
    connector may reuse the bytes with its own registration. Abort, failed
    setup and known proxy errors bypass the cache. Draining the last context
@@ -46,19 +47,67 @@ flowchart TD
 ## Scope and costs
 
 `NCCL_DEVICE_POOL=1` enables plan binding and eligible NET SIMPLE pages.
-This path covers runtime-connected Ring index-zero host-driven GDR connectors
-with a local proxy on the same device, one rank per process and no MNNVL.
-A free page must match direction and capacity. Live peers cannot write into
-the same range. The pool grows on misses at connection setup and retains
-idle pages until context teardown. A cold connection can still pay allocation
-and registration costs. A kernel finishing or a stream reporting idle cannot
-transfer remote write permission.
+The send cache covers eligible Ring connections. Dedicated index-zero SIMPLE
+receives can lease staging ranges during execution with runtime connection
+setup, cuMem, a host-driven GDR connection, a local proxy on the same GPU,
+one rank per process and no MNNVL. A direct user transfer skips these ranges.
+The pool keeps the high-water capacity until context teardown. A completed
+kernel alone does not transfer remote write permission.
 
 Control slabs and eligible cross-process cuMem P2P write headers use context
 storage independently of NET pooling. `NCCL_BUFFER_MANAGER=1` enables
 additional tracking for diagnostic runs. The old Fabric slot controls,
 P2P credit kernels and ordered NET queue worker have been removed. The
 hardware NVLink fabric and the topology atlas are unrelated to those controls.
+
+## Asynchronous receive preparation
+
+The built-in IB provider advertises global registrations. For this provider
+a CUDA context owns one arena per FIFO size and GDR/export mode. A slab is a
+single mapped physical allocation containing independent FIFO slots. A
+registration view covers the slab on one compatible IB device. Other plugins
+continue to register each slot per endpoint on their existing progress path.
+
+```mermaid
+flowchart LR
+  Plan[BufferPlan per-work peak] --> W[Context worker]
+  W --> M[Allocate and map slab]
+  M --> R[Register on compatible NIC]
+  R --> V[Publish ready view]
+  Q[Receive proxy] --> S{Free registered slot?}
+  V --> S
+  S -->|yes| I[Post receive with offset and MR]
+  S -->|no| W
+  I --> A[NIC consumed and GPU acknowledged]
+  A --> F[Release slot generation]
+```
+
+- **Planning.** Take the largest observed single-work demand within each
+  arena. A higher floor wakes the worker. With a single compatible NIC it
+  can also prepare the MR. Several NICs defer registration until an actual
+  request identifies the device. Planning never takes a lease.
+- **Execution.** Try the last slot, then free slots in any registered view
+  for that device. A miss queues at most one request per dedicated connector.
+  Progress polls it before the first receive post and can serve other work
+  meanwhile. The request stays in the progress phase so it cannot advance
+  the connector step twice. Graph replay follows the same path.
+- **Capacity.** The worker rechecks availability before growing. Batch sizes
+  follow pending demand, rounded to a quarter, half or full single-work
+  peak and limited by the next peak boundary and live connector count.
+  The pressure path retries one FIFO if the batch fails. A quarantined
+  slot can require a replacement even at the live connector limit.
+  Activation of more communicators alone never reserves one slab per Comm.
+  A sudden increase can still wait for a new mapping and registration.
+- **Lifetime.** A lease covers one slot, including all its protocol steps.
+  Only the original completion checks retire it. The worker holds a live
+  endpoint during registration. Closing an endpoint drains its queued work.
+  An unposted result can be returned. Interrupted posted work remains
+  quarantined. The last compatible endpoint deregisters the views before
+  closing its network connection. The worker joins before context teardown
+  unmaps any slab.
+
+See the [receive pool benchmark](../../tests/device_context/net_shared.md)
+for fixed-width measurements, graph replay and a live concurrency ramp.
 
 ## Validation
 
@@ -76,7 +125,7 @@ the survivor's results after each destruction. In allocation logs check
 with the same size and direction. At context teardown check that preparation
 and lease counts balance and resident bytes reach zero.
 
-## Reference measurements
+## Historical 4.7 reference measurements
 
 Two eight-GPU nodes, one process per GPU, four independent 16-rank
 communicators, one nonblocking stream per communicator, FP32 AllReduce
