@@ -21,10 +21,6 @@ all_algos =  ["TREE","RING","COLLNET_DIRECT","COLLNET_CHAIN","NVLS","NVLS_TREE",
 # populate.
 
 gensrc = sys.argv[1]
-credit_option = os.environ.get("NCCL_P2P_CREDITS", "0")
-if credit_option not in ("0", "1"):
-  raise ValueError("NCCL_P2P_CREDITS must be 0 or 1")
-build_credits = credit_option == "1"
 
 if os.path.exists(gensrc):
   for name in os.listdir(gensrc):
@@ -237,14 +233,6 @@ if duplicate_kernel_names:
 
 ################################################################################
 
-def credit_arg(enabled):
-  return (", true" if enabled else ", false") if build_credits else ""
-
-def has_ring_credits(fn):
-  if not build_credits:
-    return False
-  return fn[0] in ("AllGather", "Broadcast", "AllReduce", "Reduce", "ReduceScatter") and fn[3:] == ("RING", "SIMPLE")
-
 # Generate <gensrc>/device_table.cu
 with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
   out = f.write
@@ -257,8 +245,6 @@ with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
     if (cudart, arch) != (0, 0):
       out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart, arch))
     out("__device__ void %s();\n" % sym)
-    if has_ring_credits(fn):
-      out("__device__ void %s_Credits();\n" % sym)
     if (cudart, arch) != (0, 0):
       out("#endif\n")
   out("\n")
@@ -277,14 +263,9 @@ with open(os.path.join(gensrc, "device_table.cu"), "w") as f:
     cudart, arch = required_cuda(*fn)
     if (cudart, arch) != (0, 0):
       out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart ,arch))
-    # The regular build indexes this table directly by funcId. Only the
-    # experimental build needs the second column, including in the #else.
-    entries = [sym]
-    if build_credits:
-      entries.append(sym + "_Credits" if has_ring_credits(fn) else sym)
-    out("/*%4d*/ %s,\n" % (index, ", ".join(entries)))
+    out("/*%4d*/ %s,\n" % (index, sym))
     if (cudart, arch) != (0, 0):
-      out("#else\n" "/*%4d*/ %s,\n" "#endif\n" % (index, ", ".join(["nullptr"] * len(entries))))
+      out("#else\n" "/*%4d*/ nullptr,\n" "#endif\n" % index)
     index += 1
   out("nullptr};\n")
   out("\n")
@@ -480,14 +461,14 @@ for name in name_to_funcs.keys():
       sym = kernel_suffix(kfn)
       fn_id = primary_to_index[kfn]
       cudart, arch = required_cuda(*kfn)
-      s = "DEFINE_ncclDevKernel({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id}{credits})\n"
+      s = "DEFINE_ncclDevKernel({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id})\n"
       if (cudart, arch) != (0, 0):
         # Add conditional compilation logic around s. If CUDART_VERSION is satisfactory
         # we must compile a kernel regardless of __CUDA_ARCH__ since the host code has
         # to link against some stub.
         s = "#if CUDART_VERSION >= {cudart}\n" \
             "  #if __CUDA_ARCH__ < {arch}\n" \
-            "    DEFINE_ncclDevKernel_nop({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id}{credits})\n" \
+            "    DEFINE_ncclDevKernel_nop({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}, {fn_id})\n" \
             "  #else\n" \
             "    " + s + \
             "  #endif\n" \
@@ -495,8 +476,7 @@ for name in name_to_funcs.keys():
       out(s.format(
         cudart=cudart, arch=arch, sym=sym, coll=coll,
         redop_cxx=redop_to_cxx[redop], ty_cxx=ty_to_cxx[ty],
-        algo=(algo or "RING"), proto=(proto or "SIMPLE"), fn_id=fn_id,
-        credits=credit_arg(has_ring_credits(kfn))
+        algo=(algo or "RING"), proto=(proto or "SIMPLE"), fn_id=fn_id
       ))
 
     for fn in fns:
@@ -505,12 +485,10 @@ for name in name_to_funcs.keys():
       cudart, arch = required_cuda(*fn)
       if (cudart, arch) != (0, 0):
         out("#if CUDART_VERSION >= %d && __CUDA_ARCH__ >= %d\n" % (cudart, arch))
-      for credits in ((False, True) if has_ring_credits(fn) else (False,)):
-        out(
-          "DEFINE_ncclDevFunc({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto}{credits})\n"
-          .format(sym=sym + ("_Credits" if credits else ""), coll=coll, redop_cxx=redop_to_cxx[redop],
-                  ty_cxx=ty_to_cxx[ty], algo=(algo or "RING"), proto=(proto or "SIMPLE"),
-                  credits=credit_arg(credits))
-        )
+      out(
+        "DEFINE_ncclDevFunc({sym}, ncclFunc{coll}, {redop_cxx}, {ty_cxx}, NCCL_ALGO_{algo}, NCCL_PROTO_{proto})\n"
+        .format(sym=sym, coll=coll, redop_cxx=redop_to_cxx[redop], ty_cxx=ty_to_cxx[ty],
+                algo=(algo or "RING"), proto=(proto or "SIMPLE"))
+      )
       if (cudart, arch) != (0, 0):
         out("#endif\n")

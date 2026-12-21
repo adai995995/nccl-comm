@@ -28,10 +28,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
   // Coverity reports that the callee treats &ring->next as an array.  However, due to the use of
   // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
   // coverity[callee_ptr_arith:FALSE]
-  Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(
-    tid, nthreads, &ring->prev, &ring->next, work->sendbuff, work->recvbuff, work->redOpArg
-    NCCL_RING_CREDIT_ARG(0, 0, 0, nullptr, 0, 0, primsModeDefault,
-      {channelCount > 0, channelCount > 0, channelCount, chunkCount, uint64_t(nranks - 1)}));
+  Primitives<T, RedOp, FanSymmetric<1>, 0, Proto, 0> prims(tid, nthreads, &ring->prev, &ring->next, work->sendbuff,
+                                                           work->recvbuff, work->redOpArg);
 
   for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
     nelem = min(chunkCount, channelCount - elemOffset);
@@ -58,11 +56,10 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 }
 } // namespace
 
-template <typename T, typename RedOp NCCL_RING_CREDIT_ARG(bool RingCredits)>
-struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE NCCL_RING_CREDIT_ARG(RingCredits)> {
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncReduceScatter, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
-    using Proto = RingSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS
-                            NCCL_RING_CREDIT_ARG(RingCredits)>;
+    using Proto = ProtoSimple<REDUCESCATTER_CHUNKSTEPS / REDUCESCATTER_SLICESTEPS, REDUCESCATTER_SLICESTEPS>;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

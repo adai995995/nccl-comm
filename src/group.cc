@@ -12,9 +12,6 @@
 #include "transport.h"
 #include "channel.h"
 #include "bootstrap.h"
-#include "fabric/device_fabric.h"
-#include "fabric/ownership.h"
-#include "fabric/elastic_plan.h"
 #include "ce_coll.h"
 #include "profiler.h"
 #include "nvtx.h"
@@ -241,24 +238,7 @@ ncclResult_t ncclCollPreconnect(struct ncclComm* comm, bool* algoNeedConnect) {
                                                     : ncclTransportTreeConnect(comm);
           comm->p2pSetupDefer = false;
           NCCLCHECK(result);
-          // A fully prepared Ring needs no future upgrade job or stream
-          // acquisition. Check both directions: another receiver can have
-          // a different capacity. An actual upgrade only involves its peers.
-          bool pending = defer;
-          if (defer && i == NCCL_ALGO_RING && comm->nRanks > 1 && comm->peerInfo[comm->rank].p2pSimplePool) {
-            pending = false;
-            for (int c = 0; c < comm->nChannels && !pending; ++c) {
-              auto& ch = comm->channels[c];
-#ifdef NCCL_P2P_CREDITS
-              pending = ((!ch.ringRecvSlice || comm->p2pRingPrivate) && ncclP2pMissingSimple(&ch.peers[ch.ring.prev]->recv[0])) ||
-                        ((!ch.ringSendSlice || comm->p2pRingPrivate) && ncclP2pMissingSimple(&ch.peers[ch.ring.next]->send[0]));
-#else
-              pending = ncclP2pMissingSimple(&ch.peers[ch.ring.prev]->recv[0]) ||
-                        ncclP2pMissingSimple(&ch.peers[ch.ring.next]->send[0]);
-#endif
-            }
-          }
-          if (pending) comm->p2pDeferredAlgos |= bit;
+          if (defer) comm->p2pDeferredAlgos |= bit;
           else comm->p2pDeferredAlgos &= ~bit;
           break;
         }
@@ -317,26 +297,11 @@ ncclResult_t ncclPrepareTasksAndCollPreconnectFunc(struct ncclAsyncJob* job_) {
   return ncclSuccess;
 }
 
-static ncclResult_t ncclFabricRebuildJobFunc(struct ncclAsyncJob* job_) {
-  struct ncclPreconnectJob* job = (struct ncclPreconnectJob*)job_;
-  struct ncclComm* comm = job->comm;
-  CUDACHECK(cudaSetDevice(comm->cudaDev));
-  if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
-  NCCLCHECK(ncclDeviceFabricRebuildComm(comm));
-  return ncclSuccess;
-}
-
 static ncclResult_t ncclTaskPrepareJobFunc(struct ncclAsyncJob* job_) {
   struct ncclTaskPrepareJob* job = (struct ncclTaskPrepareJob*)job_;
   struct ncclComm* comm = job->comm;
   CUDACHECK(cudaSetDevice(comm->cudaDev));
   if (!job_->isThreadMain && ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(comm->cpuAffinity);
-  if (!job->simInfo) {
-    ncclDeviceFabricOnCommPrep(comm);
-    if (ncclDeviceFabricNeedsRebuild(comm)) {
-      NCCLCHECK(ncclDeviceFabricRebuildComm(comm));
-    }
-  }
   NCCLCHECK(ncclTaskPrepare(comm, job->simInfo));
   return ncclSuccess;
 }
@@ -469,10 +434,6 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
   struct ncclComm* cliqueHead = head;
   struct ncclComm* cliqueNextHead;
   bool useBarrier = ncclParamLaunchMode == ncclLaunchModeGroup;
-  ncclElasticPlan elastic;
-  const auto* next = head->groupNext[taskType];
-  const bool grouped = next && next != reinterpret_cast<ncclComm*>(NCCL_COMM_GROUP_INVALID) &&
-                       ncclParamDevicePool() == 1 && ncclParamElasticPool() == 1;
   // This outer loop iterates over cliques of comms which are siblings of the
   // same global entity. We calculate a clique as all comms which have the same
   // `intraComm0` value.
@@ -482,16 +443,7 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
     do {
       (ncclCudaGraphValid(comm->planner.capturingGraph) ? capturingYes : capturingNo) = true;
       CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), result, failure);
-      // Collect native planner edges incrementally, without changing the
-      // order of clique barriers or acquiring two shared streams together.
-      // Captures keep their stable views; replay uses the proxy's real
-      // admission and completion signals.
-      const bool collect = grouped && !ncclCudaGraphValid(comm->planner.capturingGraph);
-      if (collect) comm->planner.elasticGroup = &elastic;
-      const ncclResult_t prepared = ncclLaunchPrepare(comm);
-      comm->planner.elasticGroup = nullptr;
-      NCCLCHECKGOTO(prepared, result, failure);
-      if (collect) elastic.prepare(ncclNetRequestCapacity);
+      NCCLCHECKGOTO(ncclLaunchPrepare(comm), result, failure);
       if (useBarrier) ncclCommIntraBarrierIn(comm, 1);
       comm = comm->groupNext[taskType];
     } while (comm != nullptr && comm != reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) &&
@@ -544,7 +496,6 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
           // Final round.
           CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), result, failure);
           NCCLCHECKGOTO(ncclLaunchFinish(comm), result, failure);
-          if (comm->sharedRes->fabricLedger) ncclFabricSubmitted(comm);
         }
         comm = next;
       } while (comm != reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) && comm != cliqueNextHead);
@@ -819,49 +770,10 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
   struct ncclComm* groupCommPreconnectHeadMain = gjob->groupCommPreconnectHead;
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next>* asyncJobsMain = &gjob->asyncJobs;
   bool* groupAbortFlag = &gjob->abortFlag;
-  struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncRebuildJobs;
   struct ncclIntruQueue<struct ncclAsyncJob, &ncclAsyncJob::next> asyncPreconnectJobs;
-  ncclIntruQueueConstruct(&asyncRebuildJobs);
   ncclIntruQueueConstruct(&asyncPreconnectJobs);
 
   NCCLCHECKGOTO(asyncJobLaunch(asyncJobsMain, groupAbortFlag), ret, fail);
-
-  if (!simInfo) {
-    auto enqueueRebuildIfNeeded = [&](struct ncclComm* comm) -> ncclResult_t {
-      ncclDeviceFabricOnCommPrep(comm);
-      if (!ncclDeviceFabricNeedsRebuild(comm)) return ncclSuccess;
-      for (struct ncclAsyncJob* it = ncclIntruQueueHead(&asyncRebuildJobs); it != nullptr; it = it->next) {
-        if (((struct ncclPreconnectJob*)it)->comm == comm) return ncclSuccess;
-      }
-      struct ncclPreconnectJob* job;
-      NEW_NOTHROW(job, ncclPreconnectJob);
-      job->base.func = ncclFabricRebuildJobFunc;
-      job->base.undo = nullptr;
-      job->base.destructor = ncclPreconnectJobFree;
-      job->base.state = ncclGroupJobRunning;
-      job->base.abortFlag = comm->abortFlag;
-      job->base.abortFlagDev = comm->abortFlagDev;
-      job->comm = comm;
-      job->algoNeedConnect = nullptr;
-      ncclIntruQueueEnqueue(&asyncRebuildJobs, (struct ncclAsyncJob*)job);
-      return ncclSuccess;
-    };
-    for (int type = 0; type < ncclGroupTaskTypeNum; ++type) {
-      for (struct ncclComm* comm = groupCommHeadMain[type]; comm != nullptr; comm = comm->groupNext[type]) {
-        NCCLCHECKGOTO(enqueueRebuildIfNeeded(comm), ret, fail);
-      }
-    }
-    for (struct ncclComm* comm = groupCommPreconnectHeadMain; comm != nullptr; comm = comm->preconnectNext) {
-      NCCLCHECKGOTO(enqueueRebuildIfNeeded(comm), ret, fail);
-    }
-    if (!ncclIntruQueueEmpty(&asyncRebuildJobs)) {
-      NCCLCHECKGOTO(asyncJobLaunch(&asyncRebuildJobs, groupAbortFlag), ret, fail);
-      while (!ncclIntruQueueEmpty(&asyncRebuildJobs)) {
-        struct ncclAsyncJob* job = ncclIntruQueueDequeue(&asyncRebuildJobs);
-        if (job->destructor) job->destructor((void*)job);
-      }
-    }
-  }
 
   if (!simInfo && groupCommPreconnectHeadMain != nullptr) {
     struct ncclComm* comm = groupCommPreconnectHeadMain;
@@ -1019,10 +931,6 @@ static ncclResult_t groupLaunchLegacy(struct ncclAsyncJob* job_, ncclSimInfo_t* 
 exit:
   return ret;
 fail:
-  while (!ncclIntruQueueEmpty(&asyncRebuildJobs)) {
-    struct ncclAsyncJob* job = ncclIntruQueueDequeue(&asyncRebuildJobs);
-    if (job->destructor) job->destructor((void*)job);
-  }
   while (!ncclIntruQueueEmpty(&asyncPreconnectJobs)) {
     struct ncclAsyncJob* job = ncclIntruQueueDequeue(&asyncPreconnectJobs);
     if (job->destructor) job->destructor((void*)job);

@@ -50,13 +50,13 @@ umask 077
 [[ $NODE == 0 || $NODE == 1 ]]
 mkdir "$RUN/node-$NODE"
 export GROUP_WIDTH=4 GROUP_REVERSE=0 GROUP_MIXED=1 GROUP_OPS=1
-export NCCL_DEVICE_POOL=1 NCCL_FABRIC_SHARE=1 NCCL_FABRIC_SLOTS=1
+export NCCL_DEVICE_POOL=1
 export NCCL_RUNTIME_CONNECT=1 NCCL_CUMEM_ENABLE=1
 export NCCL_GRAPH_MIXING_SUPPORT=1 NCCL_GRAPH_STREAM_ORDERING=1
 export NCCL_PXN_DISABLE=1 NCCL_DEBUG=WARN
 unset NCCL_ALGO NCCL_PROTO NCCL_NVLS_ENABLE NCCL_P2P_READ_ENABLE
 unset NCCL_NET_SHARED_BUFFERS NCCL_MIN_NCHANNELS NCCL_MAX_NCHANNELS
-unset NCCL_NET_RECV_POOL NCCL_P2P_SIMPLE_POOL NCCL_P2P_SIMPLE_ALIAS NCCL_P2P_SIMPLE_DYNAMIC
+unset NCCL_P2P_SIMPLE_DEFER
 exe=${EXE:-build/test/integrated/bench}
 local_gpus=8
 pids=()
@@ -116,15 +116,16 @@ communicator has twice that width. `SHIFT` is a block rotation in
 suite. `GROUP_MIXED=0` skips the rebuild and mixed replay phases. Adjust
 the stage checks when changing these options.
 
-Use a fresh `RUN` for each variant. To isolate Ring SIMPLE sharing across
+Use a fresh `RUN` for each variant. To isolate Ring SIMPLE traffic across
 four domains, change `GROUP_WIDTH` to 2, `GROUP_MIXED` to 0 and the
 positional `GROUPS` to 4. After the `unset` commands above, export
 `NCCL_ALGO=Ring`, `NCCL_PROTO=Simple`, `NCCL_MIN_NCHANNELS=4`,
 `NCCL_MAX_NCHANNELS=4`, `NCCL_NVLS_ENABLE=0`,
 `NCCL_NET_SHARED_BUFFERS=0` and `NCCL_P2P_READ_ENABLE=0` on both nodes.
 Check `eager`, `graph`, `survivor` and `destroy` for that variant. For a
-pool-off control set `NCCL_DEVICE_POOL=0` and leave the legacy pool flags
-unset. Use the same workload and verify linkage when changing NCCL builds.
+control without optional NET staging set `NCCL_DEVICE_POOL=0`. Eligible
+P2P control pages remain active. Use the same workload and verify linkage
+when changing NCCL builds.
 
 ## Output and optional diagnostic build
 
@@ -145,36 +146,41 @@ In a disposable source copy, copy that file into `src/fabric/` before
 Set `EXE=build/test/integrated/probe` and `NCCL_RAS_ENABLE=0` on both nodes.
 Keep the diagnostic symbols out of production builds.
 
-The probe checks snapshot capacity handling, communicator identity and
-survivor stability. For `resource_snapshot` rows use the field order in
-`resources.cc`. Count each owner row with `connectionId == 0` once. A
-nonzero page ID referenced by multiple connection IDs identifies shared
-backing within the same local context. A candidate denotes possible placement
-and does not prove simultaneous access or a device grant.
+The probe uses the same snapshot headers as the library. Build both from
+the same checkout. It verifies capacity handling, distinct control resource
+IDs and survivor stability. Each `resource_snapshot` includes `domains`
+entries of the form `[group, localId, resourceId]`. Use the field order in
+`resources.cc` for allocation rows. Count each owner row with `connectionId == 0` once. A page can have multiple disjoint ranges. Its ID alone does
+not establish which payload bytes an operation accessed.
 
 ## Device pool and coverage
 
-Build with `P2P_CREDITS=1` to include the optional GPU credit path. With
-`NCCL_DEVICE_POOL=1`, supported P2P Write Ring SIMPLE operations can use it.
-Without that build flag the NET pool, plan checks and ordinary P2P pool
-remain available. The runtime option defaults to off.
+The context owns the page directory. Each ordinary communicator owns its
+proxy and connection progress. `NCCL_DEVICE_POOL=1` enables plan bindings
+and optional SIMPLE FIFO placement on eligible local-proxy GDR Ring paths.
+Each such FIFO has its own control state and data range. Connections keep
+their native protocol capacities. User registrations can bypass staging.
 
-For an execution audit, rebuild with `BUFFER_PLAN_TRACE=1 P2P_CREDITS=1`,
-set `NCCL_DEBUG=INFO` and `NCCL_DEBUG_SUBSYS=ALL` in the launch example
-and retain one NCCL log per rank. Use a new directory for every run.
-After both nodes finish, run the following from the repository root.
+A NET SIMPLE page becomes eligible for reuse after the old connection has
+closed and its memory registration has been removed. A new connection in
+the same CUDA context can take an idle page of matching direction and size.
+It registers that backing again. The final communicator teardown releases
+the cache. Compare `first_destroy`, `survivor`, `reinit` and `destroy` while
+keeping another communicator alive. Use `GROUP_MIXED=1` to include recreation.
+
+For a diagnostic run use a fresh run directory. Replace `NCCL_DEBUG=WARN`
+in the launch example with `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALL`.
+After both nodes finish, run this from the repository root.
 
 ```bash
-python3 tests/device_context/integrated/check_fifo.py "$RUN" --ranks 16
+python3 tests/device_context/integrated/check_plan.py "$RUN" --ranks 16
 ```
 
-The checker validates page lifetimes, matching grants and returns, and the
-classification of planned edges. It counts a cross handoff only when the
-communicator, connector and peer all change on the same backing page.
-Add `--require both` for a direct GDR send and receive experiment. Native
-selection may bypass the FIFO, use PXN or run only LL and LL128. A zero
-count in those configurations gives no evidence of cross-connection reuse.
-Graph capture records a plan once. The proxy reacquires access on each
-replay that uses the SIMPLE FIFO. To exercise that path independently of
-user registration, run a separate diagnostic with `NCCL_GRAPH_REGISTER=0`.
-Keep tracing off for latency measurements.
+The checker validates per-rank completion, plan identity and edge counts.
+For each reported `NET_PAGE` it checks that a return precedes reuse of the
+same ID, direction and size, and that no page is active at context teardown.
+A zero reuse count can mean the workload bypassed eligible NET staging.
+Check the reported allocation count before drawing conclusions.
+A graph capture records a plan once. Replays use the existing connections.
+Plan counts do not establish physical page reuse or measure payload traffic.
+Keep logging off for latency measurements.

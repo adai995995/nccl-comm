@@ -10,19 +10,19 @@ static void lifecycle() {
   ncclCommRegistry ctx, other;
   ncclCommRegistryEntry a = {}, b = {}, c = {}, failed = {}, separate = {};
   ncclCommSnapshot rows[3] = {};
-  uint64_t shared = 0, independent = 0, replacement = 0;
+  uint64_t shared = 0, independent = 0;
   assert(ctx.snapshot(nullptr, 0) == 0);
   ctx.begin(&a, 77, 2, 8);
   assert(ctx.snapshot(rows, 1) == 1 && rows[0].localId == 1);
   assert(rows[0].state == 1 && !rows[0].resourceId);
-  ctx.publish(&a, &shared, 4, 2, 1);
+  ctx.publish(&a, &shared, 4, 2);
   ctx.begin(&failed, 78, 0, 2);
   ctx.begin(&b, 77, 2, 8);
   ctx.remove(&failed); // Roll back an initializer in the middle of the list.
   ctx.remove(&failed);
-  ctx.publish(&b, &shared, 4, 2, 1);
+  ctx.publish(&b, &shared, 4, 2);
   ctx.begin(&c, 77, 2, 8);
-  ctx.publish(&c, &independent, 4, 2, 0);
+  ctx.publish(&c, &independent, 4, 2);
   assert(shared && independent && shared != independent);
 
   // A count from an earlier snapshot can be stale. Never return partial data.
@@ -36,23 +36,17 @@ static void lifecycle() {
     const auto& r = rows[i];
     assert(r.state == 2 && r.commHash == 77 && r.rank == 2 && r.nRanks == 8);
     assert(r.localRanks == 4 && r.nNodes == 2);
-    assert(r.resourceId == (i < 2 ? shared : independent) && r.fabricSlot == (i < 2 ? 1 : 0));
+    assert(r.resourceId == (i < 2 ? shared : independent));
   }
   const uint64_t bId = rows[1].localId;
   ctx.retire(&a);
-  ctx.publish(&a, &shared, 4, 2, 1); // A late publish must not revive it.
+  ctx.publish(&a, &shared, 4, 2); // A late publish must not revive it.
   ctx.remove(&c);
   assert(ctx.snapshot(rows, 2) == 2);
   const auto& retiring = rows[rows[0].localId == 1 ? 0 : 1];
   assert(retiring.localId == 1 && retiring.state == 3);
   ctx.remove(&a);
   assert(ctx.snapshot(rows, 1) == 1 && rows[0].localId == bId && rows[0].resourceId == shared);
-  ctx.unbind(&b);
-  assert(ctx.snapshot(rows, 1) == 1 && rows[0].localId == bId);
-  assert(!rows[0].resourceId && !rows[0].fabricSlot);
-  ctx.publish(&b, &replacement, 4, 2, 1);
-  assert(replacement && replacement != shared && ctx.snapshot(rows, 1) == 1);
-  assert(rows[0].localId == bId && rows[0].resourceId == replacement && rows[0].state == 2);
   other.begin(&separate, 77, 2, 8);
   assert(other.snapshot(rows, 1) == 1 && rows[0].localId == 1);
   ctx.remove(&b);
@@ -69,7 +63,7 @@ static void concurrentPublish() {
     ctx.begin(entries + i, 99, i, 2);
     ++ready;
     while (ready.load() < 2) std::this_thread::yield();
-    ctx.publish(entries + i, &shared, 2, 1, 1);
+    ctx.publish(entries + i, &shared, 2, 1);
   };
   std::thread a(worker, 0), b(worker, 1);
   a.join();
@@ -89,7 +83,7 @@ static void concurrentSnapshot() {
     for (int i = 1; i <= 2000; ++i) {
       entry = {}; // Reuse exactly the same storage for a different communicator.
       ctx.begin(&entry, i, i % 8, 8);
-      ctx.publish(&entry, &shared, 4, 2, 1);
+      ctx.publish(&entry, &shared, 4, 2);
       if (i == 1) {
         published = true;
         while (!observed.load()) std::this_thread::yield();
@@ -110,7 +104,7 @@ static void concurrentSnapshot() {
     assert(r.rank == int(r.commHash % 8) && r.state >= 1 && r.state <= 3);
     if (r.localId == last.localId) assert(r.commHash == last.commHash && r.state >= last.state);
     if (r.state == 2) {
-      assert(r.resourceId && r.localRanks == 4 && r.nNodes == 2 && r.fabricSlot == 1);
+      assert(r.resourceId && r.localRanks == 4 && r.nNodes == 2);
     }
     last = r;
   }

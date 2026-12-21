@@ -10,25 +10,15 @@ struct ncclConnector;
 // identifies a backing store only within this CUDA context. Imported
 // pointers without a local owner must never acquire a made-up local ID.
 struct ncclBufferBinding {
-  enum Type : uint8_t { Unknown, Range, Candidate, User, Native };
+  enum Type : uint8_t { Unknown, Range, User = 3, Native };
   ncclConnector* connector; // Planning scratch only, erased by resolveBindings.
   const ncclBufferBinding* sameWork; // Scratch chain, never persisted.
   uint64_t work, connectionId, pageId;
   size_t offset, bytes;
   int peer, kind;
   uint8_t channel, index, protocol;
-  bool send, alias;
+  bool send;
   Type type;
-
-  // Narrow an acknowledged page to the actual slot baked into kernel
-  // arguments. The device still needs a grant on every execution/replay.
-  bool select(unsigned slot, size_t size) {
-    if (type != Candidate || !size || bytes % size || slot >= bytes / size || offset > SIZE_MAX - bytes)
-      return false;
-    offset += slot * size;
-    bytes = size;
-    return true;
-  }
 };
 
 struct ncclBufferBindingBlock {
@@ -41,7 +31,7 @@ struct ncclBufferBindingBlock {
 struct ncclBufferBindings {
   uint64_t local, resource, seq;
   ncclBufferBindingBlock *first, *last;
-  unsigned ranges, candidates, user, unknown, native, tx, rx;
+  unsigned ranges, user, unknown, native, tx, rx;
   unsigned work, nvls, collnet, p2p; // Scheduled channel-work items, not allocations.
   bool retained; // Only promoted blocks belong to the graph descriptor pool.
 
@@ -54,7 +44,6 @@ struct ncclBufferBindings {
   void count(const ncclBufferBinding& b) {
     switch (b.type) {
     case ncclBufferBinding::Range: ++ranges; break;
-    case ncclBufferBinding::Candidate: ++candidates; break;
     case ncclBufferBinding::User: ++user; break;
     case ncclBufferBinding::Native: ++native; break;
     case ncclBufferBinding::Unknown: ++unknown; break;
@@ -65,8 +54,7 @@ struct ncclBufferBindings {
 // The plan walk emits edges in work order per channel. Separate works
 // can queue on one page, simultaneous edges in one work cannot. Only
 // applies to pooled NET FIFOs. Different lanes can be interleaved
-// (e.g. Tree children), so compare all lanes for this work. P2P CTA
-// placement has its own validation.
+// (e.g. Tree children), so compare all lanes for this work.
 struct ncclBufferFifoCheck {
   const ncclBufferBinding* previous[2][64];
 

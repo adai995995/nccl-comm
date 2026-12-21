@@ -1,40 +1,54 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "device_pool.h"
+#include "buffer_manager.h"
 #include "buffer_prepare.h"
-#include "net_recv_pool.h"
 #include <cassert>
-#include <set>
+
+// Opaque transport-owned nodes. This host test only publishes their addresses.
+struct p2pCuMemProxyInfo {};
+struct ncclNetFifoPage {};
+
+static void contextPages() {
+  // Distinct CUDA contexts may use the same device ordinal.
+  auto* a = ncclBufferManagerCreate(0, false);
+  auto* b = ncclBufferManagerCreate(0, true);
+  auto* x = ncclBufferPages(a);
+  auto* y = ncclBufferPages(b);
+  assert(x && y && x != y && !ncclBufferPages(nullptr));
+  assert(!x->p2pHeaders && !x->netPages && !y->p2pHeaders && !y->netPages);
+
+  // Disabling accounting must not disable the page directory.
+  char storage[256] = {};
+  assert(!ncclBufferRegister(a, storage, sizeof(storage), ncclBufferP2pHeader, 0, 1, 0, -1));
+  auto* tracked = ncclBufferRegister(b, storage, sizeof(storage), ncclBufferP2pHeader, 0, 1, 0, -1);
+  assert(tracked && ncclBufferSummary(b).residentBytes == sizeof(storage));
+  assert(!ncclBufferSummary(a).registered && !ncclBufferSummary(a).errors);
+  p2pCuMemProxyInfo header;
+  ncclNetFifoPage fifo; // A disconnected, deregistered physical page.
+  {
+    std::lock_guard<std::mutex> guard(x->mutex);
+    x->p2pHeaders = &header;
+    x->netPages = &fifo;
+  }
+  assert(!y->p2pHeaders && !y->netPages);
+  ncclBufferUnregister(tracked);
+  ncclBufferManagerDestroy(b);
+  assert(!b && !ncclBufferPages(b));
+
+  // A subsequent proxy in context A sees the original directory and entries.
+  auto* survivor = ncclBufferPages(a);
+  assert(survivor == x);
+  {
+    std::lock_guard<std::mutex> guard(survivor->mutex);
+    assert(survivor->p2pHeaders == &header && survivor->netPages == &fifo);
+    survivor->p2pHeaders = nullptr;
+    survivor->netPages = nullptr;
+  }
+  ncclBufferManagerDestroy(a);
+  assert(!a);
+}
 
 int main() {
-  struct Peer { unsigned devicePoolMask; };
-  Peer peers[] = {{1}, {2}, {4}};
-  assert(ncclDevicePoolUnion(peers, 3) == 7);
-  peers[1].devicePoolMask = 0;
-  assert(ncclDevicePoolUnion(peers, 3) == 0);
-
-  ncclDevicePoolViews views;
-  const int old = views.get(51, 2, 5, 7);
-  const int native = views.get(51, 1, 3, 0);
-  assert(native != old && views.get(51, 0, 2, 0) == native);
-  std::set<int> unique = {old, native};
-  for (int r = 0; r < 1024; ++r) {
-    if (r != 5) assert(unique.insert(views.get(51, 2, r, 7)).second);
-    assert(unique.insert(views.get(51, 3, r, 7)).second);
-    assert(unique.insert(views.get(51, 2, r, 4)).second);
-    assert(unique.insert(views.get(33, 2, r, 7)).second);
-  }
-  assert(views.get(51, 2, 5, 7) == old);
-
-  // Same endpoint / rank / channel. Two groups must see different control
-  // objects; an explicit child keeps its parent's identity, even on remap.
-  for (unsigned protocols : {0u, 7u}) {
-    int a = views.get(51, 2, 5, protocols, 1);
-    int b = views.get(51, 2, 5, protocols, 2);
-    assert(a != b && a != old && a != native);
-    assert(views.get(51, 2, 5, protocols, 1) == a);
-    if (!protocols) assert(views.get(51, 0, 1, protocols, 1) == a);
-  }
-
+  contextPages();
   ncclBufferPreparation prep(8192);
   ncclPreparedPage tx = {}, rx = {};
   ncclBufferReservation send(prep, {ncclPrepareNetSend, 4096, 1, 0, 0, 1});
@@ -45,22 +59,11 @@ int main() {
   rx.publish();
   auto snapshot = prep.snapshot();
   assert(snapshot.resident == 8192 && snapshot.byKind[ncclPrepareNetSend] == 4096);
-  ncclBufferReservation reuse(prep, {ncclPrepareNetSend, 4096, 1, 0, 1, 1});
-  assert(!reuse.grow && !reuse.uncovered);
+  // A live FIFO cannot provide capacity for an unrelated connection.
   ncclBufferReservation conflict(prep, {ncclPrepareNetSend, 4096, 1, 0, 0, 1});
-  assert(!conflict.grow && conflict.uncovered == 1);
-  ncclNetRecvQueue tq = {}, rq = {};
-  tq.epoch = tx.id;
-  rq.epoch = rx.id;
-  ncclNetRecvWaiter first = {}, later = {}, reverse = {};
-  tq.append(&first);
-  tq.append(&later);
-  rq.append(&reverse);
-  assert(tq.acquire(&first) && rq.acquire(&reverse));
-  assert(rq.complete(&reverse) && !tq.acquire(&later));
-  assert(tq.complete(&first) && tq.acquire(&later));
-  assert(tq.complete(&later));
+  assert(!conflict.grow && conflict.uncovered == 1 && !prep.snapshot().ordered);
   tx.retire();
+  assert(prep.snapshot().resident == 4096 && prep.snapshot().byKind[ncclPrepareNet] == 4096);
   rx.retire();
   assert(!prep.snapshot().resident);
 }

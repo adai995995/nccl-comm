@@ -9,7 +9,6 @@
 #include "core.h"
 #include "utils.h"
 #include "bootstrap.h"
-#include "fabric/device_fabric.h"
 #include "net.h"
 #include "proxy.h"
 #include "param.h"
@@ -721,13 +720,9 @@ static ncclResult_t ringAllInfo(struct ncclComm* comm, struct bootstrapState* st
     union ncclSocketAddress peerProxy;
     uint64_t peerUDS;
     struct rasRankInit rasRank;
-    ncclFabricSlotMasks slots;
   }* ringData = NULL;
-  uint8_t available = UINT8_MAX, allEmpty = UINT8_MAX, anyEmpty = 0;
 
   NCCLCHECK(ncclCalloc(&ringData, nRanks));
-  // Piggyback slot availability on the existing address exchange.
-  ringData[rank].slots = ncclDeviceFabricSlotMasks(comm);
   if (peerAddresss) memcpy(&(ringData[rank].peerAddress), peerAddresss + rank, sizeof(union ncclSocketAddress));
   if (peerProxy) memcpy(&(ringData[rank].peerProxy), peerProxy + rank, sizeof(union ncclSocketAddress));
   if (peerUDS) memcpy(&(ringData[rank].peerUDS), peerUDS + rank, sizeof(uint64_t));
@@ -738,16 +733,11 @@ static ncclResult_t ringAllInfo(struct ncclComm* comm, struct bootstrapState* st
 
   // unpack
   for (int irank = 0; irank < nRanks; ++irank) {
-    const auto& slots = ringData[irank].slots;
-    available &= slots.available;
-    allEmpty &= slots.empty;
-    anyEmpty |= slots.empty;
     if (peerAddresss) memcpy(peerAddresss + irank, &(ringData[irank].peerAddress), sizeof(union ncclSocketAddress));
     if (peerProxy) memcpy(peerProxy + irank, &(ringData[irank].peerProxy), sizeof(union ncclSocketAddress));
     if (peerUDS) memcpy(peerUDS + irank, &(ringData[irank].peerUDS), sizeof(uint64_t));
     if (rasRanks) memcpy(rasRanks + irank, &(ringData[irank].rasRank), sizeof(*rasRanks));
   }
-  comm->fabricSlotHint = ncclDeviceFabricChooseSlot(comm->commHash, available, allEmpty, anyEmpty);
 
 exit:
   free(ringData);
@@ -1100,45 +1090,6 @@ exit:
 fail:
   free(proxySocket);
   goto exit;
-}
-
-ncclResult_t bootstrapSetupStandaloneProxy(struct ncclComm* comm) {
-  ncclResult_t ret = ncclSuccess;
-  int rank = comm->rank;
-  int nranks = comm->nRanks;
-  struct proxyEndpoint {
-    union ncclSocketAddress addr;
-    uint64_t uds;
-  }* endpoints = nullptr;
-  union ncclSocketAddress* peerProxyAddresses = nullptr;
-  uint64_t* peerProxyAddressesUDS = nullptr;
-  struct ncclSocket* proxySocket = nullptr;
-
-  NCCLCHECKGOTO(ncclCalloc(&endpoints, nranks), ret, fail);
-  NCCLCHECKGOTO(ncclCalloc(&peerProxyAddresses, nranks), ret, fail);
-  NCCLCHECKGOTO(ncclCalloc(&peerProxyAddressesUDS, nranks), ret, fail);
-  NCCLCHECKGOTO(ncclCalloc(&proxySocket, 1), ret, fail);
-  NCCLCHECKGOTO(getUDS(&endpoints[rank].uds), ret, fail);
-  NCCLCHECKGOTO(createListenSocket(comm, comm->magic, proxySocket, &endpoints[rank].addr, ncclSocketTypeProxy), ret,
-                fail);
-  NCCLCHECKGOTO(bootstrapAllGather(comm->bootstrap, endpoints, sizeof(*endpoints)), ret, fail);
-  for (int r = 0; r < nranks; r++) {
-    peerProxyAddresses[r] = endpoints[r].addr;
-    peerProxyAddressesUDS[r] = endpoints[r].uds;
-  }
-  NCCLCHECKGOTO(ncclProxyInit(comm, proxySocket, peerProxyAddresses, peerProxyAddressesUDS), ret, fail);
-  free(endpoints);
-  return ncclSuccess;
-
-fail:
-  free(endpoints);
-  free(peerProxyAddresses);
-  free(peerProxyAddressesUDS);
-  if (proxySocket != nullptr) {
-    (void)ncclSocketClose(proxySocket);
-    free(proxySocket);
-  }
-  return ret;
 }
 
 struct socketAckInfo {

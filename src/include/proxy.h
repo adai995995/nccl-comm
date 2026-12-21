@@ -23,7 +23,7 @@
 #endif
 #include "os.h"
 #include "profiler_event.h"
-#include "fabric/net_recv_pool.h"
+#include "fabric/buffer_lease.h"
 
 #include <atomic>
 #include <mutex>
@@ -77,7 +77,6 @@ struct ncclProxyOp {
   uint64_t opCount;
   int root;
   int next;
-  uintptr_t elasticStreamId; // Equality hint for local proxy admission, never dereferenced.
   size_t chunkSize;
   size_t sliceSize;
   size_t loopSize;
@@ -178,9 +177,6 @@ struct ncclProxySubArgs {
 
 struct ncclProxyArgs {
   struct ncclProxySubArgs subs[NCCL_PROXY_MAX_SUBS];
-  ncclNetRecvWaiter fifoWaiter;
-  struct ncclNetFifoPage* fifoSelected;
-  void* fifoMr;
   ncclBufferLease bufferLease; // One dedicated NET transfer per ticket.
   proxyProgressFunc_t progress;
   int nsubs;
@@ -215,12 +211,10 @@ struct ncclProxyArgs {
   struct ncclProxyArgs* nextPeer;
   struct ncclProxyArgs** proxyAppendPtr;
   uint64_t commHash;
-  uintptr_t elasticStreamId;
 
   union ncclProxyOpSpecifics specifics;
 };
 #define NCCL_MAX_NETDEVS 128
-#define NCCL_NET_P2P_PAGE_CHANNELS 4
 
 // ProxyOps are used to communicate between main thread and service thread
 // Make sure we have enough to store two full rounds of operations on all channels.
@@ -228,15 +222,11 @@ struct ncclProxyArgs {
 // p2p work contains a send and recv proxy op hence the 2x before it.
 #define MAX_OPS_PER_PEER (2 * MAXCHANNELS * 2 * NCCL_MAX_DEV_WORK_P2P_PER_BATCH)
 
-#define NCCL_PROXY_ABORT_SLOTS 256
-
 struct ncclProxyOpsPool {
   struct ncclProxyOp ops[MAX_OPS_PER_PEER * NCCL_MAX_LOCAL_RANKS];
   volatile int nextOps;
   volatile int nextOpsEnd;
   volatile int freeOps[NCCL_MAX_LOCAL_RANKS];
-  uint64_t abortedCommHashes[NCCL_PROXY_ABORT_SLOTS];
-  uint32_t abortedCommCount;
   int syncObjectsInitialized;
   std::mutex mutex;
   std::condition_variable cond;
@@ -284,7 +274,6 @@ struct ncclSharedNetComms {
 };
 
 struct ncclProxyPool;
-enum ncclProxyProgressControl { proxyCtrlRun, proxyCtrlDrain, proxyCtrlStop };
 struct ncclProxyProgressState {
   // Used by main threads to send work to progress thread
   struct ncclProxyOpsPool* opsPool;
@@ -292,11 +281,9 @@ struct ncclProxyProgressState {
   char opsPoolShmSuffix[16];
 
   std::thread thread;
-  std::atomic<ncclProxyProgressControl> control{proxyCtrlRun};
-  struct ncclProxyConnection* drainConnection; // Published by the service with proxyCtrlDrain.
+  std::atomic<int> stop{0};
   struct ncclProxyPeer** localPeers;
   struct ncclSharedNetComms* netComms[NCCL_MAX_NETDEVS];
-  struct ncclNetPeerEntry* dynamicNetComms;
   struct ncclProxyArgs* active;
   struct ncclProxyArgs* pool;
   struct ncclProxyPool* pools;
@@ -315,7 +302,6 @@ struct ncclExpectedProxyResponse {
 
 struct ncclProxyAsyncOp {
   int type;
-  bool draining;
   struct ncclProxyConnection* connection;
   int reqSize, respSize;
   char *reqBuff, *respBuff;
@@ -352,8 +338,6 @@ struct ncclIpcHdr {
 
 struct ncclProxyState {
   struct ncclBufferPreparation* bufferPreparation; // Context outlives the proxy service.
-  struct ncclElasticWorker* elasticWorker; // Serialized IB/VMM preparation, owned by the service.
-  struct ncclNetFifoPage* fifoPages; // Service thread owns page references.
   int refCount;
   struct ncclComm* comm;
   int tpRank;
@@ -370,7 +354,6 @@ struct ncclProxyState {
   ncclNet_t* ncclNet;
   ncclCollNet_t* ncclCollNet;
   uint32_t* abortFlag;
-  uint32_t serviceAbortFlag;
   bool directMode;
   struct ncclMemManager* memManager;  // Shared memory manager for proxy allocations
   struct ncclBufferManager* bufferManager;  // Owned by the allocating CUDA context.
@@ -388,9 +371,6 @@ struct ncclProxyState {
   struct ncclProxyOps* proxyOps;
   void** sharedDevMems;
   int peerArraySize;  // Size of peerSocks/proxyOps/sharedDevMems arrays (tpNRanks)
-  bool dynamicPeers;
-  struct ncclProxyFabric* fabric;
-  struct p2pCuMemProxyInfo* p2pHeaderPages; // Owned by the proxy service.
   struct ncclIpcSocket peerIpcSock; // cuMEM API support (UDS)
   uint64_t* peerAddressesUDS; // cuMem API support (UDS)
 
@@ -424,12 +404,9 @@ struct proxyMemHandle {
 };
 
 struct ncclProxyConnection {
-  struct ncclElasticBinding* elastic; // Per-netComm permissions, local only.
-  ncclNetRecvQueue* fifoQueue; // Only for pooled, dedicated NET connections.
   struct ncclBufferRecord* p2pBuffer;
   int send, transport, shared;
   int tpLocalRank, sameProcess;
-  bool draining; // Service RPCs cannot race a pending drain or release.
   struct ncclSocket* sock;
   uint64_t peerId; // Initialized with peer->id, used for connection checks
   struct ncclTransportComm* tcomm;
@@ -441,7 +418,6 @@ struct ncclProxyConnection {
   proxyConnectState state;
   struct ncclCollNetSharedRes* collNet;
   int needsProxyProgress;
-  ncclResult_t releaseResult;
   struct ncclIntruQueue<struct proxyMemHandle, &proxyMemHandle::next> proxyMemHandleQueue;
 };
 
@@ -459,14 +435,8 @@ ncclResult_t ncclProxyStart(struct ncclComm* comm);
 ncclResult_t ncclProxyInit(struct ncclComm* comm, struct ncclSocket* sock, union ncclSocketAddress* peerAddresses,
                            uint64_t* peerAddressesUDS);
 ncclResult_t ncclProxyCreate(struct ncclComm* comm);
-ncclResult_t ncclProxyRegisterFabricPeers(struct ncclComm* comm);
-void** ncclProxySharedDevMem(struct ncclProxyState* state, int index, int channelId);
 ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, int proxyRank,
                               struct ncclProxyConnector* proxyConn);
-// Dedicated fabric endpoints only. The caller must have posted all work and
-// excluded further submissions. Drain preserves the connection for a failed vote.
-ncclResult_t ncclProxyDrainConnection(struct ncclComm* comm, struct ncclProxyConnector* connector);
-ncclResult_t ncclProxyReleaseConnection(struct ncclComm* comm, struct ncclProxyConnector* connector);
 
 // NB: ncclProxyMsgTypeStr[] in proxy.cc needs to match
 enum ncclProxyMsgType {
@@ -481,9 +451,7 @@ enum ncclProxyMsgType {
   ncclProxyMsgGetFd = 9, // cuMem API support (UDS)
   ncclProxyMsgQueryFd = 10,
   ncclProxyMsgRegister = 11,
-  ncclProxyMsgDeregister = 12,
-  ncclProxyMsgDrain = 13,
-  ncclProxyMsgRelease = 14
+  ncclProxyMsgDeregister = 12
 };
 
 // This function is called by a client of the proxy that needs to invoke any of the non-progress proxyOp types

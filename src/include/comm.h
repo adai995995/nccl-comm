@@ -61,14 +61,7 @@ struct ncclSendMem {
   union {
     struct {
       uint64_t head;
-#ifdef NCCL_P2P_CREDITS
-      uint64_t simpleGrant; // Published SIMPLE writable end. A zeroed send header grants no steps.
-      uint64_t simpleBegin;  // Absolute, aligned start on this connector.
-      uint64_t simpleTicket; // Receiver page generation and slice. Valid after acquiring simpleGrant.
-      char pad1[CACHE_LINE_SIZE - 4 * sizeof(uint64_t)];
-#else
       char pad1[CACHE_LINE_SIZE - sizeof(uint64_t)];
-#endif
       void* ptrExchange;
       uint64_t redOpArgExchange[2];
       char pad2[CACHE_LINE_SIZE - sizeof(void*) - 2 * sizeof(uint64_t)];
@@ -143,8 +136,7 @@ struct ncclUncapturedStreamPool {
 ncclResult_t ncclUncapturedStreamPoolAcquire(struct ncclUncapturedStreamPool* pool, cudaStream_t* stream);
 ncclResult_t ncclUncapturedStreamPoolDestroy(struct ncclUncapturedStreamPool* pool);
 
-// The execution group is independent of the lifetime of the Fabric service.
-// By default only explicit resource-sharing children inherit this group.
+// Only explicit resource-sharing children inherit their parent execution group.
 struct ncclCommExec {
   int refCount = 1;
   uint64_t localId = 0; // Local connector namespace, never sent over the wire.
@@ -158,25 +150,12 @@ ncclResult_t ncclCommExecCreate(struct ncclCommExec** out, uint64_t localId);
 void ncclCommExecRelease(struct ncclCommExec*& exec);
 
 struct ncclSharedResources {
-  // Optional compatibility owner for the previous ordered Fabric implementation.
-  ncclCommExec* orderedExec = nullptr;
   std::mutex proxyPublishMutex; // Only the producer batch and its sequence numbers.
 
   int refCount;
   struct ncclComm* owner; /* comm which creates this shared res. */
-  bool dynamicPeers;
-  struct ncclFabricPeerPages* peerPages;
-  struct ncclFabricLedger* fabricLedger;
   std::mutex p2pHeaderMutex;
-  std::mutex setupPublishMutex; // Cold-path publication only.
   struct ncclP2pHeaderImport* p2pHeaderImports;
-  // The Fabric slot owns one reference per prepared mapping. Protected by
-  // p2pHeaderMutex, never held during allocation or peer exchange.
-  struct ncclP2pSimplePage* p2pPoolPages = nullptr;
-  bool p2pPoolPreparing = false;
-#ifdef NCCL_P2P_CREDITS
-  struct ncclP2pAliasPool* p2pAliasPool = nullptr;
-#endif
   struct ncclChannelPeer* peers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeers[MAXCHANNELS];
   struct ncclDevChannelPeer* devPeersSlab;
@@ -200,19 +179,6 @@ struct ncclSharedResources {
 };
 
 struct ncclChannel {
-#ifdef NCCL_P2P_CREDITS
-  char* ringRecvSlice;
-  char* ringSendSlice;
-  // Zero capacity keeps the fixed alias path. Otherwise Slice is the
-  // mapped page base. Only the receiver owns the device lease bitmap.
-  unsigned long long* ringLeases;
-  uint64_t ringRecvPage, ringSendPage;
-  uint8_t ringRecvSlots, ringSendSlots;
-#ifdef NCCL_BUFFER_PLAN_TRACE
-  size_t ringOffset;
-  int ringSource;
-#endif
-#endif
   struct ncclChannelPeer** peers;
   struct ncclDevChannelPeer** devPeers;
   /* devPeer pointer array used for host side access */
@@ -539,7 +505,6 @@ struct ncclCudaStreamList {
 };
 
 struct ncclKernelPlanner {
-  struct ncclElasticPlan* elasticGroup; // Non-owning, valid only inside ncclLaunchPrepare.
   //////////////////////////////////////////////////////////////////////////////
   // State for accumulating tasks between ncclGroupStart/End()
   //////////////////////////////////////////////////////////////////////////////
@@ -652,9 +617,7 @@ struct ncclComm {
   int* atlasWorldRanks;
   struct ncclSharedResources* sharedRes;
   struct ncclCommExec* exec;
-  bool independentFabric() const { return sharedRes->dynamicPeers && !sharedRes->orderedExec; }
   /* map to top parent ranks. */
-  int* peerIds; // Local to this CUDA context. Never used as a wire rank or NET tag.
   int* topParentRanks;
   int* topParentLocalRanks;
   struct ncclChannel channels[MAXCHANNELS];
@@ -687,12 +650,6 @@ struct ncclComm {
   // A connected ring/tree can still need a SIMPLE data area on its first use.
   bool p2pSimpleDefer;
   bool p2pSetupDefer;
-#ifdef NCCL_P2P_CREDITS
-  bool p2pRingPrivate; // A Ring user without bounded grants needs the ordinary FIFO.
-  bool p2pHasAlias;
-  bool p2pDynamic;
-  unsigned p2pLayoutCursor; // Placement hint only. Never grants permission to write.
-#endif
   unsigned p2pNeedSimple;
   unsigned p2pDeferredAlgos;
   bool runtimeConn; // if dynamic connection is supported
@@ -896,18 +853,7 @@ struct ncclComm {
 
   // Flag indicating if this communicator shares resources with parent or children
   bool shareResources;
-  uint8_t fabricSlotHint; // one-based bootstrap preference, not a reservation
-  int reservedSlot; // one-based pending publication
-  bool fabricTicketHeld;
-  bool fabricBound;
-  uint8_t devicePoolMask; // Protocol capability negotiated by all ranks, zero for native views.
-  bool fabricReclaim; // Negotiated at init. All ranks participate in opt-in collective finalize.
-  uint64_t fabricLastSubmit;
-  bool rebuildRequested;
   bool topoSystemMemoHit;
-  struct ncclDeviceFabric* reservedFabric;
-  struct ncclDeviceFabric* boundFabric;
-  void* fabricLease;
   uint32_t splitCompileFlags;
   uint64_t topoNodeDigest[2];
 
@@ -1117,7 +1063,13 @@ ncclResult_t ncclParseCommConfig(ncclComm_t comm, ncclConfig_t* config);
 // Process-wide NCCL_CTA_POLICY env override, or NCCL_CONFIG_UNDEF_INT when unset/invalid.
 int ncclGetEnvCtaPolicy();
 int64_t ncclParamDevicePool();
-ncclResult_t ncclDevicePoolProtocols(uint8_t* mask);
-bool ncclDevicePoolOrdered(struct ncclComm* comm, int channel, int peer, bool send);
+
+// Connector identities are private to the communicator (or explicit split family).
+inline void ncclRecordConnectorUse(ncclComm* comm, int channel, int peer, bool send, int index) {
+  auto* p = comm->channels[channel].peers[peer];
+  auto* conn = (send ? p->send : p->recv) + index;
+  comm->context->resourceRegistry.use(comm->registryEntry.row.localId, conn,
+                                     {peer, channel, send, index, comm->topParentRanks[peer]});
+}
 
 #endif

@@ -147,20 +147,6 @@ static ncclResult_t regCleanup(struct ncclComm* comm, struct ncclReg* reg) {
   return ncclSuccess;
 }
 
-ncclResult_t ncclRegInvalidateTransport(struct ncclComm* comm) {
-  if (comm == NULL) return ncclSuccess;
-  struct ncclRegCache* cache = &comm->regCache;
-  for (int i = 0; i < cache->population; i++) {
-    struct ncclReg* reg = cache->slots[i];
-    if (reg != NULL && reg->state != 0) {
-      INFO(NCCL_REG, "Invalidate transport bindings for comm %p buffer %p pages %lx", comm, (void*)reg->begAddr,
-           (reg->endAddr - reg->begAddr) / cache->pageSize);
-      NCCLCHECK(regCleanup(comm, reg));
-    }
-  }
-  return ncclSuccess;
-}
-
 ncclResult_t ncclRegCleanup(struct ncclComm* comm) {
   struct ncclRegCache* cache = &comm->regCache;
   for (int i = 0; i < cache->population; i++) {

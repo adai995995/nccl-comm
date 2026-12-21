@@ -27,11 +27,8 @@ static std::set<uint64_t> users(ncclComm_t comm) {
 }
 
 // Two contexts in one process. Both domains have identical membership.
-// The test expects Fabric disabled or a single compatible Fabric slot.
+// Both pairs should report independent resources, even with identical peers.
 int main() {
-  const char* env = std::getenv("NCCL_FABRIC_SHARE");
-  REQUIRE(env && (env[0] == '0' || env[0] == '1') && !env[1]);
-  const bool share = env[0] == '1';
   constexpr int n = 2;
   ncclComm_t a[n], b[n];
   ncclCommSnapshot first[n];
@@ -39,7 +36,6 @@ int main() {
   for (int i = 0; i < n; ++i) {
     REQUIRE(ncclTestCommSnapshot(a[i], &first[i], 1) == 1);
     REQUIRE(first[i].rank == i && first[i].state == ncclCommSnapshot::Ready && first[i].resourceId);
-    REQUIRE(first[i].fabricSlot == int(share));
   }
   REQUIRE(ncclCommInitAll(b, n, nullptr) == ncclSuccess);
   float* buffers[n];
@@ -77,7 +73,7 @@ int main() {
     REQUIRE(cudaSetDevice(i) == cudaSuccess);
     REQUIRE(cudaFree(buffers[i]) == cudaSuccess);
     REQUIRE(newer.rank == i && newer.localId != older.localId && newer.resourceId);
-    REQUIRE(newer.fabricSlot == int(share) && (newer.resourceId == older.resourceId) == share);
+    REQUIRE(newer.resourceId != older.resourceId);
   }
   for (auto comm : b) REQUIRE(ncclCommDestroy(comm) == ncclSuccess);
   for (int i = 0; i < n; ++i) {
@@ -86,5 +82,5 @@ int main() {
     REQUIRE(left.localId == first[i].localId && left.resourceId == first[i].resourceId);
   }
   for (auto comm : a) REQUIRE(ncclCommDestroy(comm) == ncclSuccess);
-  printf("PASS context isolation, finalize and reverse destroy (Fabric=%d)\n", int(share));
+  puts("PASS context isolation, independent resources, finalize and reverse destroy");
 }

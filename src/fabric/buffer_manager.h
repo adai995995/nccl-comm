@@ -3,6 +3,7 @@
 #define NCCL_FABRIC_BUFFER_MANAGER_H_
 
 #include <stddef.h>
+#include <mutex>
 #include "buffer_lease.h"
 
 // The transport owns the physical allocation, permissions and registration.
@@ -35,7 +36,16 @@ struct ncclBufferInfo {
   bool active;
 };
 
-ncclBufferManager* ncclBufferManagerCreate(int device);
+// Page ownership follows the CUDA context. Never share connector progress,
+// proxy requests or transport registration handles through this directory.
+struct ncclContextPages {
+  std::mutex mutex;
+  struct p2pCuMemProxyInfo* p2pHeaders = nullptr;
+  struct ncclNetFifoPage* netPages = nullptr;
+};
+ncclContextPages* ncclBufferPages(ncclBufferManager* manager);
+void ncclNetPoolDestroy(ncclBufferManager* manager);
+ncclBufferManager* ncclBufferManagerCreate(int device, bool track = true);
 void ncclBufferManagerDestroy(ncclBufferManager*& manager);
 
 // Preparation and teardown are serialized with respect to users of this

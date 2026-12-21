@@ -22,7 +22,7 @@ static void sharedPage() {
   assert(registry.use(first, &x, recv));
   assert(!registry.use(first, &x, recv));
   assert(registry.snapshot(comms, nullptr, 0) == 0); // Eager setup before publication.
-  comms.publish(&a, &shared, 2, 2, 1);
+  comms.publish(&a, &shared, 2, 2);
   assert(registry.snapshot(comms, rows, 4) == 1);
   const auto old = rows[0].connectionId;
   assert(old && !rows[0].pageId && rows[0].kind == Registry::Unknown);
@@ -33,7 +33,7 @@ static void sharedPage() {
   registry.bind(&y, 1, 2, 0, 128);
   assert(registry.use(second, &x, recv));
   assert(registry.use(second, &y, {2, 3, false, 0, 8}));
-  comms.publish(&b, &shared, 2, 2, 1);
+  comms.publish(&b, &shared, 2, 2);
   rows[0].pageId = 999;
   assert(registry.snapshot(comms, rows, 3) == 4 && rows[0].pageId == 999);
   assert(registry.snapshot(comms, rows, 4) == 4);
@@ -54,7 +54,7 @@ static void sharedPage() {
   assert(registry.snapshot(comms, rows, 4) == 3);
   for (int i = 0; i < 3; ++i) assert(!rows[i].connectionId || rows[i].localId == second);
 
-  comms.unbind(&b);
+  comms.remove(&b);
   assert(registry.snapshot(comms, rows, 4) == 1 && rows[0].requested == 128);
   assert(registry.take(second).size() == 2);
   registry.disconnect(&x);
@@ -62,45 +62,60 @@ static void sharedPage() {
   assert(!registry.empty()); // No users, but the pool still owns the page.
   registry.release(1);
   assert(registry.empty());
-  assert(registry.use(second, &x, recv)); // Same connector address, new incarnation.
-  comms.publish(&b, &replacement, 2, 2, 0);
-  assert(registry.snapshot(comms, rows, 4) == 1 && rows[0].localId == second);
+  comms.begin(&b, 43, 0, 4);
+  const auto third = b.row.localId;
+  assert(third != second);
+  assert(registry.use(third, &x, recv)); // Same connector address, new incarnation.
+  comms.publish(&b, &replacement, 2, 2);
+  assert(registry.snapshot(comms, rows, 4) == 1 && rows[0].localId == third);
   assert(rows[0].connectionId != old && rows[0].resourceId != shared && !rows[0].pageId);
-  registry.take(second);
+  registry.take(third);
   registry.disconnect(&x);
   comms.remove(&b);
   assert(registry.empty());
 }
 
-static void scopedCandidate() {
+// Ordinary communicators share physical capacity, not connector identities.
+static void independentSlices() {
   ncclCommRegistry comms;
   Registry registry;
   ncclCommRegistryEntry a{}, b{};
-  ncclConnector x;
+  ncclConnector x, y;
   ncclResourceRow rows[3]{};
-  uint64_t shared = 0;
+  uint64_t left = 0, right = 0;
   comms.begin(&a, 1, 0, 2);
   comms.begin(&b, 2, 0, 2);
-  registry.addPage(1, Registry::Alias, 256);
-  registry.bind(&x, 1, 2, 0, 256, a.row.localId, true); // ACK precedes first use.
-  comms.publish(&a, &shared, 2, 1, 1);
-  comms.publish(&b, &shared, 2, 1, 1);
-  assert(registry.snapshot(comms, rows, 3) == 1);
+  comms.publish(&a, &left, 2, 1);
+  comms.publish(&b, &right, 2, 1);
+  assert(left && right && left != right);
+  registry.addPage(1, Registry::NetPool, 256);
   registry.use(a.row.localId, &x, recv);
-  registry.use(b.row.localId, &x, recv);
+  registry.use(b.row.localId, &y, recv);
+  registry.bind(&x, 1, 2, 0, 128);
+  registry.bind(&y, 1, 2, 128, 128);
   assert(registry.snapshot(comms, rows, 3) == 3);
+  uint64_t first = 0, second = 0;
   for (const auto& row : rows) {
-    if (row.localId == a.row.localId) assert(row.candidate && row.pageId == 1 && row.bytes == 256);
-    if (row.localId == b.row.localId) assert(!row.candidate && !row.pageId);
+    assert(row.pageId == 1);
+    if (!row.connectionId) {
+      assert(row.requested == 256);
+    } else if (row.localId == a.row.localId) {
+      assert(row.resourceId == left && row.offset == 0 && row.bytes == 128);
+      first = row.connectionId;
+    } else {
+      assert(row.localId == b.row.localId && row.resourceId == right && row.offset == 128 && row.bytes == 128);
+      second = row.connectionId;
+    }
   }
+  assert(first && second && first != second);
   registry.take(a.row.localId);
-  comms.remove(&a);
-  registry.bind(&x, 1, 2, 128, 128, b.row.localId);
-  assert(registry.snapshot(comms, rows, 3) == 2);
-  const auto& fixed = rows[rows[0].connectionId ? 0 : 1];
-  assert(!fixed.candidate && fixed.offset == 128 && fixed.bytes == 128);
-  registry.take(b.row.localId);
   registry.disconnect(&x);
+  comms.remove(&a);
+  assert(registry.snapshot(comms, rows, 3) == 2);
+  const auto& survivor = rows[rows[0].connectionId ? 0 : 1];
+  assert(survivor.connectionId == second && survivor.pageId == 1 && survivor.offset == 128);
+  registry.take(b.row.localId);
+  registry.disconnect(&y);
   comms.remove(&b);
   registry.release(1);
   assert(registry.empty());
@@ -114,7 +129,7 @@ static void netBanks() {
   ncclResourceRow rows[5]{};
   uint64_t independent = 0;
   comms.begin(&a, 3, 0, 2);
-  comms.publish(&a, &independent, 1, 2, 0);
+  comms.publish(&a, &independent, 1, 2);
   registry.use(a.row.localId, &x, {1, 3, true, 1, 7});
   registry.use(a.row.localId, &y, recv);
   const auto tx = registry.addNetBank(true, 160, 256);
@@ -161,7 +176,7 @@ static void concurrentSnapshots() {
       registry.addPage(i, Registry::P2p, 128);
       registry.use(entry.row.localId, &x, recv);
       registry.bind(&x, i, 2, 0, 128);
-      comms.publish(&entry, &shared, 2, 1, 1);
+      comms.publish(&entry, &shared, 2, 1);
       if (i == 1) {
         published = true;
         while (!observed) std::this_thread::yield();
@@ -191,7 +206,7 @@ static void concurrentSnapshots() {
 
 int main() {
   sharedPage();
-  scopedCandidate();
+  independentSlices();
   netBanks();
   concurrentSnapshots();
 }

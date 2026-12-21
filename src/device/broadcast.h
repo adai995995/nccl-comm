@@ -34,11 +34,8 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
     // Coverity reports that the callee treats &ring->next as an array.  However, due to the use of
     // FanSymmetric<1>, only the first element is ever accessed, so it's fine.
     // coverity[callee_ptr_arith:FALSE]
-    Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(
-      tid, workNthreads, &ring->prev, &ring->next, inputBuf, outputBuf, work->redOpArg, 0, 0, 0, work
-      NCCL_RING_CREDIT_ARG(0, 0, primsModeDefault,
-        {channelCount && rank != root, channelCount && nextRank != root,
-         uint64_t(channelCount), uint64_t(chunkCount), 1}));
+    Primitives<T, RedOp, FanSymmetric<1>, 1, Proto, 0> prims(tid, workNthreads, &ring->prev, &ring->next, inputBuf,
+                                                             outputBuf, work->redOpArg, 0, 0, 0, work);
 
     for (size_t elemOffset = 0; elemOffset < channelCount; elemOffset += chunkCount) {
       offset = gridOffset + elemOffset;
@@ -67,11 +64,10 @@ __device__ __forceinline__ void runRing(int tid, int nthreads, struct ncclDevWor
 }
 } // namespace
 
-template <typename T, typename RedOp NCCL_RING_CREDIT_ARG(bool RingCredits)>
-struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE NCCL_RING_CREDIT_ARG(RingCredits)> {
+template <typename T, typename RedOp>
+struct RunWorkColl<ncclFuncBroadcast, T, RedOp, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE> {
   __device__ __forceinline__ void run(int tid, int nthreads, struct ncclDevWorkColl* work) {
-    using Proto = RingSimple<BROADCAST_CHUNKSTEPS / BROADCAST_SLICESTEPS, BROADCAST_SLICESTEPS
-                            NCCL_RING_CREDIT_ARG(RingCredits)>;
+    using Proto = ProtoSimple<BROADCAST_CHUNKSTEPS / BROADCAST_SLICESTEPS, BROADCAST_SLICESTEPS>;
     runRing<T, RedOp, Proto>(tid, nthreads, work);
   }
 };

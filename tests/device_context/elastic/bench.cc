@@ -140,9 +140,10 @@ struct Group {
     auto late = alignRanks();
     auto t = Clock::now();
     CHECK(ncclCommInitRank(&comm, 2*width, uid, member));
+    const double apiUs = elapsed(t);
     CHECK(cudaDeviceSynchronize());
-    auto us = elapsed(t);
-    row("all",0,"init",id+1,"init",0,id,us,0,memory(),late);
+    const double readyUs = elapsed(t);
+    row("all",0,"init",id+1,"init",0,id,readyUs,apiUs,memory(),late);
   }
   void launch(size_t bytes) {
     if (exec) CHECK(cudaGraphLaunch(exec,stream));

@@ -123,7 +123,6 @@ ncclResult_t ncclGroupCompilerTrySynthesizePeerInfo(struct ncclComm* comm, bool*
     pi.pidHash = pi.rawPidHash + comm->commHash;
     pi.topoCacheMode = 2;
     pi.topoCacheWarm = true;
-    pi.fabricCandidateId = 0;
     pi.comm = (r == comm->rank) ? comm : nullptr;
     comm->peerInfo[r] = pi;
   }

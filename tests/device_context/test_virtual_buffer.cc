@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "virtual_buffer.h"
 #include "buffer_plan.h"
-#include "p2p_pool.h"
 #include <cassert>
 #include <type_traits>
 
@@ -55,9 +54,8 @@ int main() {
   assert(!recv.tryBind(&owner, SIZE_MAX - 15, 16));
   assert(!recv.view && owner.refs == 1);
 
-  // Two views of the same sparse channel layout use different local bases.
-  const uint64_t mask = (uint64_t(1) << 63) | 0x25;
-  const size_t offset = 16 * ncclP2pPoolPlan::ordinal(mask, 63);
+  // The exporter and its importer resolve the last slice at different bases.
+  const size_t offset = sizeof(home) - 16;
   assert(recv.tryBind(&owner, offset, 16));
   assert(send.tryBind(&importer, offset, 16));
   assert(other.tryBind(&owner, 0, 16));
@@ -73,7 +71,7 @@ int main() {
   assert(recv.resolve() == home + 48 && recv.bytes == 16);
   assert(owner.refs == 3 && importer.refs == 2);
 
-  // Fabric teardown can drop pool references before the connectors.
+  // Setup drops its page reference before the connectors.
   --owner.refs;
   --importer.refs;
   release(other);

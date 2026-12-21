@@ -69,7 +69,6 @@ ncclResult_t ncclFabricAtlasBuildFromRoot(struct ncclComm* comm, const struct nc
     ncclAtlasEndpoint& ep = atlas->endpoints[r];
     ep.basePeerInfo = pi;
     ep.basePeerInfo.comm = nullptr;
-    ep.basePeerInfo.fabricCandidateId = 0;
     ep.physNodeId = nodeId;
     ep.nodeLocalSlot = slot;
     ep.nodeTopoDigest[0] = ag3[r].topoNodeDigest[0];

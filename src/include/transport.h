@@ -35,22 +35,12 @@ extern struct ncclTransport* ncclTransports[];
 // Forward declarations
 struct ncclRing;
 struct ncclConnector;
-bool ncclP2pCanRelease(struct ncclConnector* connector);
-bool ncclNetCanRelease(struct ncclConnector* connector, bool send);
 struct ncclComm;
 
-int64_t ncclParamElasticPool();
 int64_t ncclParamMultiSegmentRegister();
 extern int64_t ncclParamNvlsEnable();
 int ncclPatEnable(struct ncclComm* comm);
 
-// This describes a particular service instance, not a rank in the new communicator.
-struct ncclFabricEndpoint {
-  union ncclSocketAddress addr;
-  uint64_t udsHash;
-  uint64_t magic;
-  int udsRank;
-};
 
 // ncclPeerInfo is exchanged before NCCL version validation.
 // Preserve its wire ABI by appending new fields.
@@ -90,17 +80,7 @@ struct ncclPeerInfo {
   bool topoCacheWarm; // True once this process retains any node/fragment snapshot.
   uint64_t rawHostHash;
   uint64_t rawPidHash;
-  uint64_t fabricCandidateId; // one-based slot, zero when sharing is unavailable
-  struct ncclFabricEndpoint fabricEndpoint;
-  int fabricCuMemHost; // -1 for a fresh slot
-  bool fabricReclaim;
-  bool fabricLegacyOrder;
   bool p2pSimpleDefer;
-  bool p2pSimplePool;
-  bool p2pSimpleGrant;
-  bool p2pSimpleAlias;
-  bool p2pSimpleDynamic;
-  uint8_t devicePoolMask;
 };
 
 #define CONNECT_SIZE 256
@@ -187,7 +167,7 @@ struct ncclTransport {
 };
 
 ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int nrecv, int* peerRecv, int nsend,
-                                     int* peerSend, int connIndex, bool ring = false);
+                                     int* peerSend, int connIndex);
 ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* graph, int connIndex);
 ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP2p, bool* directMode,
                                        bool* isAllCudaP2p);
@@ -199,10 +179,7 @@ struct ncclP2pSimpleImport {
   struct ncclP2pSimplePage* page;
   size_t nextOffset;
 };
-ncclResult_t ncclP2pPoolPrepare(ncclComm* comm);
-void ncclP2pPoolDestroy(ncclComm* comm);
 bool ncclP2pCheckFixedBuffer(const ncclConnector*, size_t bytes, bool* fixed);
-const void* ncclP2pSimpleOwner(const ncclConnector* connector);
 ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
 ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
                                   int peer, ncclP2pSimpleImport* imported, cudaStream_t stream);

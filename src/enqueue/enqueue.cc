@@ -6,7 +6,6 @@
  *************************************************************************/
 
 #include "enqueue.h"
-#include "fabric/ownership.h"
 #include "fabric/p2p_protocol.h"
 #include "fabric/buffer_plan.h"
 #include "argcheck.h"
@@ -312,13 +311,6 @@ ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan
   NCCLCHECK(ncclProxySaveOp(comm, op, &needed, plan));
   if (needed) {
     struct ncclProxyOp* q = ncclMemoryPoolAlloc<struct ncclProxyOp>(&comm->memPool_ncclProxyOp, &comm->memPermanent);
-    // ncclLaunchPrepare uses this single stream after its fan-in.
-    // The capture stream ID on replay is only a capacity hint.
-    op->elasticStreamId = 0;
-    if (comm->devicePoolMask && comm->planner.streams) {
-      cudaStream_t stream = comm->planner.streams->stream;
-      op->elasticStreamId = reinterpret_cast<uintptr_t>(stream ? stream : cudaStreamLegacy);
-    }
     *q = *op; // C++ struct assignment
     ncclIntruQueueEnqueue(&comm->planner.wipPlan.channels[op->channelId].proxyOpQueue, q);
   }
@@ -429,21 +421,6 @@ static ncclResult_t finishPlan(struct ncclComm* comm, struct ncclKernelPlan* pla
     (struct ncclDevKernelArgs*)ncclMemoryStackAlloc(&comm->memScoped, plan->kernelArgsSize, /*align=*/16);
   plan->kernelArgs->comm = plan->buffers.table;
   plan->kernelArgs->channelMask = plan->channelMask;
-#ifdef NCCL_P2P_CREDITS
-  if (comm->p2pDynamic) {
-    // The proxy walk knows the actual recv[0] edges. Include any active
-    // channels it could not classify, so a bypass cannot alias a live CTA.
-    for (uint64_t rest = plan->channelMask & ~plan->buffers.dynamicRecv; rest; rest &= rest - 1) {
-      int c = __builtin_ctzll(rest);
-      if (comm->channels[c].ringRecvSlots) plan->buffers.dynamicRecv |= 1ULL << c;
-    }
-    if (plan->buffers.dynamicRecv &&
-        !plan->buffers.placeRing(comm->channels, comm->p2pLayoutCursor++, plan->kernelArgs->ringSlots)) {
-      WARN("Invalid or oversubscribed P2P page for active Ring channels");
-      return ncclInternalError;
-    }
-  }
-#endif
 #ifdef NCCL_BUFFER_PLAN_TRACE
   plan->kernelArgs->bufferPlanId = plan->bufferPlanId;
 #endif
@@ -827,9 +804,6 @@ ncclResult_t ncclPrepareTasks(struct ncclComm* comm, bool* algoNeedConnect, bool
 
   // Process broadcast tasks for runtimeConn
   if (comm->runtimeConn && planner->nTasksBcast > 0) {
-#ifdef NCCL_P2P_CREDITS
-    ncclP2pRequirePrivateRing(comm, algoNeedConnect);
-#endif
     for (int peer = planner->bcast_info.minBcastPeer; peer <= planner->bcast_info.maxBcastPeer; peer++) {
       struct ncclTaskBcast* bcastTask = ncclIntruQueueHead(&planner->peers[peer].bcastQueue);
       while (bcastTask != nullptr) {
@@ -3018,7 +2992,7 @@ static ncclResult_t p2pTaskAppend(struct ncclComm* comm, struct ncclInfo* info, 
       uint8_t base = ncclP2pChannelBaseForRound(comm, round);
       for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
         int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, c);
-        ncclFabricUse(comm, channelId, peer, isSendNotRecv, 1);
+        ncclRecordConnectorUse(comm, channelId, peer, isSendNotRecv, 1);
         if (isSendNotRecv) {
           if (comm->channels[channelId].peers[peer]->send[1].hasSeen == 0) {
             // P2P uses only 1 connector

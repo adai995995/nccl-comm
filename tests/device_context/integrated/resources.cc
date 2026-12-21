@@ -5,15 +5,9 @@
 #include <dlfcn.h>
 #include <map>
 
-struct ncclResourceRow {
-  uint64_t localId, resourceId, connectionId, pageId;
-  size_t requested, mapped, offset, bytes;
-  int kind, channel, peer, send, index, protocol, candidate;
-};
-struct ncclCommSnapshot {
-  uint64_t localId, commHash, resourceId;
-  int rank, nRanks, localRanks, nNodes, fabricSlot, state;
-};
+// Share the exact snapshot layout with the diagnostic library build.
+#include "../../../src/fabric/comm_registry.h"
+#include "../../../src/fabric/resource_registry.h"
 
 template<class T> using ReadFn = size_t (*)(ncclComm_t, T*, size_t);
 
@@ -53,9 +47,11 @@ struct ResourceProbe {
     auto rows=readSnapshot(groups[g].comm,comms);
     if (rows.size()!=saved.size()+1) fail("incorrect comm count",__LINE__);
     for (const auto& r:rows) if (!saved.count(r.localId)) {
-      if (!r.localId || !r.resourceId || r.state!=2 || r.rank!=groups[g].member ||
+      if (!r.localId || !r.resourceId || r.state!=ncclCommSnapshot::Ready || r.rank!=groups[g].member ||
           r.nRanks!=groups[g].size || r.localRanks!=width || r.nNodes!=2)
         fail("invalid initial binding",__LINE__);
+      for (const auto& old:saved)
+        if (old.second.resourceId==r.resourceId) fail("independent comms share control state",__LINE__);
       groupOf.emplace(r.localId,g);
       saved.emplace(r.localId,r);
     }
@@ -74,10 +70,10 @@ struct ResourceProbe {
     const char* sep="";
     for (const auto& d:domains) {
       auto it=saved.find(d.localId);
-      if (it==saved.end() || d.state!=2 || it->second.resourceId!=d.resourceId ||
-          it->second.fabricSlot!=d.fabricSlot || !groups[groupOf.at(d.localId)].comm)
+      if (it==saved.end() || d.state!=ncclCommSnapshot::Ready || it->second.resourceId!=d.resourceId ||
+          !groups[groupOf.at(d.localId)].comm)
         fail("unknown, stale or changed comm",__LINE__);
-      printf("%s[%d,%" PRIu64 ",%" PRIu64 ",%d]",sep,groupOf.at(d.localId),d.localId,d.resourceId,d.fabricSlot);
+      printf("%s[%d,%" PRIu64 ",%" PRIu64 "]",sep,groupOf.at(d.localId),d.localId,d.resourceId);
       sep=",";
     }
     printf("],\"rows\":[");

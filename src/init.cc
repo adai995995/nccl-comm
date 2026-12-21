@@ -27,8 +27,6 @@
 #include "graph/topo_cache.h"
 #include "graph/slot_route_memo.h"
 #include "fabric/channel_slab.h"
-#include "fabric/device_fabric.h"
-#include "fabric/ownership.h"
 #include "fabric/buffer_plan.h"
 #include "fabric/buffer_manager.h"
 #include <cinttypes>
@@ -75,12 +73,6 @@ NCCL_PARAM(CommBlocking, "COMM_BLOCKING", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(DevicePool, "DEVICE_POOL", 0);
 NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
 NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
-NCCL_PARAM(P2pSimplePool, "P2P_SIMPLE_POOL", 0);
-#ifdef NCCL_P2P_CREDITS
-NCCL_PARAM(P2pSimpleGrant, "P2P_SIMPLE_GRANT", 0);
-NCCL_PARAM(P2pSimpleAlias, "P2P_SIMPLE_ALIAS", 0);
-NCCL_PARAM(P2pSimpleDynamic, "P2P_SIMPLE_DYNAMIC", 0);
-#endif
 NCCL_PARAM(WinEnable, "WIN_ENABLE", 1);
 NCCL_PARAM(CollnetEnable, "COLLNET_ENABLE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(NvlsChannels, "NVLS_NCHANNELS", NCCL_CONFIG_UNDEF_INT);
@@ -313,7 +305,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   int abort = 0;
   /* commFree() should not involve any sync among ranks. */
   if (comm == NULL) return ncclSuccess;
-  ncclFabricForget(comm);
+  if (comm->context) comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
   if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceFree(comm);
@@ -393,7 +385,6 @@ static ncclResult_t commFree(ncclComm_t comm) {
     sharedResRefCount = ncclAtomicRefCountDecrement(&comm->sharedRes->refCount);
     if (sharedResRefCount == 0) {
       NCCLCHECK(ncclGinFinalize(comm));
-      ncclFabricFreePeerPages(comm);
       for (int c = 0; c < MAXCHANNELS; c++) {
         if (comm->sharedRes->peers[c]) free(comm->sharedRes->peers[c]);
         if (!comm->sharedRes->devPeersSlab && comm->sharedRes->devPeers[c]) {
@@ -404,14 +395,10 @@ static ncclResult_t commFree(ncclComm_t comm) {
         ncclControlSlabFreeDev(comm->context, comm->sharedRes->devPeersSlab, comm->memManager);
       }
       free(comm->sharedRes->tpRankToLocalRank);
-      ncclCommExecRelease(comm->sharedRes->orderedExec);
       NCCLCHECK(ncclProxyDestroy(comm));
-      ncclDeviceFabricOnSharedResDestroy(comm, comm->sharedRes);
       delete comm->sharedRes;
     }
   }
-  ncclDeviceFabricReleaseTicket(comm);
-  ncclDeviceFabricReleaseBound(comm);
 
   struct ncclDestructor* dtor = comm->destructorHead;
   while (dtor != nullptr) {
@@ -437,7 +424,6 @@ static ncclResult_t commFree(ncclComm_t comm) {
   comm->fabricAtlas = nullptr;
   free(comm->atlasWorldRanks);
   comm->atlasWorldRanks = nullptr;
-  free(comm->peerIds);
   free(comm->topParentRanks);
   free(comm->topParentLocalRanks);
   free(comm->gproxyConn);
@@ -543,10 +529,6 @@ exit:
   return ret;
 }
 
-// Keep an explicit, opt-in baseline for the ordered pools. They require
-// one common completion chain for all users of a Fabric slot.
-NCCL_PARAM(FabricLegacyOrder, "FABRIC_LEGACY_ORDER", 0);
-
 void ncclCommExecRelease(ncclCommExec*& exec) {
   auto* e = exec;
   exec = nullptr;
@@ -615,10 +597,6 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
     comm->sharedRes = sharedRes;
     sharedRes->refCount = 1;
     NCCLCHECK(ncclCommExecCreate(&comm->exec, comm->registryEntry.row.localId));
-    if (ncclParamFabricLegacyOrder() == 1) {
-      sharedRes->orderedExec = comm->exec;
-      ncclAtomicRefCountIncrement(&comm->exec->refCount);
-    }
     NCCLCHECK(ncclNetInit(comm));
     NCCLCHECK(ncclRmaInit(comm));
     NCCLCHECK(ncclGinInit(comm));
@@ -627,7 +605,6 @@ static ncclResult_t commAlloc(struct ncclComm* comm, struct ncclComm* parent, in
     ncclAtomicRefCountIncrement(&comm->exec->refCount);
     comm->sharedRes = parent->sharedRes;
     ncclAtomicRefCountIncrement(&parent->sharedRes->refCount);
-    ncclDeviceFabricBindFromParent(comm, parent);
     NCCLCHECK(ncclNetInitFromParent(comm, parent));
     NCCLCHECK(ncclRmaInitFromParent(comm, parent));
     NCCLCHECK(ncclGinInitFromParent(comm, parent));
@@ -819,15 +796,6 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
   }
   tmpCommAndChans.comm.p2pChunkSize = comm->p2pChunkSize;
   tmpCommAndChans.comm.p2pCrossClique = comm->p2pCrossClique;
-#ifdef NCCL_P2P_CREDITS
-  // Negotiate per communicator using the initial peer exchange. A physical
-  // connector may also be used by a communicator that did not opt in.
-  {
-    bool grant = comm->p2pSimpleDefer && comm->sharedRes->dynamicPeers && comm->peerInfo;
-    for (int r = 0; grant && r < nRanks; r++) grant = comm->peerInfo[r].p2pSimpleGrant;
-    tmpCommAndChans.comm.p2pSimpleGrant = grant;
-  }
-#endif
   tmpCommAndChans.comm.channels = &devCommAndChans->channels[0];
 #ifdef NCCL_BUFFER_PLAN_TRACE
   ncclBufferTraceInit(comm, &tmpCommAndChans.comm, deviceStream);
@@ -921,15 +889,6 @@ static ncclResult_t devCommSetup(ncclComm_t comm) {
 
   for (int c = 0; c < MAXCHANNELS; c++) {
     tmpCommAndChans.channels[c].peers = comm->channels[c].devPeers;
-#ifdef NCCL_P2P_CREDITS
-    tmpCommAndChans.channels[c].ringRecvSlice = comm->channels[c].ringRecvSlice;
-    tmpCommAndChans.channels[c].ringSendSlice = comm->channels[c].ringSendSlice;
-    tmpCommAndChans.channels[c].ringLeases = comm->channels[c].ringLeases;
-    tmpCommAndChans.channels[c].ringRecvPage = comm->channels[c].ringRecvPage;
-    tmpCommAndChans.channels[c].ringSendPage = comm->channels[c].ringSendPage;
-    tmpCommAndChans.channels[c].ringRecvSlots = comm->channels[c].ringRecvSlots;
-    tmpCommAndChans.channels[c].ringSendSlots = comm->channels[c].ringSendSlots;
-#endif
     tmpCommAndChans.channels[c].ring = comm->channels[c].ring;
     tmpCommAndChans.channels[c].ring.userRanks = comm->channels[c].devRingUserRanks;
     tmpCommAndChans.channels[c].tree = comm->channels[c].tree;
@@ -1009,28 +968,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->rawPidHash = getPidHash();
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
-  ncclDeviceFabricOffer(comm, info);
-  const bool devicePool = ncclParamDevicePool() == 1 && ncclParamRuntimeConnect() && ncclCuMemEnable() &&
-                          comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1;
-  info->devicePoolMask = 0;
-  if (devicePool) NCCLCHECK(ncclDevicePoolProtocols(&info->devicePoolMask));
-#ifdef NCCL_P2P_CREDITS
-  info->p2pSimpleAlias = devicePool || (ncclParamP2pSimpleAlias() == 1 && ncclParamRuntimeConnect() &&
-                         comm->config.graphUsageMode == 2 && comm->config.graphStreamOrdering == 1);
-  info->p2pSimpleDynamic = info->p2pSimpleAlias && (devicePool || ncclParamP2pSimpleDynamic() == 1);
-  info->p2pSimplePool = info->p2pSimpleAlias || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
-  info->p2pSimpleGrant = info->p2pSimpleAlias || (info->p2pSimplePool && ncclParamP2pSimpleGrant() == 1);
-#else
-  // Keep the bootstrap peer record identical across builds.
-  info->p2pSimpleDynamic = info->p2pSimpleAlias = info->p2pSimpleGrant = false;
-  info->p2pSimplePool = devicePool || (ncclParamP2pSimplePool() == 1 && ncclParamRuntimeConnect());
-#endif
-  // Fixed pool offsets and the experimental alias bitmap assume the slot's
-  // completion order. Retain per-connector storage on independent streams.
-  if (!info->fabricLegacyOrder) {
-    info->p2pSimpleDynamic = info->p2pSimpleAlias = info->p2pSimpleGrant = info->p2pSimplePool = false;
-  }
-  info->p2pSimpleDefer = info->p2pSimplePool || (ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect());
+  info->p2pSimpleDefer = ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect();
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
   info->fabricHandleSupport = facts->fabricHandleSupport;
@@ -1181,10 +1119,10 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
     comm->p2pChunkSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
   }
 
-  if (!comm->sharedRes->dynamicPeers && comm->sharedRes->owner != comm) {
+  if (comm->sharedRes->owner != comm) {
     /* make sure split comm p2pChunkSize won't exceed shared p2pChunkSize. */
     comm->p2pChunkSize = std::min(comm->p2pChunkSize, comm->sharedRes->tpP2pChunkSize);
-  } else if (!comm->sharedRes->dynamicPeers) {
+  } else {
     comm->sharedRes->tpP2pChunkSize = comm->p2pChunkSize;
   }
 
@@ -1485,12 +1423,6 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclGetUserP2pLevel(&p2pLevel), ret, fail);
   if ((nNodes > 1 && ncclParamMNNVLEnable() != 0 && p2pLevel != 0) || ncclParamMNNVLEnable() == 1) {
     NCCLCHECKGOTO(ncclMnnvlCheck(comm), ret, fail);
-  }
-  NCCLCHECKGOTO(ncclDeviceFabricTryBindIndependent(comm, cuMemHostEnabled), ret, fail);
-  // Register incoming producer identities before peers can issue Proxy Init.
-  // Split children inherit a directory already populated by their parent.
-  if (comm->sharedRes->dynamicPeers && !(parent && parent->shareResources)) {
-    NCCLCHECKGOTO(ncclProxyRegisterFabricPeers(comm), ret, fail);
   }
 
   do {
@@ -1982,10 +1914,6 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
   NCCLCHECKGOTO(ncclCalloc(&topParentLocalRanks, comm->localRanks), ret, fail);
   for (int i = 0; i < comm->localRanks; ++i) {
-    if (comm->sharedRes->dynamicPeers) {
-      topParentLocalRanks[i] = i; // service-side queues are indexed by producerSlot
-      continue;
-    }
     int tpRank = comm->topParentRanks[comm->localRankToRank[i]];
     topParentLocalRanks[i] = comm->sharedRes->tpRankToLocalRank[tpRank];
   }
@@ -1997,13 +1925,11 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclTransportCheckP2pType(comm, &comm->isAllDirectP2p, &comm->directMode, &comm->isAllCudaP2p), ret,
                 fail);
   // Launch proxy service thread, after this, the proxy calls can be used.
-  if (!comm->fabricBound) {
-    if (parent && parent->shareResources) {
-      comm->proxyState = parent->sharedRes->proxyState;
-      ncclAtomicRefCountIncrement(&comm->proxyState->refCount);
-    } else {
-      NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
-    }
+  if (parent && parent->shareResources) {
+    comm->proxyState = parent->sharedRes->proxyState;
+    ncclAtomicRefCountIncrement(&comm->proxyState->refCount);
+  } else {
+    NCCLCHECKGOTO(ncclProxyCreate(comm), ret, fail);
   }
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
 
@@ -2069,8 +1995,7 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
       }
     }
 
-    if (!comm->independentFabric() && (comm->sharedRes->dynamicPeers || comm->sharedRes->owner == comm ||
-                                       comm->p2pnChannels > comm->sharedRes->tpP2pNChannels)) {
+    if (comm->sharedRes->owner == comm || comm->p2pnChannels > comm->sharedRes->tpP2pNChannels) {
       // Connect to local net proxy
       NCCLCHECKGOTO(ncclProxyConnect(comm, TRANSPORT_NET, 1, comm->rank, &proxyConn), ret, fail);
       NCCLCHECKGOTO(ncclProxyCallBlocking(comm, &proxyConn, ncclProxyMsgSharedInit, &comm->p2pnChannels, sizeof(int),
@@ -2104,12 +2029,12 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
         for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
           int channelId;
           channelId = ncclP2pChannelForPart(comm->p2pnChannels, sendBase, c);
-          ncclFabricUse(comm, channelId, peer, true, 1);
+          ncclRecordConnectorUse(comm, channelId, peer, true, 1);
           if (comm->channels[channelId].peers[peer]->send[1].connected == 0) {
             comm->connectSend[peer] |= (1ULL << channelId);
           }
           channelId = ncclP2pChannelForPart(comm->p2pnChannels, recvBase, c);
-          ncclFabricUse(comm, channelId, peer, false, 1);
+          ncclRecordConnectorUse(comm, channelId, peer, false, 1);
           if (comm->channels[channelId].peers[peer]->recv[1].connected == 0) {
             comm->connectRecv[peer] |= (1ULL << channelId);
           }
@@ -2126,10 +2051,6 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
 
   // Initialize tuning subsystem
   NCCLCHECKGOTO(ncclTuningInit(comm), ret, fail);
-  // Ring routes, the permitted protocols and the IPC service are ready.
-  if (comm->p2pSimpleDefer && comm->peerInfo[rank].p2pSimplePool)
-    NCCLCHECKGOTO(ncclP2pPoolPrepare(comm), ret, fail);
-
   INFO(NCCL_INIT, "%d coll channels, %d collnet channels, %d nvls channels, %d p2p channels, %d p2p channels per peer",
        comm->nChannels, comm->nChannels, comm->nvlsChannels, comm->p2pnChannels, comm->p2pnChannelsPerPeer);
 
@@ -2261,14 +2182,12 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   if (parent == NULL && !comm->isGrow) {
     NCCLCHECKGOTO(ncclFabricAtlasBuildFromRoot(comm, allGather3Data), ret, fail);
   }
-  NCCLCHECKGOTO(ncclDeviceFabricPublishRoot(comm), ret, fail);
 
   // We should have allocated all buffers, collective fifos, ... we can
   // restore the affinity.
   TRACE(NCCL_INIT, "rank %d nranks %d - DONE", rank, nranks);
 
 exit:
-  ncclDeviceFabricReleaseTicket(comm);
   if (ncclOsCpuCount(comm->cpuAffinity)) ncclOsSetAffinity(affinitySave);
   /* If split resource is shared, we are not able to unlink the proxy ops pool here since the child comm can
    * attach the proxy ops pool of parent at any time; otherwise, unlink it here to make sure the pool will be
@@ -2497,7 +2416,8 @@ static ncclResult_t ncclCommInitRankFunc(struct ncclAsyncJob* job_) {
   }
 
   // Finish the registry record before exposing successful initialization.
-  ncclCommRegistryPublish(comm);
+  comm->context->commRegistry.publish(&comm->registryEntry, &comm->sharedRes->registryId,
+                                      comm->localRanks, comm->nNodes);
   COMPILER_ATOMIC_STORE(&comm->initState, ncclSuccess, std::memory_order_release);
   timers[TIMER_INIT_TOTAL] = clockNano() - timers[TIMER_INIT_TOTAL];
 
@@ -2541,7 +2461,7 @@ exit:
   return res;
 fail:
   if (comm) {
-    if (comm->context && comm->registryEntry.row.localId) ncclFabricForget(comm);
+    if (comm->context && comm->registryEntry.row.localId) comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
     if (comm->context) comm->context->commRegistry.remove(&comm->registryEntry);
     COMPILER_ATOMIC_STORE(&comm->initState, res, std::memory_order_release);
   }
@@ -3484,10 +3404,8 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
         if (drainStatus == ncclSuccess) drainStatus = barrierRet;
       }
       free(hostRanks);
-      // Always participate in a negotiated finalize, with zero proposals if
-      // the local drain failed. Keep the proxy alive through the last release.
-      ret = ncclFabricFinalizeEdges(comm, drainStatus == ncclSuccess);
-      if (drainStatus != ncclSuccess) ret = drainStatus;
+      comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
+      ret = drainStatus;
     }
   }
 
@@ -3690,9 +3608,6 @@ fail:
 static ncclResult_t setCommAbortFlags(ncclComm_t comm, int value) {
   // Set abort flags
   uint32_t uval = static_cast<uint32_t>(value);
-  if (value != 0) {
-    ncclDeviceFabricRetireOnAbort(comm);
-  }
   if (comm->childAbortFlag != nullptr) {
     COMPILER_ATOMIC_STORE(comm->childAbortFlag, uval, std::memory_order_release);
     COMPILER_ATOMIC_STORE(comm->childAbortFlagDev, uval, std::memory_order_release);

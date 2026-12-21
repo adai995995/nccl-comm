@@ -54,7 +54,6 @@ static ncclResult_t nvlsFreeUc(struct ncclComm* comm, struct ncclNvlsUcSegment* 
 
 #include "bootstrap.h"
 #include "channel.h"
-#include "fabric/device_fabric.h"
 
 #define NVLS_MEM_ALIGN_SIZE (1 << 21)
 
@@ -445,7 +444,6 @@ ncclResult_t ncclNvlsBufferSetup(struct ncclComm* comm) {
                                           comm->localRankToRank[0]),
                 res, fail);
   comm->nvlsResources->inited = true;
-  ncclDeviceFabricRegisterNvlsClique(comm, comm->nvlsResources);
 
 exit:
   return res;
@@ -506,11 +504,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
   char shmPath[sizeof("/dev/shm/nccl-XXXXXX")];
   uintptr_t* nvlsShmem = NULL;
   int* parentSlots = NULL;
-  struct ncclNvlsSharedRes* fabricNvls = nullptr;
-  struct ncclChannelPeer* fabricOwnerPeers[MAXCHANNELS] = {};
-  struct ncclDevChannelPeer* fabricOwnerDevPeers[MAXCHANNELS] = {};
-  std::vector<int> fabricSlotMap;
-  bool fabricShare = false;
   bool nvlsShare =
     parent && ncclNvlsTransportEnabled(parent) && parent->shareResources && parent->localRanks == comm->localRanks;
 
@@ -519,11 +512,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
   if (nvlsShare) {
     NCCLCHECKGOTO(ncclCalloc(&parentSlots, comm->localRanks), res, fail);
     NCCLCHECKGOTO(nvlsMapSharedSlots(comm, parent, parentSlots, &nvlsShare), res, fail);
-  }
-
-  if (!nvlsShare) {
-    fabricShare = ncclDeviceFabricMatchNvlsClique(comm, &fabricNvls, fabricOwnerPeers, fabricOwnerDevPeers,
-                                                  &fabricSlotMap);
   }
 
   if (nvlsShare) {
@@ -539,17 +527,6 @@ ncclResult_t ncclNvlsSetup(struct ncclComm* comm, struct ncclComm* parent) {
 
     comm->nvlsResources = parent->nvlsResources;
     ncclAtomicRefCountIncrement(&parent->nvlsResources->refCount);
-  } else if (fabricShare) {
-    comm->nvlsChannels = std::min(comm->nvlsChannels, fabricNvls->nChannels);
-    comm->nvlsChunkSize = fabricNvls->chunkSize;
-    comm->nvlsTreeMaxChunkSize = fabricNvls->treeMaxChunkSize;
-    for (int c = 0; c < comm->nvlsChannels; c++) {
-      NCCLCHECKGOTO(initNvlsChannelFromFabric(comm, c, fabricOwnerPeers[c], fabricOwnerDevPeers[c],
-                                              fabricSlotMap.data()),
-                    res, fail);
-    }
-    comm->nvlsResources = fabricNvls;
-    ncclAtomicRefCountIncrement(&fabricNvls->refCount);
   } else {
     struct ncclNvlsSharedRes* resources = NULL;
     int nHeads = comm->channels[0].nvls.nHeads;
@@ -738,7 +715,6 @@ setup_shm:
     comm->nvlsResources->nvlsShmem.round = 0;
     comm->nvlsResources->nvlsShmem.maxTypeSize = typeSize;
   }
-  ncclDeviceFabricRegisterNvlsClique(comm, comm->nvlsResources);
 
 exit:
   free(parentSlots);
@@ -754,7 +730,6 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
   if (resources == NULL) return ncclSuccess;
 
   if (ncclAtomicRefCountDecrement(&resources->refCount) == 0) {
-    ncclDeviceFabricUnregisterNvlsClique(comm, resources);
     if (!comm->MNNVL && resources->nvlsShmemHandle) NCCLCHECKIGNORE(ncclShmClose(resources->nvlsShmemHandle), ret);
 
     if (resources->creditUc.ptr) {

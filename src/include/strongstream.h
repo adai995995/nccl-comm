@@ -22,7 +22,6 @@
 
 // ncclCudaContext: wraps a CUDA context with per-context state.
 struct ncclCudaContext;
-struct ncclDeviceFabric;
 struct ncclControlSlabPool;
 
 // Get a ncclCudaContext to track the currently active CUDA context.
@@ -137,8 +136,6 @@ struct ncclStrongStream {
 #endif
 };
 
-#define NCCL_MAX_FABRIC_SLOTS 8
-
 struct ncclCudaContext {
   struct ncclCudaContext* next;
   CUcontext hcontext;
@@ -152,11 +149,7 @@ struct ncclCudaContext {
   std::condition_variable initCond;
   struct ncclKernelInfo kernels;
   std::mutex kernelMutex;
-  std::mutex fabricMutex;
-  struct ncclDeviceFabric* fabricSlots[NCCL_MAX_FABRIC_SLOTS];
-  struct ncclFabricRegistry* fabricRegistry = nullptr;
-  bool fabricPending[NCCL_MAX_FABRIC_SLOTS] = {};
-  struct ncclControlSlabPool* controlSlabPool;
+  struct ncclControlSlabPool* controlSlabPool = nullptr;
   ncclBufferPreparation bufferPreparation; // Independent of optional allocation tracing.
   struct ncclBufferManager* bufferManager = nullptr;
   bool launchOrderImplicitEverEnabled;

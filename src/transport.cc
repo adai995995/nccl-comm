@@ -11,7 +11,6 @@
 #define ENABLE_TIMER 0
 #include "timer.h"
 #include "transport.h"
-#include "fabric/ownership.h"
 #include <mutex>
 #include <vector>
 
@@ -50,38 +49,30 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   return ncclSystemError;
 }
 
-// Apply the same upgrade rule when selecting connectors and when NET
-// requires a second setup pass. An aliased Ring intentionally has no private
-// FIFO, and its initial connection payload is not an upgrade descriptor.
-static inline bool needsSimpleUpgrade(const ncclComm* comm, const ncclConnector* conn, int connIndex,
-                                      int channelId, bool ring, bool send) {
-  if (connIndex != 0 || comm->p2pSetupDefer) return false;
-#ifdef NCCL_P2P_CREDITS
-  const auto& channel = comm->channels[channelId];
-  if (ring && !comm->p2pRingPrivate && (send ? channel.ringSendSlice : channel.ringRecvSlice)) return false;
-#endif
-  return ncclP2pMissingSimple(conn);
+// Recheck the same condition on a later pass through the connection loop.
+static inline bool needsSimpleUpgrade(const ncclComm* comm, const ncclConnector* conn, int connIndex) {
+  return connIndex == 0 && !comm->p2pSetupDefer && ncclP2pMissingSimple(conn);
 }
 
 ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int nrecv, int* peerRecv, int nsend,
-                                     int* peerSend, int connIndex, bool ring) {
+                                     int* peerSend, int connIndex) {
   TRACE(NCCL_INIT, "nsend %d nrecv %d", nsend, nrecv);
   struct ncclChannel* channel = &comm->channels[channelId];
   uint64_t mask = 1ULL << channel->id;
   for (int i = 0; i < nrecv; i++) {
     int peer = peerRecv[i];
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
-    ncclFabricUse(comm, channelId, peer, false, connIndex);
+    ncclRecordConnectorUse(comm, channelId, peer, false, connIndex);
     const auto* connector = channel->peers[peer]->recv + connIndex;
-    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex, channelId, ring, /*send=*/false)) continue;
+    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex)) continue;
     comm->connectRecv[peer] |= mask;
   }
   for (int i = 0; i < nsend; i++) {
     int peer = peerSend[i];
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
-    ncclFabricUse(comm, channelId, peer, true, connIndex);
+    ncclRecordConnectorUse(comm, channelId, peer, true, connIndex);
     const auto* connector = channel->peers[peer]->send + connIndex;
-    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex, channelId, ring, /*send=*/true)) continue;
+    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex)) continue;
     comm->connectSend[peer] |= mask;
   }
   return ncclSuccess;
@@ -158,15 +149,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
   timeLast = timeStart; // struct copy
   bool timeReported = false;
   cudaStream_t hostStream = nullptr, deviceStream = nullptr;
-  // A legacy shared execution stream needs batched publication. Independent
-  // execution groups publish on their own streams, including first use.
-  const bool batch = connIndex == 1 && comm->sharedRes->dynamicPeers && !comm->independentFabric();
-  struct PendingCopy { ncclConnInfo* dst; const ncclConnInfo* src; };
-  std::vector<PendingCopy> pending;
-  std::unique_lock<std::mutex> lock(comm->sharedRes->setupPublishMutex, std::defer_lock);
   auto publish = [&](ncclConnInfo* dst, const ncclConnInfo* src) -> ncclResult_t {
-    if (batch) pending.push_back({dst, src});
-    else CUDACHECK(cudaMemcpyAsync(dst, src, sizeof(*src), cudaMemcpyHostToDevice, hostStream));
+    CUDACHECK(cudaMemcpyAsync(dst, src, sizeof(*src), cudaMemcpyHostToDevice, hostStream));
     return ncclSuccess;
   };
   auto acquire = [&]() -> ncclResult_t {
@@ -180,7 +164,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
   NCCLCHECKGOTO(ncclCalloc(&recvData, maxPeers), ret, fail);
   NCCLCHECKGOTO(ncclCalloc(&sendData, maxPeers), ret, fail);
 
-  if (!batch) NCCLCHECKGOTO(acquire(), ret, fail);
+  NCCLCHECKGOTO(acquire(), ret, fail);
   // First time initialization
   for (int i = 1; i < comm->nRanks; i++) {
     int bootstrapTag = (i << 8) + (graph ? graph->id + 1 : 0);
@@ -260,7 +244,6 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
     TIME_STOP(2);
 
     if (i - done == maxPeers || i == comm->nRanks - 1) {
-      const bool ring = graph == &comm->graphs[NCCL_ALGO_RING];
       // Loop until all channels with all ranks have been connected
       bool allChannelsConnected;
       allChannelsConnected = false;
@@ -292,7 +275,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (needsSimpleUpgrade(comm, conn, connIndex, c, ring, /*send=*/true)) {
+              } else if (needsSimpleUpgrade(comm, conn, connIndex)) {
                 NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, sendData[p] + sendDataOffset, c, sendPeer,
                                                      &imported, hostStream), ret, fail);
               }
@@ -316,7 +299,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (needsSimpleUpgrade(comm, conn, connIndex, c, ring, /*send=*/false)) {
+              } else if (needsSimpleUpgrade(comm, conn, connIndex)) {
                 NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, recvData[p] + recvDataOffset, c, recvPeer,
                                                      nullptr, hostStream), ret, fail);
               }
@@ -398,13 +381,7 @@ exit:
   free(sendData);
   free(recvData);
 
-  if (batch) {
-    if (ret != ncclSuccess || pending.empty()) return ret;
-    lock.lock();
-    NCCLCHECK(acquire());
-    for (const auto& copy : pending)
-      CUDACHECK(cudaMemcpyAsync(copy.dst, copy.src, sizeof(*copy.src), cudaMemcpyHostToDevice, hostStream));
-  } else if (!hostStream || !deviceStream) {
+  if (!hostStream || !deviceStream) {
     return ret;
   }
   NCCLCHECK(ncclStreamWaitStream(deviceStream, hostStream, comm->exec->scratchEvent));

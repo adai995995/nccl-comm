@@ -105,7 +105,7 @@ size_t ncclNvlsUbSize(struct ncclComm* comm) {
   size_t maxDeviceMem = 0;
 
   // nvlsRegSupport (0 under MNNVL) is a pure function of gathered peer info, so the skip
-  // is uniform across ranks. Fabric slot count does not change UB registration policy.
+  // is uniform across ranks.
   if (!comm->nvlsRegSupport || request == 0) return 0;
   if (request > 0) return (size_t)request;
   // Auto: cover the largest device memory in the NVLS domain.

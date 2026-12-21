@@ -42,7 +42,9 @@ struct ncclBufferRecord {
 // Only setup and teardown touch this list. Recycle records at high water so
 // a stale ticket always references valid metadata until context destruction.
 struct ncclBufferManager {
-  explicit ncclBufferManager(int device) : device(device) {}
+  ncclBufferManager(int device, bool track) : track(track), device(device) {}
+  ncclContextPages pages;
+  const bool track;
   const int device;
   std::mutex mutex;
   ncclBufferRecord* records = nullptr;
@@ -51,8 +53,12 @@ struct ncclBufferManager {
   std::atomic<uint64_t> activeBytes{0}, peakActiveBytes{0};
 };
 
-ncclBufferManager* ncclBufferManagerCreate(int device) {
-  return new (std::nothrow) ncclBufferManager(device);
+ncclContextPages* ncclBufferPages(ncclBufferManager* manager) {
+  return manager ? &manager->pages : nullptr;
+}
+
+ncclBufferManager* ncclBufferManagerCreate(int device, bool track) {
+  return new (std::nothrow) ncclBufferManager(device, track);
 }
 
 void ncclBufferManagerDestroy(ncclBufferManager*& manager) {
@@ -72,7 +78,7 @@ static bool overlaps(uintptr_t a, size_t an, uintptr_t b, size_t bn) {
 
 ncclBufferRecord* ncclBufferRegister(ncclBufferManager* m, const void* base, size_t bytes, ncclBufferKind kind,
                                      int channel, int peer, int index, int netDev, const void* connection) {
-  if (!m) return nullptr;
+  if (!m || !m->track) return nullptr;
   const uintptr_t addr = reinterpret_cast<uintptr_t>(base);
   std::lock_guard<std::mutex> lock(m->mutex);
   auto& t = m->totals;

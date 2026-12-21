@@ -12,7 +12,6 @@
 #include "enqueue.h"
 #include "fabric/channel_slab.h"
 #include "fabric/buffer_manager.h"
-#include "fabric/device_fabric.h"
 #include <cinttypes>
 #include <mutex>
 #include <memory>
@@ -60,16 +59,14 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   cxt->bufferPreparation.trace = [](const char* event, const ncclPreparedPage& p,
                                     const ncclBufferDemand* d, unsigned grow) {
     const char* kind = p.kind == ncclPrepareNetSend ? "net_send" :
-                       p.kind == ncclPrepareNet ? "net" : p.kind == ncclPrepareAlias ? "alias" : "p2p";
+                       p.kind == ncclPrepareNet ? "net" : "p2p";
     INFO(NCCL_ALLOC, "BUFFER_PREPARE context=%p id=%" PRIu64 " kind=%s event=%s bytes=%zu "
          "slice=%zu need=%u bound=%u ordered=%u growthLimit=%u grow=%u",
          (void*)p.owner, p.id, kind, event, p.bytes, d ? d->slice : 0, d ? d->count : 0, d ? d->bound : 0,
          d ? d->ordered : 0, d ? d->growth : 0, grow);
   };
-  if (ncclParamBufferManager() == 1) {
-    cxt->bufferManager = ncclBufferManagerCreate(cxt->cudaDev);
-    if (!cxt->bufferManager) WARN("Could not create the context buffer registry");
-  }
+  cxt->bufferManager = ncclBufferManagerCreate(cxt->cudaDev, ncclParamBufferManager() == 1);
+  if (!cxt->bufferManager) return ncclSystemError;
   INFO(NCCL_INIT, "ContextEnv: initialized context %p cudaDev %d", cxt->hcontext, cxt->cudaDev);
   return ncclSuccess;
 }
@@ -188,7 +185,7 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     if (remaining) WARN("CommRegistry: %zu communicators still registered at context teardown", remaining);
     else INFO(NCCL_INIT, "CommRegistry: empty at context teardown");
     // Destroy resources held in cxt
-    ncclDeviceFabricDestroyRegistry(cxt);
+    ncclNetPoolDestroy(cxt->bufferManager);
     ncclControlSlabPoolDestroy(cxt);
     if (!cxt->resourceRegistry.empty()) WARN("ResourceRegistry: remaining records at context teardown");
     else INFO(NCCL_INIT, "ResourceRegistry: empty at context teardown");

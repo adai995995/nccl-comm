@@ -62,7 +62,7 @@ static void sample(const char* stage, int cycle = 0) {
   size_t avail, total;
   OK(cudaMemGetInfo(&avail, &total));
   long long used = total - avail;
-  // All shared comms report the same manager. Sample it once via the surviving TP.
+  // The surviving TP reports only its own manager. Use CUDA for the device-wide delta.
   uint64_t tracked = 0;
   if (resident) OK(ncclCommMemStats(resident, ncclStatGpuMemTotal, &tracked));
   static const long long app = used;

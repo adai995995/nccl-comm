@@ -29,14 +29,14 @@ def check(path, mixed):
                 require(pages and not int(f["pending"]) and not int(f["resident"]), line)
                 require(all(event in ("hit", "cancel", "free") for _, _, event in pages.values()), line)
                 if mixed:
-                    require(counts["net"] and (counts["p2p"] or counts["alias"]), line)
+                    require(counts["p2p"] and (counts["net"] or counts["net_send"]), line)
                 counts["contexts"] += 1
                 counts["peak_sum"] += int(f["peak"])
                 totals.update(counts)
                 del live[key]
                 continue
             kind, event, size, ticket = f["kind"], f["event"], int(f["bytes"]), int(f["id"])
-            require(kind in ("p2p", "alias", "net"), line)
+            require(kind in ("p2p", "net", "net_send"), line)
             if event == "prepare":
                 require(ticket not in pages, line)
                 need, bound, ordered, grow = (int(f[k]) for k in ("need", "bound", "ordered", "grow"))

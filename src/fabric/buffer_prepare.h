@@ -7,10 +7,8 @@
 #include <mutex>
 #include "resource_registry.h"
 
-// Cold path only. The Fabric setup owner / proxy service serializes candidates
-// in its own address and ordering domain. Only disjoint, compatible ranges
-// may be offered. A resident page is not by itself a candidate.
-enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareAlias, ncclPrepareNet, ncclPrepareNetSend, ncclPrepareKinds };
+// Connector setup only. Keep historic NET identifiers in diagnostic traces.
+enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareNet = 2, ncclPrepareNetSend, ncclPrepareKinds };
 
 struct ncclBufferDemand {
   ncclPrepareKind kind;
@@ -62,7 +60,8 @@ struct ncclBufferPreparation {
 struct ncclBufferReservation {
   unsigned grow = 0, uncovered = 0;
   ncclBufferReservation(ncclBufferPreparation& state, const ncclBufferDemand& d) {
-    if (d.kind >= ncclPrepareKinds || !d.slice || d.bound > d.count || d.ordered > d.count - d.bound ||
+    if ((d.kind != ncclPrepareP2p && d.kind != ncclPrepareNet && d.kind != ncclPrepareNetSend) ||
+        !d.slice || d.bound > d.count || d.ordered > d.count - d.bound ||
         (d.kind == ncclPrepareP2p ? d.ordered != 0 : d.bound != 0)) {
       uncovered = d.count;
       return;
@@ -113,7 +112,7 @@ inline void ncclPreparedPage::publish() {
   if (owner->resources) {
     auto scope = kind == ncclPrepareNetSend ? ncclResourceRegistry::NetSendPool :
                  kind == ncclPrepareNet ? ncclResourceRegistry::NetPool :
-                 kind == ncclPrepareAlias ? ncclResourceRegistry::Alias : ncclResourceRegistry::P2p;
+                 ncclResourceRegistry::P2p;
     owner->resources->addPage(id, scope, bytes);
   }
   if (owner->trace) owner->trace("commit", *this, nullptr, 0);

@@ -12,7 +12,6 @@
 #include "trees.h"
 #include "rings.h"
 #include "topo.h"
-#include "fabric/device_fabric.h"
 
 #include <cmath>
 
@@ -524,7 +523,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
 
   // Honor NCCL_MIN_NRINGS/NCCL_MAX_NRINGS.
   // We permit combining max, then min, to only use the first channels, then duplicate them.
-  if (!comm->sharedRes->dynamicPeers && comm->sharedRes->owner != comm) {
+  if (comm->sharedRes->owner != comm) {
     /* child comm #channels cannot exceed top parent #channels. */
     nChannels = comm->nChannels =
       std::min(std::min(std::min(ncclMaxNchannels(), nChannels), comm->config.maxCTAs), comm->sharedRes->tpNChannels);
@@ -550,7 +549,7 @@ ncclResult_t ncclTopoPostset(struct ncclComm* comm, int* firstRanks, int* treePa
   }
   NCCLCHECKGOTO(connectNvls(comm, nvlsHeads, minHeadNum), ret, fail);
 #endif
-  if (shared && !comm->sharedRes->dynamicPeers && comm->nChannels > comm->sharedRes->tpNChannels) {
+  if (shared && comm->nChannels > comm->sharedRes->tpNChannels) {
     nChannels = comm->nChannels = comm->sharedRes->tpNChannels;
     symkNRingChannels = std::min(symkNRingChannels, nChannels);
     symkNTreeChannels = std::min(symkNTreeChannels, nChannels);

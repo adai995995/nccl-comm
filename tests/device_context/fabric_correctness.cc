@@ -1,18 +1,9 @@
-// Targeted correctness regression tests for DeviceFabric sharing:
-//   1. Small-message (4 KiB) dual-stream concurrency with per-rank timing skew,
-//      opposite-order launches, 3rd+ independent comm attachment, and surviving
-//      comm operation after an asymmetric subset-comm ncclCommAbort.
-//   2. Transport registration cache (IPC / NET / NVLS UB) invalidation across
-//      collective ncclDeviceFabricDetachComm (RebuildComm), followed by lazy
-//      re-registration and clean ncclCommDeregister without proxy null-deref.
-//   3. Independent devrMcPartition / multimem symmetric window bindings across
-//      communicators sharing nvlsResources (both splitShare and DeviceFabric).
-//   4. Independent ncclCommInitRank global->subset reuse and subset->global
-//      slot upgrade + cross-node NVLS tuning alignment.
+// Exercise communicator isolation and context-scoped buffer management.
+// Ordinary communicators share device metadata and the buffer manager. Only
+// explicit splitShare children inherit transport state and execution streams.
 #include <nccl.h>
 #include "comm.h"
 #include "register.h"
-#include "fabric/device_fabric.h"
 #include <cuda_runtime.h>
 #include <chrono>
 #include <cstdio>
@@ -132,6 +123,56 @@ static void verifyAllReduce(ncclComm_t comm, int rank, size_t count, float scale
   CUDA(cudaFree(recv));
 }
 
+static void checkIndependent(ncclComm_t a, ncclComm_t b) {
+  CHECK(a->context && a->context == b->context && a->context->bufferManager);
+  CHECK(a->deviceFacts && a->deviceFacts == b->deviceFacts && a->deviceFacts == a->context->facts);
+  CHECK(a->sharedRes && b->sharedRes && a->sharedRes != b->sharedRes);
+  CHECK(a->proxyState && b->proxyState && a->proxyState != b->proxyState);
+  CHECK(a->proxyState->thread.joinable() && b->proxyState->thread.joinable());
+  CHECK(a->proxyState->thread.get_id() != b->proxyState->thread.get_id());
+  for (auto comm : {a, b}) {
+    CHECK(comm->proxyState->bufferManager == comm->context->bufferManager);
+    CHECK(comm->proxyState->bufferPreparation == &comm->context->bufferPreparation);
+  }
+  CHECK(a->exec && b->exec && a->exec != b->exec);
+  CHECK(a->exec->deviceStream.liveStream != b->exec->deviceStream.liveStream);
+  CHECK(a->exec->hostStream.liveStream != b->exec->hostStream.liveStream);
+  CHECK(a->exec->scratchEvent != b->exec->scratchEvent && a->exec->launchEvent != b->exec->launchEvent);
+}
+
+static void checkSplitShare(ncclComm_t parent, ncclComm_t child) {
+  CHECK(parent->context == child->context && parent->deviceFacts == child->deviceFacts);
+  CHECK(parent->sharedRes == child->sharedRes && parent->exec == child->exec);
+  CHECK(parent->proxyState == child->proxyState);
+}
+
+// Compare two warmed rings with identical membership. Check live endpoint
+// control words separately from the allocator that backs the two FIFOs.
+static int checkRingEdges(ncclComm_t a, ncclComm_t b) {
+  CHECK(a->nRanks == b->nRanks);
+  int checked = 0;
+  for (int c = 0; c < a->nChannels && c < b->nChannels; ++c) {
+    auto& x = a->channels[c];
+    auto& y = b->channels[c];
+    for (int r = 0; r < a->nRanks; ++r) {
+      CHECK(x.peers[r] != y.peers[r] && x.devPeersHostPtr[r] != y.devPeersHostPtr[r]);
+      for (int send = 0; send < 2; ++send) {
+        auto& u = send ? x.peers[r]->send[0] : x.peers[r]->recv[0];
+        auto& v = send ? y.peers[r]->send[0] : y.peers[r]->recv[0];
+        if (!u.connected || !v.connected) continue;
+        CHECK(u.conn.head && v.conn.head && u.conn.head != v.conn.head);
+        CHECK(u.conn.tail && v.conn.tail && u.conn.tail != v.conn.tail);
+        if (u.conn.buffs[NCCL_PROTO_SIMPLE] && v.conn.buffs[NCCL_PROTO_SIMPLE]) {
+          CHECK(u.conn.buffs[NCCL_PROTO_SIMPLE] != v.conn.buffs[NCCL_PROTO_SIMPLE]);
+        }
+        ++checked;
+      }
+    }
+  }
+  CHECK(checked > 0);
+  return checked;
+}
+
 int main(int argc, char** argv) {
   if (argc < 4) return 2;
   setvbuf(stdout, nullptr, _IONBF, 0);
@@ -139,7 +180,10 @@ int main(int argc, char** argv) {
   int nranks = std::atoi(argv[2]);
   std::string dir = argv[3];
   std::string mode = argc > 4 ? argv[4] : "all";
-  CHECK(mode == "ring-socket" ? nranks == 2 : nranks >= 4 && (nranks % 2 == 0));
+  CHECK(mode == "independent" || mode == "ring-socket" || mode == "subfirst" || mode == "all");
+  if (mode == "ring-socket") CHECK(nranks == 2);
+  else if (mode == "independent") CHECK(nranks >= 2);
+  else CHECK(nranks >= 4 && (nranks % 2 == 0));
 
   int localGpus = 0;
   CUDA(cudaGetDeviceCount(&localGpus));
@@ -151,41 +195,19 @@ int main(int argc, char** argv) {
   CUDA(cudaStreamCreateWithFlags(&s0, cudaStreamNonBlocking));
   CUDA(cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking));
 
-  // Independent domains to exactly the same endpoints. Force one slot, Ring
-  // SIMPLE and P2P Write in the launcher so each edge has a staging FIFO.
+  // The launcher forces Ring SIMPLE and interprocess P2P Write.
   if (mode == "independent") {
     ncclComm_t a = nullptr, b = nullptr, child = nullptr;
     NCCL(ncclCommInitRank(&a, nranks, getId(dir, rank, 0, "first"), rank));
     NCCL(ncclCommInitRank(&b, nranks, getId(dir, rank, 0, "second"), rank));
-    CHECK(b->fabricBound && a->sharedRes == b->sharedRes && a->proxyState == b->proxyState);
-    CHECK(b->independentFabric() && a->exec != b->exec);
-    CHECK(a->exec->deviceStream.liveStream != b->exec->deviceStream.liveStream);
-    CHECK(a->exec->hostStream.liveStream != b->exec->hostStream.liveStream);
-    CHECK(a->exec->scratchEvent != b->exec->scratchEvent && a->exec->launchEvent != b->exec->launchEvent);
+    checkIndependent(a, b);
     verifyAllReduce(a, rank, 262144, 1.0f, s0, "first");
     verifyAllReduce(b, rank, 262144, 2.0f, s1, "second");
-    int checked = 0;
-    for (int c = 0; c < a->nChannels && c < b->nChannels; ++c) {
-      auto& x = a->channels[c];
-      auto& y = b->channels[c];
-      for (int r = 0; r < nranks; ++r) {
-        CHECK(a->peerIds[r] == b->peerIds[r]);
-        CHECK(x.peers[r] != y.peers[r] && x.devPeersHostPtr[r] != y.devPeersHostPtr[r]);
-        for (int send = 0; send < 2; ++send) {
-          auto& u = send ? x.peers[r]->send[0] : x.peers[r]->recv[0];
-          auto& v = send ? y.peers[r]->send[0] : y.peers[r]->recv[0];
-          if (!u.connected || !v.connected) continue;
-          CHECK(u.conn.head != v.conn.head && u.conn.tail != v.conn.tail);
-          CHECK(u.conn.buffs[NCCL_PROTO_SIMPLE] != v.conn.buffs[NCCL_PROTO_SIMPLE]);
-          ++checked;
-        }
-      }
-    }
-    CHECK(checked > 0);
+    int checked = checkRingEdges(a, b);
     ncclConfig_t config = NCCL_CONFIG_INITIALIZER;
     config.splitShare = 1;
     NCCL(ncclCommSplit(a, 0, rank, &child, &config));
-    CHECK(a->exec == child->exec);
+    checkSplitShare(a, child);
     NCCL(ncclCommDestroy(a));
     verifyAllReduce(child, rank, 262144, 3.0f, s0, "child-after-parent");
     NCCL(ncclCommDestroy(child));
@@ -204,14 +226,17 @@ int main(int argc, char** argv) {
     verifyAllReduce(first, rank, 262144, 1.0f, s0, "first-ring", true);
     CHECK(first->nNodes == 2 && !first->useNetPXN && !first->useGdr);
     NCCL(ncclCommInitRank(&second, nranks, getId(dir, rank, 0, "ring-second"), rank));
-    verifyAllReduce(second, rank, 262144, 2.0f, s1, "reused-ring", true);
-    CHECK(second->fabricBound && second->sharedRes == first->sharedRes);
-    bool shared = !second->independentFabric();
-    CHECK((first->exec == second->exec) == shared);
-    CHECK((second->channels[0].peers[1 - rank] == first->channels[0].peers[1 - rank]) == shared);
-    CHECK((second->channels[0].devPeersHostPtr[1 - rank] == first->channels[0].devPeersHostPtr[1 - rank]) == shared);
-    CHECK(!second->useNetPXN && !second->useGdr);
+    verifyAllReduce(second, rank, 262144, 2.0f, s1, "second-ring", true);
+    checkIndependent(first, second);
+    CHECK(second->nNodes == 2 && !second->useNetPXN && !second->useGdr);
+    checkRingEdges(first, second);
+    // Socket needs a progress thread, unlike direct P2P.
+    const auto& x = first->proxyState->progressState;
+    const auto& y = second->proxyState->progressState;
+    CHECK(x.opsPool && y.opsPool && x.opsPool != y.opsPool);
+    CHECK(x.thread.joinable() && y.thread.joinable() && x.thread.get_id() != y.thread.get_id());
     NCCL(ncclCommDestroy(second));
+    verifyAllReduce(first, rank, 262144, 3.0f, s0, "socket-survivor", true);
     NCCL(ncclCommDestroy(first));
     CUDA(cudaStreamDestroy(s1));
     CUDA(cudaStreamDestroy(s0));
@@ -220,10 +245,7 @@ int main(int argc, char** argv) {
   }
 
   // ---------------------------------------------------------------------------
-  // Phase 4A (runs first on cold context when mode == "subfirst"):
-  // Create a smaller subset comm BEFORE global world comms, then verify that
-  // subsequent global world comms upgrade the slot pool and share DeviceFabric.
-  // ---------------------------------------------------------------------------
+  // A subset created on a cold context must not constrain later world comms.
   if (mode == "subfirst") {
     int subSize = nranks / 2;
     ncclComm_t subFirst = nullptr;
@@ -237,14 +259,10 @@ int main(int argc, char** argv) {
     NCCL(ncclCommInitRank(&w0, nranks, getId(dir, rank, 0, "subfirst-w0"), rank));
     NCCL(ncclCommInitRank(&w1, nranks, getId(dir, rank, 0, "subfirst-w1"), rank));
     NCCL(ncclCommInitRank(&w2, nranks, getId(dir, rank, 0, "subfirst-w2"), rank));
-    if (ncclFabricShareEnabled()) {
-      if (ncclFabricMaxSlots() <= 2) CHECK(w2->fabricBound);
-      if (ncclFabricMaxSlots() == 2) {
-        CHECK(w0->boundFabric && w1->boundFabric && w0->sharedRes != w1->sharedRes);
-        CHECK(w2->sharedRes == w0->sharedRes || w2->sharedRes == w1->sharedRes);
-        if (subFirst) CHECK(subFirst->sharedRes == w1->sharedRes);
-      }
-    }
+    checkIndependent(w0, w1);
+    checkIndependent(w0, w2);
+    checkIndependent(w1, w2);
+    if (subFirst) checkIndependent(subFirst, w0);
     verifyAllReduce(w0, rank, 1024, 1.0f, s0, "subfirst-w0-ar");
     verifyAllReduce(w1, rank, 1024, 2.0f, s1, "subfirst-w1-ar");
     verifyAllReduce(w2, rank, 262144, 3.0f, s0, "subfirst-w2-ar");
@@ -263,16 +281,16 @@ int main(int argc, char** argv) {
 
   // ---------------------------------------------------------------------------
   // Phase 1: Small-message (4 KiB) dual-stream concurrency with skewed rank
-  // timing, opposite-order launches, 3rd comm attachment, and asymmetric
+  // timing, a third independent communicator, and asymmetric
   // subset-comm abort isolation.
   // ---------------------------------------------------------------------------
   ncclComm_t A = nullptr, B = nullptr, C = nullptr;
   NCCL(ncclCommInitRank(&A, nranks, getId(dir, rank, 0, "p1-A"), rank));
   NCCL(ncclCommInitRank(&B, nranks, getId(dir, rank, 0, "p1-B"), rank));
   NCCL(ncclCommInitRank(&C, nranks, getId(dir, rank, 0, "p1-C"), rank));
-  if (ncclFabricShareEnabled()) {
-    CHECK(C->fabricBound);
-  }
+  checkIndependent(A, B);
+  checkIndependent(A, C);
+  checkIndependent(B, C);
 
   constexpr size_t kSmallCount = 1024; // 4 KiB
   float *aSend = nullptr, *aRecv = nullptr, *bSend = nullptr, *bRecv = nullptr;
@@ -290,8 +308,7 @@ int main(int argc, char** argv) {
   NCCL(ncclAllReduce(bSend, bRecv, kSmallCount, ncclFloat, ncclSum, B, s1));
   waitStreams("p1-warmB", rank, {s1});
 
-  // Same-order with deliberate per-rank timing skew (previously triggered
-  // asymmetric cudaStreamQuery -> bootstrapAllGather hang on small messages).
+  // Preserve NCCL's launch ordering across ranks, with deliberate timing skew.
   for (int iter = 0; iter < 20; ++iter) {
     if ((rank + iter) % 2 == 1) usleep(300);
     NCCL(ncclAllReduce(aSend, aRecv, kSmallCount, ncclFloat, ncclSum, A, s0));
@@ -299,20 +316,6 @@ int main(int argc, char** argv) {
     NCCL(ncclAllReduce(bSend, bRecv, kSmallCount, ncclFloat, ncclSum, B, s1));
   }
   waitStreams("p1-skew-same", rank, {s0, s1});
-
-  // Opposite-order on 4 KiB messages (only when >= 2 slots are configured).
-  if (!ncclFabricShareEnabled() || ncclFabricMaxSlots() >= 2) {
-    for (int iter = 0; iter < 20; ++iter) {
-      if (rank % 2 == 0) {
-        NCCL(ncclAllReduce(aSend, aRecv, kSmallCount, ncclFloat, ncclSum, A, s0));
-        NCCL(ncclAllReduce(bSend, bRecv, kSmallCount, ncclFloat, ncclSum, B, s1));
-      } else {
-        NCCL(ncclAllReduce(bSend, bRecv, kSmallCount, ncclFloat, ncclSum, B, s1));
-        NCCL(ncclAllReduce(aSend, aRecv, kSmallCount, ncclFloat, ncclSum, A, s0));
-      }
-    }
-    waitStreams("p1-opposite-4k", rank, {s0, s1});
-  }
 
   CUDA(cudaMemcpy(out.data(), aRecv, kSmallCount * sizeof(float), cudaMemcpyDeviceToHost));
   CHECK(out[0] == static_cast<float>(nranks) && out[kSmallCount - 1] == static_cast<float>(nranks));
@@ -328,13 +331,9 @@ int main(int argc, char** argv) {
   if (rank < subRanks) {
     ncclComm_t indepSub = nullptr;
     NCCL(ncclCommInitRank(&indepSub, subRanks, getId(dir, rank, 0, "p1-indep-sub"), rank));
-    if (ncclFabricShareEnabled()) {
-      CHECK(indepSub->fabricBound);
-    }
+    checkIndependent(A, indepSub);
     verifyAllReduce(indepSub, rank, 262144, 1.5f, s0, "p1-indep-sub-ar");
-    // Abort subset comm ONLY on ranks [0, subRanks); ranks [subRanks, nranks)
-    // never participated in indepSub. Surviving global comms A, B, C must NOT
-    // enter an asymmetric RebuildComm hang!
+    // Only ranks in the subgroup abort. The world communicators must survive.
     NCCL(ncclCommAbort(indepSub));
   }
   hostBarrier(dir, rank, nranks, "p1-after-sub-abort");
@@ -344,10 +343,9 @@ int main(int argc, char** argv) {
   printf("PHASE1 PASS rank %d\n", rank);
 
   // ---------------------------------------------------------------------------
-  // Phase 2: Registration cache (IPC / NET / NVLS UB) invalidation across
-  // collective ncclDeviceFabricDetachComm (RebuildComm) + clean deregistration.
+  // Phase 2: register the same allocations on two communicators. Destroying
+  // one must preserve the surviving communicator's registration and connections.
   // ---------------------------------------------------------------------------
-  // Re-establish fresh fabric slots since the subset abort retired one slot on [0, subRanks).
   NCCL(ncclCommDestroy(C));
   NCCL(ncclCommDestroy(B));
   NCCL(ncclCommDestroy(A));
@@ -357,9 +355,8 @@ int main(int argc, char** argv) {
   NCCL(ncclCommInitRank(&R0, nranks, getId(dir, rank, 0, "p2-R0"), rank));
   NCCL(ncclCommInitRank(&R1, nranks, getId(dir, rank, 0, "p2-R1"), rank));
   NCCL(ncclCommInitRank(&F, nranks, getId(dir, rank, 0, "p2-F"), rank));
-  if (ncclFabricShareEnabled()) {
-    CHECK(F->fabricBound);
-  }
+  checkIndependent(R0, F);
+  checkIndependent(R1, F);
 
   constexpr size_t kRegBytes = 4 * 1024 * 1024;
   constexpr size_t kRegFloats = kRegBytes / sizeof(float);
@@ -375,13 +372,18 @@ int main(int argc, char** argv) {
   NCCL(ncclCommRegister(F, regRecv, kRegBytes, &hRecv));
   CHECK(hSend != nullptr && hRecv != nullptr);
 
+  void *hOtherSend = nullptr, *hOtherRecv = nullptr;
+  NCCL(ncclCommRegister(R1, regSend, kRegBytes, &hOtherSend));
+  NCCL(ncclCommRegister(R1, regRecv, kRegBytes, &hOtherRecv));
+  CHECK(hOtherSend && hOtherRecv && hOtherSend != hSend && hOtherRecv != hRecv);
+
   int nextPeer = (rank + 1) % nranks;
   int prevPeer = (rank + nranks - 1) % nranks;
   NCCL(ncclGroupStart());
   NCCL(ncclSend(regSend, kRegFloats, ncclFloat, nextPeer, F, s0));
   NCCL(ncclRecv(regRecv, kRegFloats, ncclFloat, prevPeer, F, s0));
   NCCL(ncclGroupEnd());
-  waitStreams("p2-p2p-fwd-before-detach", rank, {s0});
+  waitStreams("p2-p2p-fwd-before-destroy", rank, {s0});
   CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
   CHECK(hRegOut[0] == static_cast<float>(prevPeer + 1) && hRegOut[kRegFloats - 1] == static_cast<float>(prevPeer + 1));
 
@@ -389,62 +391,62 @@ int main(int argc, char** argv) {
   NCCL(ncclSend(regSend, kRegFloats, ncclFloat, prevPeer, F, s0));
   NCCL(ncclRecv(regRecv, kRegFloats, ncclFloat, nextPeer, F, s0));
   NCCL(ncclGroupEnd());
-  waitStreams("p2-p2p-bwd-before-detach", rank, {s0});
+  waitStreams("p2-p2p-bwd-before-destroy", rank, {s0});
   CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
   CHECK(hRegOut[0] == static_cast<float>(nextPeer + 1) && hRegOut[kRegFloats - 1] == static_cast<float>(nextPeer + 1));
 
   // Also drive an AllReduce over the registered buffers (exercises NVLS UB when NCCL_NVLS_UB_SIZE > 0).
   NCCL(ncclAllReduce(regSend, regRecv, kRegFloats, ncclFloat, ncclSum, F, s0));
-  waitStreams("p2-ar-before-detach", rank, {s0});
+  waitStreams("p2-ar-before-destroy", rank, {s0});
   float expectedSum = static_cast<float>(nranks * (nranks + 1) / 2);
   CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
   CHECK(hRegOut[0] == expectedSum && hRegOut[kRegFloats - 1] == expectedSum);
 
   auto* internalRegSend = reinterpret_cast<struct ncclReg*>(hSend);
   auto* internalRegRecv = reinterpret_cast<struct ncclReg*>(hRecv);
-  uint32_t stateBeforeDetach = internalRegSend->state | internalRegRecv->state;
-  CHECK(internalRegSend->state != 0 && internalRegRecv->state != 0);
-
-  // Collective detach / rebuild of F onto standalone resources.
-  NCCL(ncclDeviceFabricDetachComm(F));
-  CHECK(!F->fabricBound);
+  uint32_t sendState = internalRegSend->state, recvState = internalRegRecv->state;
+  NCCL(ncclAllReduce(regSend, regRecv, kRegFloats, ncclFloat, ncclSum, R1, s1));
+  waitStreams("p2-other-ar", rank, {s1});
+  CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
+  CHECK(hRegOut[0] == expectedSum && hRegOut[kRegFloats - 1] == expectedSum);
+  NCCL(ncclCommDeregister(R1, hOtherSend));
+  NCCL(ncclCommDeregister(R1, hOtherRecv));
+  NCCL(ncclCommDestroy(R1));
   CHECK(internalRegSend->localRefs == 1 && internalRegRecv->localRefs == 1);
-  CHECK(internalRegSend->state == 0 && internalRegRecv->state == 0);
+  CHECK(internalRegSend->state == sendState && internalRegRecv->state == recvState);
 
-  // Re-run P2P and AllReduce on detached F using the preserved user handles.
+  // Reuse the surviving registration and existing proxy connections.
   CUDA(cudaMemsetAsync(regRecv, 0, kRegBytes, s0));
   NCCL(ncclGroupStart());
   NCCL(ncclSend(regSend, kRegFloats, ncclFloat, nextPeer, F, s0));
   NCCL(ncclRecv(regRecv, kRegFloats, ncclFloat, prevPeer, F, s0));
   NCCL(ncclGroupEnd());
-  waitStreams("p2-p2p-after-detach", rank, {s0});
+  waitStreams("p2-p2p-after-destroy", rank, {s0});
   CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
   CHECK(hRegOut[0] == static_cast<float>(prevPeer + 1) && hRegOut[kRegFloats - 1] == static_cast<float>(prevPeer + 1));
 
   NCCL(ncclAllReduce(regSend, regRecv, kRegFloats, ncclFloat, ncclSum, F, s0));
-  waitStreams("p2-ar-after-detach", rank, {s0});
+  waitStreams("p2-ar-after-destroy", rank, {s0});
   CUDA(cudaMemcpy(hRegOut.data(), regRecv, kRegBytes, cudaMemcpyDeviceToHost));
   CHECK(hRegOut[0] == expectedSum && hRegOut[kRegFloats - 1] == expectedSum);
 
-  // Deregister must cleanly release new bindings without crashing in p2pProxyDeregister.
   NCCL(ncclCommDeregister(F, hSend));
   NCCL(ncclCommDeregister(F, hRecv));
   NCCL(ncclMemFree(regSend));
   NCCL(ncclMemFree(regRecv));
-  printf("PHASE2 PASS rank %d (regStateBefore=0x%x)\n", rank, stateBeforeDetach);
+  printf("PHASE2 PASS rank %d (regStateBefore=0x%x)\n", rank, sendState | recvState);
 
   // ---------------------------------------------------------------------------
-  // Phase 3: Shared nvlsResources multimem symmetric window isolation
-  // (both splitShare child and DeviceFabric-bound independent comm).
+  // Phase 3: NVLS symmetric window isolation across independent peers and
+  // an explicit splitShare child.
   // ---------------------------------------------------------------------------
   ncclComm_t S0 = nullptr, F2 = nullptr;
   ncclConfig_t splitCfg = NCCL_CONFIG_INITIALIZER;
   splitCfg.splitShare = 1;
   NCCL(ncclCommSplit(R0, 0, rank, &S0, &splitCfg));
   NCCL(ncclCommInitRank(&F2, nranks, getId(dir, rank, 0, "p3-F2"), rank));
-  if (ncclFabricShareEnabled()) {
-    CHECK(F2->fabricBound);
-  }
+  checkSplitShare(R0, S0);
+  checkIndependent(R0, F2);
 
   if (R0->nvlsSupport && R0->cuMemSupport) {
     constexpr size_t kWinBytes = 2 * 1024 * 1024;
@@ -456,7 +458,7 @@ int main(int argc, char** argv) {
 
     ncclWindow_t win0 = nullptr, win1 = nullptr, winS = nullptr, winF = nullptr;
     NCCL(ncclCommWindowRegister(R0, winBuf0, kWinBytes, &win0, NCCL_WIN_COLL_SYMMETRIC));
-    NCCL(ncclCommWindowRegister(R1, winBuf1, kWinBytes, &win1, NCCL_WIN_COLL_SYMMETRIC));
+    NCCL(ncclCommWindowRegister(F, winBuf1, kWinBytes, &win1, NCCL_WIN_COLL_SYMMETRIC));
     NCCL(ncclCommWindowRegister(S0, winBufS, kWinBytes, &winS, NCCL_WIN_COLL_SYMMETRIC));
     NCCL(ncclCommWindowRegister(F2, winBufF, kWinBytes, &winF, NCCL_WIN_COLL_SYMMETRIC));
 
@@ -470,7 +472,7 @@ int main(int argc, char** argv) {
 
     NCCL(ncclCommWindowDeregister(F2, winF));
     NCCL(ncclCommWindowDeregister(S0, winS));
-    NCCL(ncclCommWindowDeregister(R1, win1));
+    NCCL(ncclCommWindowDeregister(F, win1));
     NCCL(ncclCommWindowDeregister(R0, win0));
     NCCL(ncclMemFree(winBufF));
     NCCL(ncclMemFree(winBufS));
@@ -482,7 +484,6 @@ int main(int argc, char** argv) {
   NCCL(ncclCommDestroy(F2));
   NCCL(ncclCommDestroy(S0));
   NCCL(ncclCommDestroy(F));
-  NCCL(ncclCommDestroy(R1));
   NCCL(ncclCommDestroy(R0));
   CUDA(cudaStreamDestroy(s0));
   CUDA(cudaStreamDestroy(s1));

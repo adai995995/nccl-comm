@@ -12,7 +12,6 @@
 #include "checks.h"
 #include "collectives.h"
 #include "comm.h"
-#include "fabric/ownership.h"
 #include "fabric/p2p_protocol.h"
 #include "config/collconfig.h"
 #include "dev_runtime.h"
@@ -122,7 +121,7 @@ static ncclResult_t postTuneP2pRecordPreconnect(struct ncclComm* comm, int peer,
   (isSendNotRecv ? planner->peers[peer].sendSeen : planner->peers[peer].recvSeen) = true;
   for (int c = 0; c < comm->p2pnChannelsPerPeer; c++) {
     int channelId = ncclP2pChannelForPart(comm->p2pnChannels, base, c);
-    ncclFabricUse(comm, channelId, peer, isSendNotRecv, 1);
+    ncclRecordConnectorUse(comm, channelId, peer, isSendNotRecv, 1);
 
     // P2P uses only 1 connector. The send/recv connector is shared among split
     // shared comms, so set hasSeen to avoid duplicate connection setup if user
@@ -724,9 +723,6 @@ static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm)
   if (!comm->runtimeConn) return ncclSuccess;
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
   bool upgrade = false;
-#ifdef NCCL_P2P_CREDITS
-  ncclP2pRequirePrivateRing(comm, algoNeedConnect);
-#endif
   ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, algoNeedConnect, &upgrade);
   if (comm->initAlgoChannels[NCCL_ALGO_RING] && !upgrade) return ncclSuccess;
   comm->initAlgoChannels[NCCL_ALGO_RING] = true;

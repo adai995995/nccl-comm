@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "buffer_prepare.h"
-#include "p2p_pool.h"
 #include <atomic>
 #include <cassert>
 #include <thread>
@@ -19,24 +18,21 @@ static void coverage() {
   page.publish();
   page.publish();
   assert(device.snapshot().resident == 48 && device.snapshot().commits == 1);
-  ncclP2pPoolPlan plan = {4, 4};
-  ncclBufferReservation capped(device, {ncclPrepareP2p, 16, 4, 1, 0, plan.headroom()});
+  ncclBufferReservation capped(device, {ncclPrepareP2p, 16, 4, 1, 0, 0});
   assert(!capped.grow && capped.uncovered == 3);
-  assert(plan.reserve(0x70, capped.grow) == 0);
   ncclBufferReservation exact(device, {ncclPrepareP2p, 16, 4, 4, 0, 0});
-  ncclBufferReservation queued(device, {ncclPrepareNet, 16, 1, 0, 1, 1});
-  assert(!exact.grow && !exact.uncovered && !queued.grow && !queued.uncovered);
-  ncclPreparedPage alias = {};
-  ncclBufferReservation mixed(device, {ncclPrepareAlias, 16, 3, 0, 2, 3});
+  assert(!exact.grow && !exact.uncovered);
+  ncclPreparedPage tx = {};
+  ncclBufferReservation mixed(device, {ncclPrepareNetSend, 16, 1, 0, 0, 1});
   assert(mixed.grow == 1 && !mixed.uncovered);
-  mixed.attach(alias);
-  alias.publish();
+  mixed.attach(tx);
+  tx.publish();
   auto s = device.snapshot();
-  assert(s.resident == 64 && s.peak == 64 && s.bound == 6 && s.ordered == 3);
-  assert(s.byKind[ncclPrepareP2p] == 48 && s.byKind[ncclPrepareAlias] == 16);
+  assert(s.resident == 64 && s.peak == 64 && s.bound == 6 && s.ordered == 0);
+  assert(s.byKind[ncclPrepareP2p] == 48 && s.byKind[ncclPrepareNetSend] == 16);
   page.retire();
   page.retire();
-  alias.retire();
+  tx.retire();
   assert(device.snapshot().resident == 0 && device.snapshot().releases == 2);
 }
 
@@ -54,15 +50,15 @@ static void rollback() {
     ncclBufferReservation blocked(device, remote), independent(other, remote);
     assert(blocked.uncovered == 1 && independent.grow == 1);
   }
-  rejected.retire(); // No ACK. The capacity is again available to NET.
+  rejected.retire(); // Failed setup returns the capacity to NET.
   assert(device.snapshot().pending == 0 && device.snapshot().cancels == 2);
   ncclPreparedPage accepted = {};
   ncclBufferReservation retry(device, remote);
   assert(retry.grow == 1);
   retry.attach(accepted);
   accepted.publish();
-  ncclBufferReservation hit(device, {ncclPrepareNet, 64, 1, 0, 1, 1});
-  assert(hit.uncovered == 0 && !hit.grow);
+  ncclBufferReservation distinct(device, remote);
+  assert(distinct.uncovered == 1 && !distinct.grow);
   ncclBufferReservation blocked(device, {ncclPrepareP2p, 32, 2, 0, 0, 2});
   assert(!blocked.grow && blocked.uncovered == 2);
   assert(device.snapshot().byKind[ncclPrepareNet] == 64);
@@ -91,7 +87,7 @@ int main() {
   rollback();
   race();
   ncclBufferPreparation device;
-  ncclBufferReservation huge(device, {ncclPrepareAlias, SIZE_MAX, 2, 0, 0, 2});
+  ncclBufferReservation huge(device, {ncclPrepareNetSend, SIZE_MAX, 2, 0, 0, 2});
   ncclBufferReservation invalid(device, {ncclPrepareP2p, 64, 1, 0, 1, 0});
   ncclBufferReservation empty(device, {ncclPrepareNet, 0, 1, 0, 0, 1});
   assert(huge.uncovered == 2 && invalid.uncovered == 1 && empty.uncovered == 1);

@@ -10,7 +10,6 @@
 #include "gdrwrap.h"
 #include "transport.h"
 #include "fabric/channel_slab.h"
-#include "fabric/device_fabric.h"
 
 int ncclClampChannels(int nChannels, int minChannels, int maxChannels) {
   return std::min(std::max(nChannels, minChannels), maxChannels);
@@ -93,17 +92,7 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
 
   struct ncclSharedResources* sharedRes = comm->sharedRes;
 
-  if (sharedRes->dynamicPeers) {
-    if (!comm->devMetaSlab || !comm->peerIds) return ncclInternalError;
-    channel->peers = ncclMemoryStackAlloc<struct ncclChannelPeer*>(&comm->memPermanent, nPeers);
-    NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
-    cudaStream_t stream;
-    auto graph = ncclCudaGraphNone(comm->config.graphUsageMode);
-    NCCLCHECK(ncclStrongStreamAcquire(graph, &comm->exec->deviceStream, false, &stream));
-    ncclResult_t result = ncclFabricChannelPeers(comm, channelId, channel->peers, channel->devPeersHostPtr, stream);
-    NCCLCHECK(ncclStrongStreamRelease(graph, &comm->exec->deviceStream, false));
-    NCCLCHECK(result);
-  } else if (channel->peers == NULL) {
+  if (channel->peers == NULL) {
     // The extra on nRanks+1 is for collnet root (i.e. network)
     // Allocate everything related to sharedRes with ncclCalloc as this can be
     // shared between communicators hence should not be tied to comm.
@@ -124,11 +113,9 @@ ncclResult_t initChannel(struct ncclComm* comm, int channelId) {
     struct ncclCommDevMetaSlab* slab = comm->devMetaSlab;
     channel->devPeers = (struct ncclDevChannelPeer**)(slab->devBase + slab->offChanDevPeers[channelId]);
     channel->devRingUserRanks = (int*)(slab->devBase + slab->offChanRingUserRanks[channelId]);
-    if (!sharedRes->dynamicPeers) {
-      NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
-      for (int r = 0; r < nRanks; r++) {
-        channel->devPeersHostPtr[r] = comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r];
-      }
+    NCCLCHECK(ncclCalloc(&channel->devPeersHostPtr, nPeers));
+    for (int r = 0; r < nRanks; r++) {
+      channel->devPeersHostPtr[r] = comm->sharedRes->devPeers[channelId] + comm->topParentRanks[r];
     }
     if (slab->hostStaging == nullptr) {
       cudaStream_t deviceStream;
@@ -250,37 +237,6 @@ ncclResult_t initNvlsChannel(struct ncclComm* comm, int channelId, struct ncclCo
                                     /*concurrent=*/false));
   NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
 
-  return ncclSuccess;
-}
-
-ncclResult_t initNvlsChannelFromFabric(struct ncclComm* comm, int channelId, struct ncclChannelPeer* ownerPeers,
-                                       struct ncclDevChannelPeer* ownerDevPeers, const int* slotMap) {
-  struct ncclChannel* channel = &comm->channels[channelId];
-  if (channel->nvlsPeers != NULL) return ncclSuccess;
-  if (channel->id == -1) NCCLCHECK(initChannel(comm, channelId));
-
-  int nvlsRanks = comm->localRanks;
-  channel->nvlsPeers = ownerPeers;
-  channel->nvlsDevPeers = ownerDevPeers;
-  for (int r = 0; r < nvlsRanks; ++r) {
-    int tr = slotMap[r];
-    channel->peers[comm->nRanks + 1 + r] = ownerPeers + tr;
-    channel->devPeersHostPtr[comm->nRanks + 1 + r] = ownerDevPeers + tr;
-    ncclAtomicRefCountIncrement(&ownerPeers[tr].refCount);
-  }
-  if (comm->devMetaSlab == nullptr || comm->devMetaSlab->hostStaging == nullptr) {
-    cudaStream_t deviceStream;
-    NCCLCHECK(ncclStrongStreamAcquire(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
-                                      /*concurrent=*/false, &deviceStream));
-    for (int r = 0; r < nvlsRanks; ++r) {
-      uintptr_t addr = (uintptr_t)channel->devPeersHostPtr[comm->nRanks + 1 + r];
-      NCCLCHECK(ncclCudaMemcpyAsync((uintptr_t*)(channel->devPeers + comm->nRanks + 1 + r), (uintptr_t*)&addr, 1,
-                                    deviceStream));
-    }
-    NCCLCHECK(ncclStrongStreamRelease(ncclCudaGraphNone(comm->config.graphUsageMode), &comm->exec->deviceStream,
-                                      /*concurrent=*/false));
-    NCCLCHECK(ncclStrongStreamSynchronize(&comm->exec->deviceStream));
-  }
   return ncclSuccess;
 }
 

@@ -4,7 +4,7 @@
 void ncclCommRegistry::begin(ncclCommRegistryEntry* e, uint64_t hash, int rank, int nRanks) {
   std::lock_guard<std::mutex> guard(mutex);
   if (e->row.state != ncclCommSnapshot::Detached) return;
-  e->row = {nextComm++, hash, 0, rank, nRanks, 0, 0, 0, ncclCommSnapshot::Preparing};
+  e->row = {nextComm++, hash, 0, rank, nRanks, 0, 0, ncclCommSnapshot::Preparing};
   e->prev = nullptr;
   e->next = head;
   if (head) head->prev = e;
@@ -12,23 +12,14 @@ void ncclCommRegistry::begin(ncclCommRegistryEntry* e, uint64_t hash, int rank, 
   ++count;
 }
 
-void ncclCommRegistry::publish(ncclCommRegistryEntry* e, uint64_t* resourceId, int localRanks, int nNodes,
-                               int fabricSlot) {
+void ncclCommRegistry::publish(ncclCommRegistryEntry* e, uint64_t* resourceId, int localRanks, int nNodes) {
   std::lock_guard<std::mutex> guard(mutex);
   if (e->row.state != ncclCommSnapshot::Preparing) return;
   if (*resourceId == 0) *resourceId = nextResource++;
   e->row.resourceId = *resourceId;
   e->row.localRanks = localRanks;
   e->row.nNodes = nNodes;
-  e->row.fabricSlot = fabricSlot;
   e->row.state = ncclCommSnapshot::Ready;
-}
-
-void ncclCommRegistry::unbind(ncclCommRegistryEntry* e) {
-  std::lock_guard<std::mutex> guard(mutex);
-  if (e->row.state == ncclCommSnapshot::Ready) e->row.state = ncclCommSnapshot::Preparing;
-  e->row.resourceId = 0;
-  e->row.fabricSlot = 0;
 }
 
 void ncclCommRegistry::retire(ncclCommRegistryEntry* e) {

@@ -1,4 +1,4 @@
-# Elastic buffer pool workload
+# Multi-communicator submission workload
 
 This standalone AllReduce driver uses two GPU hosts and one process per GPU.
 Every process takes part in every round. No MPI, CUDA compiler, local package
@@ -52,15 +52,28 @@ Replay skips `group` because graph launches have no common NCCL group call.
 Graph-only runs prime connections with eager calls before capture. For a cold
 start use a fresh eager process and put the desired size first. Capacity can
 persist between stages and sizes, including across the transition from eager
-to graph. Run burst before group in a separate process to test growth without
-prior grouped submissions.
+to graph. Run burst before group in a separate process to check for
+order effects.
 
 Every validation round uses a new data pattern derived from rank, communicator,
 phase, and element index. The warmup, timed, and bandwidth batches each use
 their own pattern. All output elements are checked after each batch outside
 the timed interval. A successful process prints a PASS line after teardown.
 
+## Optional overlap capture
+
+Link `gpu_audit.cc` into a separate copy of the driver with CUPTI headers
+and `-lcupti`. Set `GPU_AUDIT_FILE` to a new path per process. Collect
+concurrent kernel activity only in these short diagnostic runs. Check for
+dropped or invalid records and count intersecting device intervals during
+the timed phase on each GPU. Keep uninstrumented runs for latency and bandwidth.
+
 ## Measurements
+
+* The `init` row has two host-clock readings. `submit_us` ends at return
+  from `ncclCommInitRank` and `us` ends after device synchronization.
+  Both exclude unique-ID generation, exchange, rank alignment and memory sampling.
+  Compare the slowest rank at each communicator index across builds.
 
 * `bytes_delta` on init, first, warm, timing, bw, capture, and destroy rows
   comes from synchronized device memory snapshots relative to the state after
@@ -69,8 +82,8 @@ the timed interval. A successful process prints a PASS line after teardown.
   library allocation records separately for physical buffer attribution.
 * `first_one` gives the first synchronized wall time per domain in serial stages.
   `first` gives the first full batch time for each stage. A first observation
-  includes any new paths encountered at that point. It cannot isolate expansion
-  cost without a matched control.
+  includes any new paths encountered at that point. Use a matched control to separate
+  setup cost from steady execution.
 * `stream` gives elapsed CUDA event time in microseconds on each domain stream.
   It includes queuing and dependencies. Grouped markers surround the common
   submission. Their host submit field is -1 because only a batch cost exists.
@@ -88,65 +101,28 @@ the timed interval. A successful process prints a PASS line after teardown.
 
 ## Checking independent execution
 
-Ordinary communicators in one Fabric slot share the endpoint directory,
-allocator and proxy service. Each has its own execution streams, events,
-logical connectors and data ranges. Explicit resource-sharing children
-keep the parent execution group. A shared control page allocates different
-offsets for each direct interprocess cuMem write connector.
+Ordinary communicators use independent execution streams, events, proxy
+services, connector controls and data ranges. Explicit sharing children
+keep the parent execution group. A CUDA context provides the common page
+directory. Eligible direct interprocess cuMem writes pack each connector's
+private control header into a separate offset on a context-owned page.
 
-Run the same workload with SHIFT=0 and SHIFT=1, then check concurrent
-kernel activity in a separate profiling run. Compare overlapping time and
-batch completion against upstream and the ordered baseline. Run the
-`independent` mode of `run_correctness.py` to check pointer isolation,
-shared parent execution and lifetime. Match the internal test build's
-`NCCL_P2P_CREDITS` definition to the linked static library.
+Compare `SHIFT=0` and `SHIFT=1` with at least two subgroups. Keep the same
+host launch order across ranks. Compare batch completion against upstream
+and the preceding build. Collect kernel activity separately to measure
+actual overlap. The [independent test](../README.md#independent-communicators)
+checks isolation, explicit parent sharing and lifetime.
 
-## Enabling ordered elastic staging
+## Optional NET staging
 
-The earlier FIFO and alias policies require shared execution. To reproduce
-them, set `NCCL_FABRIC_LEGACY_ORDER=1` on every rank before initialization.
-Leave this option unset to test independent execution with private data.
-The ordered pool options alone cannot enable cross-domain data aliases.
+Set `NCCL_DEVICE_POOL=1` on all ranks to exercise eligible GDR Ring SIMPLE
+FIFOs. Each live connector keeps its own full-size FIFO and registration.
+The context can reuse an idle physical page of the same direction and size
+after closing the previous connection and deregistering its memory. The
+last communicator releases cached pages at context teardown.
 
-
-Set both `NCCL_DEVICE_POOL=1` and `NCCL_ELASTIC_POOL=1` on all ranks.
-For a control set only `NCCL_ELASTIC_POOL=0` on the same build. The
-experimental path requires Linux, CUDA VMM, the built-in IB transport,
-runtime connection and an eligible ordered local GDR FIFO. It requires
-neither P2P credit kernels nor special group names. To isolate the
-mechanism choose Ring and Simple and disable PXN and graph user registration.
-Also test automatic selection without these overrides.
-
-Each ordered direction, channel, producer and peer role starts with one
-complete FIFO. Up to 256 FIFO positions are reserved in virtual address
-space per eligible lane. This ceiling limits address space and carries
-no promise of that much physical memory. A grouped plan supplies the
-smaller of the distinct stream and connector counts as a prefetch bound.
-Outside grouped planning, the proxy can signal contention when another
-stream still owns the base FIFO. A GPU-complete transfer still awaiting
-network retirement can queue without requesting growth.
-
-A worker maps additional backing and registers it for each requesting
-network connection. The proxy can select a ready slice before issuing
-credit or posting a receive. The original ordered queue handles a miss,
-a failed preparation or a saturated bank. Repeated requests at the same
-failed width are suppressed. Growth does not release the strong stream
-or change how many independent fabric slots exist. One lane can have
-multiple live NIC operations even if GPU kernels execute serially.
-Physical slices remain resident until their lane is destroyed. Different
-fabric slots have independent pools. User buffers, LL, LL128 and
-device-initiated network paths do not borrow these extra slices.
-
-For a separate diagnostic, set `NCCL_DEBUG=INFO` and
-`NCCL_DEBUG_SUBSYS=ALLOC`, keep a complete NCCL log per rank, and run:
-
-```sh
-python3 tests/device_context/elastic/audit.py --require-growth "$RUN"/nccl*.log
-```
-
-Use `--no-growth` with an ordered control. The report counts actual
-backing bytes over lane lifetimes, worker tasks and peak simultaneous
-proxy leases per lane. Growth bytes are cumulative allocation traffic.
-They equal additional residency only while all observed lanes remain
-live. Workspace and CUDA runtime memory are measured separately by
-the benchmark. Collect production timings with diagnostics disabled.
+Use `NCCL_DEVICE_POOL=0` in a fresh process as a control. Both runs use
+independent progress and the same native protocol sizes. The stages in
+this benchmark keep all communicators live. Varying submission width tests
+concurrency, while the [integration test](../integrated/README.md) covers
+teardown and recreation.

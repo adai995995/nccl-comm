@@ -10,7 +10,6 @@ struct ncclCommSnapshot {
   enum State { Detached, Preparing, Ready, Retiring };
   uint64_t localId, commHash, resourceId;
   int rank, nRanks, localRanks, nNodes;
-  int fabricSlot; // One-based. Zero means no Fabric binding.
   int state;
 };
 
@@ -24,8 +23,7 @@ class ncclCommRegistry {
 public:
   void begin(ncclCommRegistryEntry* e, uint64_t hash, int rank, int nRanks);
   // resourceId belongs to the shared resource instance. Access it only here.
-  void publish(ncclCommRegistryEntry* e, uint64_t* resourceId, int localRanks, int nNodes, int fabricSlot);
-  void unbind(ncclCommRegistryEntry* e);
+  void publish(ncclCommRegistryEntry* e, uint64_t* resourceId, int localRanks, int nNodes);
   void retire(ncclCommRegistryEntry* e);
   void remove(ncclCommRegistryEntry* e);
 

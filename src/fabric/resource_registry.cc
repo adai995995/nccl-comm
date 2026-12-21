@@ -8,14 +8,14 @@ bool ncclResourceRegistry::use(uint64_t localId, ncclConnector* connector, Edge 
   std::lock_guard<std::mutex> guard(mutex);
   auto& c = connections[connector];
   if (!c.id) c.id = nextConnection++;
-  return domains[localId].edges.emplace(connector, edge).second;
+  return domains[localId].emplace(connector, edge).second;
 }
 
 ncclResourceRegistry::Dependencies ncclResourceRegistry::take(uint64_t localId) {
   std::lock_guard<std::mutex> guard(mutex);
   auto it = domains.find(localId);
   if (it == domains.end()) return {};
-  auto edges = std::move(it->second.edges);
+  auto edges = std::move(it->second);
   domains.erase(it);
   return edges;
 }
@@ -47,17 +47,12 @@ void ncclResourceRegistry::release(uint64_t id) {
 }
 
 void ncclResourceRegistry::bind(const void* connector, uint64_t id, int protocol, size_t offset,
-                                size_t bytes, uint64_t localId, bool candidate) {
+                                size_t bytes) {
   if (!connector || !bytes) return;
   std::lock_guard<std::mutex> guard(mutex);
   auto p = pages.find(id);
   if (p == pages.end() || offset > p->second.requested || bytes > p->second.requested - offset) return;
-  Range value{id, protocol, offset, bytes, candidate};
-  if (localId) {
-    // An alias offer may be accepted before the connection is requested.
-    domains[localId].aliases[connector] = value;
-    return;
-  }
+  Range value{id, protocol, offset, bytes};
   auto& ranges = connections[connector].ranges;
   for (auto& r : ranges) {
     if (r.protocol == protocol) {
@@ -93,28 +88,23 @@ size_t ncclResourceRegistry::snapshot(const ncclCommRegistry& comms, ncclResourc
       if (!comm.resourceId) continue;
       auto it = domains.find(comm.localId);
       if (it == domains.end()) continue;
-      const Domain& d = it->second;
-      for (const auto& item : d.edges) {
+      for (const auto& item : it->second) {
         auto pos = connections.find(item.first);
         if (pos == connections.end()) continue;
         const Connection& conn = pos->second;
         const Edge& e = item.second;
         ncclResourceRow row{comm.localId, comm.resourceId, conn.id, 0, 0, 0, 0, 0, Unknown,
                             e.channel, e.physicalPeer, int(e.send), e.index, -1, 0};
-        auto range = [&](const Range& r) {
+        for (const auto& r : conn.ranges) {
           auto p = pages.find(r.page);
-          if (p == pages.end()) return;
+          if (p == pages.end()) continue;
           row.pageId = r.page;
           row.kind = p->second.kind;
           row.offset = r.offset;
           row.bytes = r.bytes;
           row.protocol = r.protocol;
-          row.candidate = r.candidate;
           emit(row);
-        };
-        for (const auto& r : conn.ranges) range(r);
-        auto alias = d.aliases.find(item.first);
-        if (alias != d.aliases.end()) range(alias->second);
+        }
         if (!row.pageId) emit(row);
       }
     }

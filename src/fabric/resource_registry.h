@@ -17,20 +17,21 @@ class ncclCommRegistry;
 struct ncclResourceRow {
   uint64_t localId, resourceId, connectionId, pageId;
   size_t requested, mapped, offset, bytes;
-  int kind, channel, peer, send, index, protocol, candidate;
+  int kind, channel, peer, send, index, protocol, candidate; // Last column reserved for old traces.
 };
 
 class ncclResourceRegistry {
 public:
-  enum Kind { Unknown = -1, P2p, Alias, NetPool, NetSend, NetRecv, NetSendPool };
+  // Preserve the numeric NET identifiers in existing host traces.
+  enum Kind { Unknown = -1, P2p, NetPool = 2, NetSend, NetRecv, NetSendPool };
   struct Edge {
-    int peer, channel; // Communicator rank is needed for negotiated teardown.
+    int peer, channel; // Peer rank in this communicator.
     bool send;
     int index, physicalPeer; // Physical peer is scoped to this resource instance.
   };
   using Dependencies = std::unordered_map<ncclConnector*, Edge>;
 
-  // One dependency set, also consumed by the optional Fabric reclaim path.
+  // Record only connectors used by this communicator.
   bool use(uint64_t localId, ncclConnector* connector, Edge edge);
   Dependencies take(uint64_t localId);
   void disconnect(const void* connector);
@@ -38,10 +39,7 @@ public:
   void addPage(uint64_t id, Kind kind, size_t requested);
   uint64_t addNetBank(bool send, size_t requested, size_t mapped);
   void release(uint64_t id);
-  // A scoped binding belongs to the specified domain only, even when other
-  // domains share the connector. A candidate is not an active device lease.
-  void bind(const void* connector, uint64_t id, int protocol, size_t offset, size_t bytes,
-            uint64_t localId = 0, bool candidate = false);
+  void bind(const void* connector, uint64_t id, int protocol, size_t offset, size_t bytes);
 
   // Resolve the complete schedule under a single lock. The caller holds
   // this comm alive. No registry iterators or connector pointers survive.
@@ -55,8 +53,8 @@ public:
         auto* c = b.connector;
         b.connector = nullptr;
         if (domain == domains.end()) continue;
-        auto edge = domain->second.edges.find(c);
-        if (edge == domain->second.edges.end()) continue;
+        auto edge = domain->second.find(c);
+        if (edge == domain->second.end()) continue;
         const Edge& e = edge->second;
         if (b.peer != e.peer || b.channel != e.channel || b.send != e.send || b.index != e.index) continue;
         auto pos = connections.find(c);
@@ -64,16 +62,8 @@ public:
         b.connectionId = pos->second.id;
         if (b.type != ncclBufferBinding::Unknown) continue;
         const Range* match = nullptr;
-        if (b.alias) {
-          // Never substitute a connector's regular FIFO for a missing
-          // domain-specific alias, or another domain's offer.
-          auto alias = domain->second.aliases.find(c);
-          if (alias != domain->second.aliases.end() && alias->second.protocol == b.protocol)
-            match = &alias->second;
-        } else {
-          for (const auto& r : pos->second.ranges)
-            if (r.protocol == b.protocol) { match = &r; break; }
-        }
+        for (const auto& r : pos->second.ranges)
+          if (r.protocol == b.protocol) { match = &r; break; }
         if (!match) continue;
         auto page = pages.find(match->page);
         if (page == pages.end()) continue;
@@ -81,7 +71,7 @@ public:
         b.kind = page->second.kind;
         b.offset = match->offset;
         b.bytes = match->bytes;
-        b.type = match->candidate ? ncclBufferBinding::Candidate : ncclBufferBinding::Range;
+        b.type = ncclBufferBinding::Range;
       }
     }
   }
@@ -99,15 +89,10 @@ private:
     uint64_t page;
     int protocol;
     size_t offset, bytes;
-    bool candidate;
   };
   struct Connection {
     uint64_t id = 0;
     std::vector<Range> ranges;
-  };
-  struct Domain {
-    Dependencies edges;
-    std::unordered_map<const void*, Range> aliases;
   };
   mutable std::mutex mutex;
   // Prepared page IDs use the reservation sequence. NET banks have their
@@ -115,5 +100,5 @@ private:
   uint64_t nextBank = (uint64_t(1) << 63), nextConnection = 1;
   std::unordered_map<uint64_t, Page> pages;
   std::unordered_map<const void*, Connection> connections;
-  std::unordered_map<uint64_t, Domain> domains;
+  std::unordered_map<uint64_t, Dependencies> domains;
 };
