@@ -1086,41 +1086,45 @@ static ncclResult_t finishNetMap(ncclProxyState* proxyState, ncclProxyConnection
   return ncclSuccess;
 }
 
-static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int cuda, int tpLocalRank, int type,
-                                         int sameProcess, int channelId, int nChannels, char** gpuPtr, char** cpuPtr,
-                                         ssize_t* size, ncclIpcDesc* ipcDesc, struct ncclProxyConnection* connection) {
+// SharedInit and Connect run on the proxy service thread. Preserve the
+// producer's channel capacity even when a PXN proxy has a different local view.
+static ncclResult_t sharedNetBufferState(ncclProxyState* proxyState, int index, int type, int nChannels,
+                                         ncclProxySharedP2p** result) {
+  if (index < 0 || index >= proxyState->tpLocalnRanks) return ncclInternalError;
+  auto* progress = &proxyState->progressState;
+  if (!progress->localPeers) NCCLCHECK(ncclCalloc(&progress->localPeers, proxyState->tpLocalnRanks));
+  auto** peers = progress->localPeers;
+  if (!peers[index]) NCCLCHECK(ncclCalloc(peers + index, 1));
+  auto* state = type == 0 ? &peers[index]->send : &peers[index]->recv;
+  if (!state->size) state->size = (ssize_t)nChannels * NCCL_SHARED_STEPS * proxyState->p2pChunkSize;
+  *result = state;
+  return ncclSuccess;
+}
+
+// Only a real connector knows whether the shared bank belongs on the device
+// or in pinned host memory. Materialize it before registration and publication.
+static ncclResult_t sharedNetBuffersInit(ncclProxyState* proxyState, int cuda, int index, int type, int sameProcess,
+                                         int channelId, connectMapMem* mem, ncclProxyConnection* connection) {
   if (cuda == 0 && sameProcess == 0) {
     WARN("PXN should not use host buffers for data");
     return ncclInternalError;
   }
-  if (channelId < 0 || channelId >= MAXCHANNELS || tpLocalRank < 0 || tpLocalRank >= proxyState->tpLocalnRanks)
-    return ncclInternalError;
-  int index = tpLocalRank;
-  struct ncclProxyProgressState* progressState = &proxyState->progressState;
-  if (progressState->localPeers == NULL) {
-    NCCLCHECK(ncclCalloc(&progressState->localPeers, proxyState->tpLocalnRanks));
-  }
-  struct ncclProxyPeer** localPeers = progressState->localPeers;
-  if (localPeers[index] == NULL) NCCLCHECK(ncclCalloc(localPeers + index, 1));
-  struct ncclProxyPeer* peer = localPeers[index];
-  struct ncclProxySharedP2p* state = type == 0 ? &peer->send : &peer->recv;
-  if (gpuPtr) connection->proxyAppendPtr = state->proxyAppend + channelId;
-  if (state->size == 0) {
-    state->size = (ssize_t)nChannels * NCCL_SHARED_STEPS * proxyState->p2pChunkSize;
-  }
-
-  if (size) *size = state->size;
-
+  if (channelId < 0 || channelId >= MAXCHANNELS) return ncclInternalError;
+  ncclProxySharedP2p* state;
+  NCCLCHECK(sharedNetBufferState(proxyState, index, type, proxyState->p2pnChannels, &state));
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
   const bool created = cuda && !state->cudaBuff;
 #endif
   if (cuda && state->cudaBuff == NULL) {
+    // Failed IPC export must not publish a stale pointer to the next connector.
+    char* buffer = nullptr;
     if (sameProcess == 0 || ncclCuMemEnable()) {
-      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&state->cudaBuff,
+      NCCLCHECK(ncclP2pAllocateShareableBuffer(state->size, 0, &state->ipcDesc, (void**)&buffer,
                                                -1, proxyState->memManager, ncclMemPersist));
     } else {
-      NCCLCHECK(ncclCudaCalloc(&state->cudaBuff, state->size, proxyState->memManager));
+      NCCLCHECK(ncclCudaCalloc(&buffer, state->size, proxyState->memManager));
     }
+    state->cudaBuff = buffer;
     const size_t bytes = netBufferBytes(state->cudaBuff, state->size, proxyState->bufferManager != nullptr);
     logNetOwner("alloc", proxyState, connection, channelId, index, state->cudaBuff, state->size, bytes);
     if (proxyState->bufferManager) {
@@ -1132,15 +1136,14 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
     }
   }
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
-  // SharedInit can allocate a bank before any connector has a pointer to it.
-  // Account once on allocation. A later publication invalidates any idle claim.
-  if (cuda && (created || gpuPtr)) {
+  // Count physical storage only on the first publication.
+  if (cuda) {
     auto& files = NetFootprint::output();
     if (files.shared) {
       size_t bytes = created ? netBufferBytes(state->cudaBuff, state->size, true) : 0;
       if (fprintf(files.shared, "%d,%d,%zu,%zu,%d\n", proxyState->cudaDev, int(type == 0),
                   created ? size_t(state->size) : 0, created && !bytes ? size_t(state->size) : bytes,
-                  int(gpuPtr != nullptr)) < 0 || fflush(files.shared))
+                  1) < 0 || fflush(files.shared))
         WARN("Incomplete NET shared footprint trace");
     }
   }
@@ -1148,9 +1151,11 @@ static ncclResult_t sharedNetBuffersInit(struct ncclProxyState* proxyState, int 
   if (!cuda && state->hostBuff == NULL) {
     NCCLCHECK(ncclCudaHostCalloc(&state->hostBuff, state->size));
   }
-  if (cpuPtr) *cpuPtr = cuda ? state->cudaBuff : state->hostBuff;
-  if (gpuPtr) *gpuPtr = (cpuPtr && sameProcess) ? *cpuPtr : NULL;
-  if (ipcDesc) memcpy(ipcDesc, &state->ipcDesc, sizeof(state->ipcDesc));
+  mem->size = state->size;
+  mem->cpuPtr = cuda ? state->cudaBuff : state->hostBuff;
+  mem->gpuPtr = sameProcess ? mem->cpuPtr : nullptr;
+  if (type == 0) memcpy(&mem->ipcDesc, &state->ipcDesc, sizeof(state->ipcDesc));
+  connection->proxyAppendPtr = state->proxyAppend + channelId;
   state->refcount++;
   return ncclSuccess;
 }
@@ -1198,9 +1203,15 @@ static ncclResult_t sharedNetBuffersDestroy(struct ncclProxyState* proxyState, i
 
 static ncclResult_t proxySharedInit(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState,
                                     int nChannels) {
-  // Preconnect the first page. Dynamic peers materialize further pages on first use.
-  NCCLCHECK(sharedNetBuffersInit(proxyState, 1, connection->tpLocalRank, 0, connection->sameProcess, 0, nChannels,
-                                 NULL, NULL, NULL, NULL, connection));
+  // This connection holds a reference until proxy teardown, even if no
+  // Send/Recv ever requests a physical buffer.
+  ncclProxySharedP2p* state;
+  NCCLCHECK(sharedNetBufferState(proxyState, connection->tpLocalRank, connection->send ? 0 : 1, nChannels, &state));
+  state->refcount++;
+#ifdef NCCL_BUFFER_FOOTPRINT_TRACE
+  // A header-only file distinguishes zero allocations from a missing trace.
+  NetFootprint::output();
+#endif
   return ncclSuccess;
 }
 
@@ -1417,8 +1428,7 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
     int bank = resources->useGdr ? NCCL_NET_MAP_SHARED_DEVMEM : NCCL_NET_MAP_SHARED_HOSTMEM;
     struct connectMapMem* mapMem = map->mems + bank;
     NCCLCHECK(sharedNetBuffersInit(proxyState, resources->useGdr, resources->tpLocalRank, 0, map->sameProcess,
-                                   resources->channelId, proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr,
-                                   &mapMem->size, &mapMem->ipcDesc, connection));
+                                   resources->channelId, mapMem, connection));
     resources->buffSizes[NCCL_PROTO_SIMPLE] = mapMem->size;
 
     if (proxyState->allocP2pNetLLBuffers) {
@@ -1608,8 +1618,7 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
     int bank = resources->useGdr ? NCCL_NET_MAP_SHARED_DEVMEM : NCCL_NET_MAP_SHARED_HOSTMEM;
     struct connectMapMem* mapMem = map->mems + bank;
     NCCLCHECK(sharedNetBuffersInit(proxyState, resources->useGdr, resources->tpLocalRank, 1, 1,
-                                   resources->channelId, proxyState->p2pnChannels, &mapMem->gpuPtr, &mapMem->cpuPtr,
-                                   &mapMem->size, NULL, connection));
+                                   resources->channelId, mapMem, connection));
     resources->buffSizes[NCCL_PROTO_SIMPLE] = mapMem->size;
     NCCL_NET_MAP_ADD_POINTER(map, 1, resources->useGdr ? 1 : 0, mapMem->size, buffs[NCCL_PROTO_SIMPLE]);
   }
@@ -1704,7 +1713,7 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
 static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
   if (connection->state == connSharedInitialized) {
-    // NVB Preconnect
+    // SharedInit holds a metadata reference.
     NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 0, 0, connection));
     return ncclSuccess;
   }
@@ -1724,7 +1733,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     struct connectMapMem* mems = resources->map.mems;
     if (resources->map.sameProcess) {
       NCCLCHECK(ncclCudaHostFree(mems[NCCL_NET_MAP_HOSTMEM].cpuPtr));
-    } else {
+    } else if (mems[NCCL_NET_MAP_HOSTMEM].cpuPtr) {
       NCCLCHECK(ncclShmIpcClose(&mems[NCCL_NET_MAP_HOSTMEM].createDesc));
     }
     NCCLCHECK(freeNetBuffer(proxyState, connection, resources->channelId, -1,
@@ -1739,7 +1748,9 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     }
     if (resources->gdrDesc) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
-      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, resources->channelId, connection));
+      // Only a successfully published map acquired a buffer reference.
+      if (connection->proxyAppendPtr)
+        NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 0, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
         auto* comms = proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteRank;
         comms->sendRefCount[resources->channelId]--;
@@ -1776,7 +1787,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
 static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
   if (connection->state == connSharedInitialized) {
-    // NVB Preconnect
+    // SharedInit holds a metadata reference.
     NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 1, 0, connection));
     return ncclSuccess;
   }
@@ -1807,7 +1818,9 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     }
     if (resources->gdrDesc) NCCLCHECK(ncclGdrCudaFree(resources->gdrDesc, proxyState->memManager));
     if (resources->shared) {
-      NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, resources->channelId, connection));
+      // Only a successfully published map acquired a buffer reference.
+      if (connection->proxyAppendPtr)
+        NCCLCHECK(sharedNetBuffersDestroy(proxyState, resources->tpLocalRank, 1, resources->channelId, connection));
       if (resources->maxRecvs > 1 && ncclParamNetSharedComms()) {
         auto* comms = proxyState->progressState.netComms[resources->netDev] + resources->tpRemoteProxyRank;
         comms->recvRefCount[resources->channelId]--;

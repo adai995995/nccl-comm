@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: Apache-2.0
+// bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST]
+// OP is allreduce or pair. The shared directory must be new and private.
+// One process per GPU. Use a dedicated TCP control port and identical arguments on all ranks.
+#include <cuda_runtime.h>
+#include <nccl.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static int rank = -1, world;
+[[noreturn]] static void fail(const char* msg, int line) {
+  fprintf(stderr, "FAIL rank=%d line=%d %s\n", rank, line, msg);
+  _exit(2);
+}
+#define ENSURE(expr) do { if (!(expr)) fail(#expr, __LINE__); } while (0)
+static void check(ncclResult_t s, int line) { if (s != ncclSuccess) fail(ncclGetErrorString(s), line); }
+static void check(cudaError_t s, int line) { if (s != cudaSuccess) fail(cudaGetErrorString(s), line); }
+#define CHECK(call) check((call), __LINE__)
+static int number(const char* arg) {
+  char* end;
+  long v = strtol(arg, &end, 10);
+  ENSURE(*arg && !*end && v >= 0 && v <= 1000000);
+  return int(v);
+}
+static long long nowNs() {
+  timespec t;
+  ENSURE(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+  return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+
+// One control connection per non-root process. No control messages within a timed batch.
+struct Control {
+  std::vector<int> fds;
+  void open(const char* addr, int port) {
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    ENSURE(inet_pton(AF_INET, addr, &sa.sin_addr) == 1);
+    auto endpoint = reinterpret_cast<sockaddr*>(&sa);
+    int one = 1;
+    if (rank == 0) {
+      int s = socket(AF_INET, SOCK_STREAM, 0);
+      ENSURE(s >= 0 && setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0);
+      ENSURE(bind(s, endpoint, sizeof(sa)) == 0 && listen(s, world) == 0);
+      for (int r = 1; r < world; ++r) {
+        int fd = accept(s, nullptr, nullptr);
+        ENSURE(fd >= 0);
+        fds.push_back(fd);
+      }
+      close(s);
+    } else {
+      for (;;) {
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        ENSURE(fd >= 0);
+        if (connect(fd, endpoint, sizeof(sa)) == 0) { fds.push_back(fd); break; }
+        ENSURE(errno == ECONNREFUSED || errno == EINTR);
+        close(fd);
+        usleep(20000);
+      }
+    }
+    for (int fd : fds) ENSURE(setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0);
+  }
+  void barrier() {
+    alarm(240);
+    char b = 1;
+    if (rank) ENSURE(send(fds[0], &b, 1, MSG_NOSIGNAL) == 1);
+    for (int fd : fds) ENSURE(recv(fd, &b, 1, 0) == 1);
+    if (!rank) for (int fd : fds) ENSURE(send(fd, &b, 1, MSG_NOSIGNAL) == 1);
+  }
+  ~Control() { for (int fd : fds) close(fd); }
+};
+
+struct Sample {
+  double wall = 0, gpu = 0, submit = 0;
+};
+static size_t count;
+static bool pairOp;
+static std::vector<float> host;
+struct Domain {
+  int id, n, member;
+  ncclComm_t comm;
+  cudaStream_t stream;
+  cudaEvent_t start, end;
+  float *src, *dst;
+
+  void setup(int index, int size) {
+    id = index + rank / size;
+    n = size;
+    member = rank % n;
+    ENSURE(!pairOp || n % 2 == 0);
+    CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CHECK(cudaEventCreate(&start));
+    CHECK(cudaEventCreate(&end));
+    CHECK(cudaMalloc(reinterpret_cast<void**>(&src), count * sizeof(float)));
+    CHECK(cudaMalloc(reinterpret_cast<void**>(&dst), count * sizeof(float)));
+  }
+  Sample init(Control& ctl, const std::string& dir) {
+    auto path = dir + "/uid." + std::to_string(id);
+    ncclUniqueId uid{};
+    if (!member) {
+      CHECK(ncclGetUniqueId(&uid));
+      std::ofstream out(path, std::ios::binary);
+      out.write(reinterpret_cast<const char*>(&uid), sizeof(uid));
+      out.close();
+      ENSURE(out.good());
+    }
+    ctl.barrier();
+    if (member) {
+      while (!std::ifstream(path, std::ios::binary).read(reinterpret_cast<char*>(&uid), sizeof(uid)))
+        usleep(10000);
+    }
+    ctl.barrier();
+    const auto t = nowNs();
+    CHECK(ncclCommInitRank(&comm, n, uid, member));
+    const auto elapsed = nowNs() - t;
+    if (!member) ENSURE(unlink(path.c_str()) == 0);
+    return {elapsed / 1000.0, 0, 0};
+  }
+  int peer() const { return (member + n / 2) % n; }
+  void enqueue() {
+    if (pairOp) {
+      CHECK(ncclGroupStart());
+      CHECK(ncclSend(src, count, ncclFloat, peer(), comm, stream));
+      CHECK(ncclRecv(dst, count, ncclFloat, peer(), comm, stream));
+      CHECK(ncclGroupEnd());
+    } else {
+      CHECK(ncclAllReduce(src, dst, count, ncclFloat, ncclSum, comm, stream));
+    }
+  }
+  Sample measure(int times = 1) {
+    CHECK(cudaEventRecord(start, stream));
+    const auto t = nowNs();
+    for (int j = 0; j < times; ++j) enqueue();
+    const auto submitted = nowNs();
+    CHECK(cudaEventRecord(end, stream));
+    CHECK(cudaStreamSynchronize(stream));
+    const auto done = nowNs();
+    float ms;
+    CHECK(cudaEventElapsedTime(&ms, start, end));
+    return {(done - t) / 1000.0, double(ms) * 1000.0, (submitted - t) / 1000.0};
+  }
+  int seed(int phase, size_t i) const { return 1 + phase * 8192 + id * 257 + int(i % 251); }
+  void prepare(int phase) {
+    for (size_t j = 0; j < count; ++j) host[j] = float(seed(phase, j) + member);
+    CHECK(cudaMemcpy(src, host.data(), count * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK(cudaMemset(dst, 0, count * sizeof(float)));
+    CHECK(cudaDeviceSynchronize());
+  }
+  void verify(int phase) {
+    CHECK(cudaMemcpy(host.data(), dst, count * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t j = 0; j < count; ++j) {
+      int v = seed(phase, j);
+      v = pairOp ? v + peer() : v * n + n * (n - 1) / 2;
+      if (host[j] != float(v)) {
+        fprintf(stderr,"BAD rank=%d comm=%d phase=%d i=%zu got=%g expected=%d\n", rank, id, phase, j, host[j], v);
+        _exit(3);
+      }
+    }
+  }
+};
+
+static long long memoryDelta() {
+  size_t avail, total;
+  CHECK(cudaMemGetInfo(&avail, &total));
+  static const long long baseline = total - avail;
+  return static_cast<long long>(total - avail) - baseline;
+}
+int main(int argc, char** argv) {
+  ENSURE(argc == 13 || argc == 14);
+  const std::string dir = argv[1], op = argv[7];
+  rank = number(argv[2]);
+  world = number(argv[3]);
+  const int local = number(argv[4]), full = number(argv[5]), half = number(argv[6]), kib = number(argv[8]);
+  const int warm = number(argv[9]), iters = number(argv[10]), port = number(argv[12]);
+  const int burst = argc == 14 ? number(argv[13]) : 64;
+  ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0 && full && full <= 16);
+  ENSURE(half <= 1 && (!half || (world >= 4 && world % 2 == 0)) && iters >= full + half);
+  ENSURE(kib && kib <= 262144 && (op == "pair" || op == "allreduce") && port && port <= 65535);
+  pairOp = op == "pair";
+  count = size_t(kib) * 1024 / sizeof(float);
+  const int n = full + half;
+  alarm(240);
+  Control ctl;
+  ctl.open(argv[11], port);
+  int devices;
+  CHECK(cudaGetDeviceCount(&devices));
+  const int dev = devices == 1 ? 0 : rank % local;
+  CHECK(cudaSetDevice(dev));
+  std::vector<Domain> domains(n);
+  host.resize(count);
+  for (int i = 0; i < n; ++i) {
+    domains[i].setup(i, i < full ? world : world/2);
+    domains[i].prepare(0);
+  }
+  FILE* f = fopen((dir + "/rank" + std::to_string(rank) + ".csv").c_str(), "wx");
+  ENSURE(f);
+  fprintf(f, "rank,device,op,kib,stage,comm,nranks,iteration,wall_us,gpu_us,bytes_delta,submit_us\n");
+  auto save = [&](const char* stage, int i, int it, Sample s, long long mem) {
+    ENSURE(fprintf(f, "%d,%d,%s,%d,%s,%d,%d,%d,%.3f,%.3f,%lld,%.3f\n",rank,dev,op.c_str(),kib,stage,
+                   i < 0 ? -1 : domains[i].id,i < 0 ? world : domains[i].n,it,s.wall,s.gpu,mem,s.submit) > 0);
+  };
+  save("ready",-1,0,{},memoryDelta());
+  for (int i = 0; i < n; ++i) {
+    auto s = domains[i].init(ctl,dir);
+    save("init",i,0,s,memoryDelta());
+  }
+  for (int i = 0; i < n; ++i) {
+    ctl.barrier();
+    auto s = domains[i].measure();
+    save("first",i,0,s,memoryDelta());
+    domains[i].verify(0);
+  }
+  std::vector<Sample> samples(iters);
+  ctl.barrier();
+  auto t = nowNs();
+  for (int i = 0; i < warm; ++i) domains[i % n].measure();
+  save("warm",-1,warm,{(nowNs()-t)/1000.0,0,0},memoryDelta());
+  for (auto& d : domains) d.prepare(1);
+  ctl.barrier();
+  t = nowNs();
+  for (int i = 0; i < iters; ++i) samples[i] = domains[i % n].measure();
+  const double elapsed = (nowNs()-t)/1000.0;
+  long long mem = memoryDelta();
+  for (auto& d : domains) d.verify(1);
+  for (int i = 0; i < iters; ++i) save("steady",i % n,i,samples[i],mem);
+  save("total",-1,iters,{elapsed,0,0},mem);
+  if (burst) for (int i = 0; i < n; ++i) {
+    domains[i].prepare(2);
+    ctl.barrier();
+    auto s = domains[i].measure(burst);
+    save("burst",i,burst,s,memoryDelta());
+    domains[i].verify(2);
+  }
+  ctl.barrier();
+  for (int i = n-1; i >= 0; --i) {
+    auto& d = domains[i];
+    const auto t0 = nowNs();
+    CHECK(ncclCommDestroy(d.comm));
+    const auto dt = nowNs()-t0;
+    save("destroy",i,0,{dt/1000.0,0,0},memoryDelta());
+  }
+  for (auto& d : domains) {
+    CHECK(cudaEventDestroy(d.start));
+    CHECK(cudaEventDestroy(d.end));
+    CHECK(cudaStreamDestroy(d.stream));
+    CHECK(cudaFree(d.src));
+    CHECK(cudaFree(d.dst));
+  }
+  ENSURE(fclose(f) == 0);
+  printf("PASS rank %d\n", rank);
+}
