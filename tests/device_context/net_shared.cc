@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST]
+// bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH]]]
 // OP is allreduce or pair. The shared directory must be new and private.
 // One process per GPU. Use a dedicated TCP control port and identical arguments on all ranks.
 #include <cuda_runtime.h>
@@ -8,6 +8,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -80,7 +81,7 @@ struct Control {
 };
 
 struct Sample {
-  double wall = 0, gpu = 0, submit = 0;
+  double wall = 0, gpu = 0, submit = 0, span = 0, sum = 0;
 };
 static size_t count;
 static bool pairOp;
@@ -91,6 +92,8 @@ struct Domain {
   cudaStream_t stream;
   cudaEvent_t start, end;
   float *src, *dst;
+  cudaGraph_t graph = nullptr;
+  cudaGraphExec_t exec = nullptr;
 
   void setup(int index, int size) {
     id = index + rank / size;
@@ -126,8 +129,15 @@ struct Domain {
     return {elapsed / 1000.0, 0, 0};
   }
   int peer() const { return (member + n / 2) % n; }
+  void capture() {
+    CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    enqueue();
+    CHECK(cudaStreamEndCapture(stream, &graph));
+    CHECK(cudaGraphInstantiateWithFlags(&exec, graph, 0));
+  }
   void enqueue() {
-    if (pairOp) {
+    if (exec) CHECK(cudaGraphLaunch(exec, stream));
+    else if (pairOp) {
       CHECK(ncclGroupStart());
       CHECK(ncclSend(src, count, ncclFloat, peer(), comm, stream));
       CHECK(ncclRecv(dst, count, ncclFloat, peer(), comm, stream));
@@ -135,18 +145,6 @@ struct Domain {
     } else {
       CHECK(ncclAllReduce(src, dst, count, ncclFloat, ncclSum, comm, stream));
     }
-  }
-  Sample measure(int times = 1) {
-    CHECK(cudaEventRecord(start, stream));
-    const auto t = nowNs();
-    for (int j = 0; j < times; ++j) enqueue();
-    const auto submitted = nowNs();
-    CHECK(cudaEventRecord(end, stream));
-    CHECK(cudaStreamSynchronize(stream));
-    const auto done = nowNs();
-    float ms;
-    CHECK(cudaEventElapsedTime(&ms, start, end));
-    return {(done - t) / 1000.0, double(ms) * 1000.0, (submitted - t) / 1000.0};
   }
   int seed(int phase, size_t i) const { return 1 + phase * 8192 + id * 257 + int(i % 251); }
   void prepare(int phase) {
@@ -168,6 +166,40 @@ struct Domain {
   }
 };
 
+// Submit a whole wave before waiting on any stream. Interleave the submissions
+// in a burst so one domain cannot get all of its operations enqueued first.
+static Sample measure(std::vector<Domain>& domains, int first, int width, int times = 1) {
+  auto at = [&](int i) -> Domain& { return domains[(first + i) % domains.size()]; };
+  CHECK(cudaEventRecord(at(0).start, at(0).stream));
+  const auto t = nowNs();
+  for (int j = 0; j < times; ++j) {
+    for (int i = 0; i < width; ++i) {
+      auto& d = at(i);
+      if (!j && i) CHECK(cudaEventRecord(d.start, d.stream));
+      d.enqueue();
+      if (j == times - 1 && i != width - 1) CHECK(cudaEventRecord(d.end, d.stream));
+    }
+  }
+  const auto submitted = nowNs();
+  CHECK(cudaEventRecord(at(width - 1).end, at(width - 1).stream));
+  for (int i = 0; i < width; ++i) CHECK(cudaStreamSynchronize(at(i).stream));
+  const auto done = nowNs();
+  // CUDA event intervals include dispatch and dependency stalls.
+  double earliest = 0, latest = 0, longest = 0, sum = 0;
+  for (int i = 0; i < width; ++i) {
+    float duration, end;
+    CHECK(cudaEventElapsedTime(&duration, at(i).start, at(i).end));
+    if (i) CHECK(cudaEventElapsedTime(&end, at(0).start, at(i).end));
+    else end = duration;
+    earliest = std::min(earliest, double(end) - duration);
+    latest = std::max(latest, double(end));
+    longest = std::max(longest, double(duration));
+    sum += duration;
+  }
+  return {(done - t) / 1000.0, longest * 1000, (submitted - t) / 1000.0,
+          (latest - earliest) * 1000, sum * 1000};
+}
+
 static long long memoryDelta() {
   size_t avail, total;
   CHECK(cudaMemGetInfo(&avail, &total));
@@ -175,14 +207,17 @@ static long long memoryDelta() {
   return static_cast<long long>(total - avail) - baseline;
 }
 int main(int argc, char** argv) {
-  ENSURE(argc == 13 || argc == 14);
+  ENSURE(argc >= 13 && argc <= 16);
   const std::string dir = argv[1], op = argv[7];
   rank = number(argv[2]);
   world = number(argv[3]);
   const int local = number(argv[4]), full = number(argv[5]), half = number(argv[6]), kib = number(argv[8]);
   const int warm = number(argv[9]), iters = number(argv[10]), port = number(argv[12]);
-  const int burst = argc == 14 ? number(argv[13]) : 64;
-  ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0 && full && full <= 16);
+  const int burst = argc >= 14 ? number(argv[13]) : 64;
+  const int width = argc >= 15 ? number(argv[14]) : 1;
+  const int graph = argc >= 16 ? number(argv[15]) : 0;
+  ENSURE(width >= 1 && width <= full + half && graph <= 1);
+  ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0 && full && full <= 64);
   ENSURE(half <= 1 && (!half || (world >= 4 && world % 2 == 0)) && iters >= full + half);
   ENSURE(kib && kib <= 262144 && (op == "pair" || op == "allreduce") && port && port <= 65535);
   pairOp = op == "pair";
@@ -203,10 +238,11 @@ int main(int argc, char** argv) {
   }
   FILE* f = fopen((dir + "/rank" + std::to_string(rank) + ".csv").c_str(), "wx");
   ENSURE(f);
-  fprintf(f, "rank,device,op,kib,stage,comm,nranks,iteration,wall_us,gpu_us,bytes_delta,submit_us\n");
+  fprintf(f, "rank,device,op,kib,stage,comm,nranks,iteration,wall_us,gpu_us,bytes_delta,submit_us,width,graph,event_span_us,event_sum_us\n");
   auto save = [&](const char* stage, int i, int it, Sample s, long long mem) {
-    ENSURE(fprintf(f, "%d,%d,%s,%d,%s,%d,%d,%d,%.3f,%.3f,%lld,%.3f\n",rank,dev,op.c_str(),kib,stage,
-                   i < 0 ? -1 : domains[i].id,i < 0 ? world : domains[i].n,it,s.wall,s.gpu,mem,s.submit) > 0);
+    ENSURE(fprintf(f, "%d,%d,%s,%d,%s,%d,%d,%d,%.3f,%.3f,%lld,%.3f,%d,%d,%.3f,%.3f\n",rank,dev,op.c_str(),kib,stage,
+                   i < 0 ? -1 : domains[i].id,i < 0 ? world : domains[i].n,it,s.wall,s.gpu,mem,s.submit,
+                   width,graph,s.span,s.sum) > 0);
   };
   save("ready",-1,0,{},memoryDelta());
   for (int i = 0; i < n; ++i) {
@@ -215,30 +251,47 @@ int main(int argc, char** argv) {
   }
   for (int i = 0; i < n; ++i) {
     ctl.barrier();
-    auto s = domains[i].measure();
+    auto s = measure(domains, i, 1);
     save("first",i,0,s,memoryDelta());
     domains[i].verify(0);
+  }
+  if (graph) {
+    ctl.barrier();
+    for (auto& d : domains) d.capture();
+    save("capture",-1,0,{},memoryDelta());
+  }
+  auto wave = [&](int i, int times, int phase, const char* stage) {
+    for (int j = 0; j < width; ++j) domains[(i + j) % n].prepare(phase);
+    ctl.barrier();
+    auto s = measure(domains, i, width, times);
+    save(stage,i,times,s,memoryDelta());
+    for (int j = 0; j < width; ++j) domains[(i + j) % n].verify(phase);
+  };
+  if (argc >= 15) {
+    for (int i = 0; i < n; i += width) wave(i, 1, 3, "first_batch");
   }
   std::vector<Sample> samples(iters);
   ctl.barrier();
   auto t = nowNs();
-  for (int i = 0; i < warm; ++i) domains[i % n].measure();
+  for (int i = 0; i < warm; ++i) measure(domains, i * width % n, width);
   save("warm",-1,warm,{(nowNs()-t)/1000.0,0,0},memoryDelta());
   for (auto& d : domains) d.prepare(1);
   ctl.barrier();
   t = nowNs();
-  for (int i = 0; i < iters; ++i) samples[i] = domains[i % n].measure();
+  for (int i = 0; i < iters; ++i) samples[i] = measure(domains, i * width % n, width);
   const double elapsed = (nowNs()-t)/1000.0;
   long long mem = memoryDelta();
   for (auto& d : domains) d.verify(1);
-  for (int i = 0; i < iters; ++i) save("steady",i % n,i,samples[i],mem);
+  for (int i = 0; i < iters; ++i) save("steady",i * width % n,i,samples[i],mem);
   save("total",-1,iters,{elapsed,0,0},mem);
-  if (burst) for (int i = 0; i < n; ++i) {
-    domains[i].prepare(2);
-    ctl.barrier();
-    auto s = domains[i].measure(burst);
-    save("burst",i,burst,s,memoryDelta());
-    domains[i].verify(2);
+  if (burst) {
+    for (int i = 0; i < n; i += width) wave(i, burst, 2, "burst");
+  }
+  if (graph) {
+    for (auto& d : domains) {
+      CHECK(cudaGraphExecDestroy(d.exec));
+      CHECK(cudaGraphDestroy(d.graph));
+    }
   }
   ctl.barrier();
   for (int i = n-1; i >= 0; --i) {

@@ -41,6 +41,7 @@ struct ncclBufferInfo {
 struct ncclContextPages {
   std::mutex mutex;
   struct p2pCuMemProxyInfo* p2pHeaders = nullptr;
+  struct ncclBufferArena* arenas = nullptr;
   struct ncclNetFifoPage* netPages = nullptr;
 };
 ncclContextPages* ncclBufferPages(ncclBufferManager* manager);

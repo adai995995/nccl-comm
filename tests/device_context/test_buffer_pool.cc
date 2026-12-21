@@ -1,0 +1,60 @@
+// SPDX-License-Identifier: Apache-2.0
+// c++ -std=c++14 -pthread -Isrc/fabric tests/device_context/test_buffer_pool.cc
+#define NCCL_POOL_HOST_TEST
+#include "buffer_pool.h"
+#include "virtual_buffer.h"
+#include "plan_bindings.h"
+#include <cassert>
+#include <thread>
+#include <vector>
+
+struct ncclBufferArena {};
+struct FixedView {
+  char* base;
+  size_t bytes;
+  void retain() { assert(false); }
+};
+
+int main() {
+  ncclBufferArena pool;
+  char base[32];
+  ncclVirtualBuffer<FixedView> v = {};
+  FixedView f = {base, sizeof(base)};
+  assert(!v.bindArena(nullptr, base, 16));
+  assert(v.bindArena(&pool, base, 16));
+  assert(v.matches(base, 16) && !v.matches(base, 8));
+  assert(!v.tryBind(&f, 0, 16) && !v.bindArena(&pool, base, 16));
+  ncclBufferBinding b = {};
+  b.type = ncclBufferBinding::Pooled;
+  b.arena = v.arena;
+  ncclBufferBindings plan = {};
+  plan.count(b);
+  assert(plan.pooled == 1 && !plan.ranges && !plan.unknown && !b.pageId);
+  assert(!v.detach() && !v.resolve());
+
+  ncclPoolSlot slot;
+  ncclPoolLease a{&slot, slot.claim()};
+  assert(a.generation && !slot.claim());
+  auto late = a;
+  assert(a.retire() && !a.retire());
+  ncclPoolLease replay{&slot, slot.claim()};
+  assert(replay.generation != late.generation && !late.retire());
+  assert(!slot.claim() && replay.retire());
+
+  // Simulate independent progress owners. A plain counter is safe only
+  // if claim and release give mutually exclusive, ordered access.
+  unsigned writes = 0;
+  std::vector<std::thread> workers;
+  for (int i = 0; i < 8; ++i) {
+    workers.emplace_back([&] {
+      for (int j = 0; j < 10000; ++j) {
+        uint64_t ticket;
+        while (!(ticket = slot.claim())) std::this_thread::yield();
+        ++writes;
+        assert(slot.release(ticket));
+      }
+    });
+  }
+  for (auto& worker : workers) worker.join();
+  assert(writes == 80000);
+}

@@ -117,6 +117,20 @@ class Primitives<T, RedOp, Fan, Direct, ProtoSimple<SlicePerChunk, StepPerSlice,
     return ld_volatile_global(ptr);
   }
 
+  // PAT addresses its receive steps directly. The proxy publishes the slot
+  // offset before tail, so read it only after the requested step is ready.
+  __device__ __forceinline__ T* patRecvStep(struct ncclPatPeer* peer, uint64_t recvStep) {
+    int spins = 0;
+    while (peer->stepCache < recvStep + StepPerSlice) {
+      peer->stepCache = loadStepValue(peer->tailPtr);
+      if (checkAbort(flags, Aborted, spins)) break;
+    }
+    const int slot = recvStep % NCCL_STEPS;
+    if (peer->connFifo && peer->connFifo[slot].mode == NCCL_MODE_OFFSET)
+      return (T*)peer->buff + loadSsize(&peer->connFifo[slot].offset) / sizeof(T);
+    return (T*)peer->buff + slot * peer->connStepSize;
+  }
+
   template <int DirectRecv, int DirectSend, int Recv, int Send, int Src, int Dst>
   __device__ __forceinline__ void waitPeer(intptr_t srcIx, intptr_t dstIx, int offset, int nelts) {
     const bool isSendNotRecv = (Send && Recv) ? (flags & RoleWaitSend) : Send;
@@ -796,6 +810,7 @@ public:
         struct ncclPatPeer* peer = recvDims + tid;
         struct ncclConnInfo* conn = peer->conn = ncclShmem.channel.peers[recvPeer]->recv + connIndexRecv;
         peer->step = conn->step;
+        peer->connFifo = conn->connFifo;
         peer->buff = conn->fixedBuffer<NCCL_PROTO_SIMPLE>();
         peer->stepCache = loadStepValue(peer->tailPtr = conn->tail);
         peer->headPtr = conn->head;
@@ -1227,13 +1242,7 @@ public:
     }
 
     if (recv && (flags & RoleWaitRecv)) {
-      ncclShmem.groups[group].srcs[needsNvlsReduce ? 1 : 0] =
-        ((T*)peer->buff) + (step % NCCL_STEPS) * peer->connStepSize + ps->recvOffset;
-      int spins = 0;
-      while (peer->stepCache < step + StepPerSlice) {
-        peer->stepCache = loadStepValue(peer->tailPtr);
-        if (checkAbort(flags, Aborted, spins)) break;
-      }
+      ncclShmem.groups[group].srcs[needsNvlsReduce ? 1 : 0] = patRecvStep(peer, step) + ps->recvOffset;
     }
     if (send && (flags & RoleWaitSend)) {
       int spins = 0;
@@ -1375,13 +1384,7 @@ public:
     }
 
     if (recv && (flags & RoleWaitRecv)) {
-      ncclShmem.groups[group].srcs[0] =
-        ((T*)peer->buff) + ((step + ps->stepOffset) % NCCL_STEPS) * peer->connStepSize + ps->recvOffset;
-      int spins = 0;
-      while (peer->stepCache < step + ps->stepOffset + StepPerSlice) {
-        peer->stepCache = loadStepValue(peer->tailPtr);
-        if (checkAbort(flags, Aborted, spins)) break;
-      }
+      ncclShmem.groups[group].srcs[0] = patRecvStep(peer, step + ps->stepOffset) + ps->recvOffset;
 
       if (!needsBcast) {
         if (peer->accSize < ps->recvOffset + nelem + (step + ps->stepOffset) * peer->connStepSize) {

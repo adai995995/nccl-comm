@@ -3,8 +3,8 @@
 Use idle Linux GPUs with a normal NCCL build. This test creates independent
 communicators, allocates the test tensors before measuring memory, and checks
 every output element after the first transfer, the steady loop and each burst.
-It measures serial handoff across communicators. It does not force competing
-kernels to share a FIFO.
+Use the same binary to test alternating, overlapping and graph-replayed operations.
+Each communicator has its own nonblocking stream and input/output buffers.
 
 ## Build
 
@@ -61,28 +61,112 @@ For automatic policy controls, unset the overrides for cuMem, NVLS, shared
 buffers and runtime connect. Legacy configurations with eager setup exercise
 the initialization path even if no later connector requires shared storage.
 
+## Independent streams and CUDA Graph
+
+The executable accepts the following arguments. The three trailing parameters
+default to 64, 1 and 0 respectively.
+
+```text
+net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH]]]
+```
+
+- `WORLD_COMMS` creates 1 to 64 independent full communicators. Set `HALF=1`
+  to add two disjoint half-size groups with each rank in one of them.
+  `OP` accepts `allreduce` or `pair`. Pair mode requires even group sizes.
+- `WIDTH` selects how many communicators are submitted before waiting on any
+  stream. All groups remain alive. For example, compare fresh launches with
+  `WORLD_COMMS=4 HALF=0` using widths 1, 2 and 4 at fixed message size.
+- `GRAPH=1` captures each communicator separately after one eager activation.
+  The first measured wave, warmup, steady and burst phases then replay graphs.
+  Cycle through both modes with identical communicator counts and widths.
+  This does not test capture before first use.
+- For collective FIFO comparisons use `OP=allreduce` and automatic routing.
+  Unset the path overrides from the shared send/receive example, including
+  `NCCL_CUMEM_ENABLE`, `NCCL_NVLS_ENABLE` and `NCCL_NET_SHARED_BUFFERS`.
+  Compare the baseline and candidate using the same configuration.
+
 ## Timing and accounting
 
-Repeat with `NCCL_DEBUG=WARN` and no allocation logging for timing. Alternate
+Use `NCCL_DEBUG=WARN` without allocation logging for timing. Alternate
 both versions on the same machines. Use independent fresh processes to sample
 first use. Keep the same number of active communicators, peer mapping, stream
-order and message size. The arguments after the operation name are KiB per
-rank, warmup count, steady count, control address, control port and burst length.
-Warmup and steady counts span all local domains. Set the burst length to zero
-to skip the bandwidth phase.
+order and message size. KIB is per rank. Warmup and steady counts are in
+waves. Set BURST to zero to skip the bandwidth phase.
 
 - `init` measures each communicator after the unique ID exchange.
-- `first` includes any connection work triggered by the initial operation.
-- `steady` rotates across domains and synchronizes the selected stream per
-  operation. The control socket is idle throughout this loop. Summarize the
-  slower endpoint of each pair or slowest member of each collective per
-  iteration before computing percentiles.
-- `burst` queues the requested number of operations on a single stream and
-  synchronizes once. Per-rank algorithm bandwidth in GB/s is
-  `KiB * 1024 * burst / (1000 * wall_us)`. Send/Recv uses one direction per
-  GPU, while both directions run concurrently. Use the slowest participant.
-- `wall_us` spans the host call through stream completion. `submit_us` measures
-  submission only. CUDA event time can include host dispatch gaps. The memory
-  delta is relative to the state after application buffers are ready. The
-  steady rows share one post-loop snapshot. No logging or memory query runs
-  inside the steady loop.
+- `first` includes connection work triggered by each initial operation.
+  This stage always runs one communicator at a time. CSV fields `width` and
+  `graph` identify the requested run configuration throughout.
+- `capture` records the memory snapshot after optional graph instantiation.
+  Specifying WIDTH enables a `first_batch` pass before warmup at the chosen
+  width. All results are checked after each wave of this pass.
+- `steady` rotates across communicators, submitting a wave from local index
+  `(iteration * WIDTH) % (WORLD_COMMS + HALF)` and wrapping as needed. The
+  `comm` and `nranks` columns identify the first domain of a wave.
+  `wall_us` measures whole-wave completion. Use width 1 for per-operation
+  latency. At larger widths report the latency of a wave without dividing by
+  width. Take the slowest participating rank before computing percentiles.
+- `burst` interleaves BURST operations per selected communicator and waits once
+  on each stream at the end. For full-communicator AllReduce, aggregate
+  algorithm bandwidth per rank in GB/s is
+  `KIB * 1024 * BURST * WIDTH / (1000 * max_rank_wall_us)`. For pair mode
+  at width 1, use the slower endpoint and count one direction per GPU.
+  Both `burst` and `first_batch` advance by WIDTH until every domain has
+  participated, wrapping around to fill the final wave when necessary.
+  The `iteration` column in these rows gives the per-stream operation count.
+- `submit_us` spans host submission including intermediate event records.
+  `gpu_us` is the longest stream event interval. `event_sum_us` sums the
+  intervals, while `event_span_us` covers the earliest start to the latest
+  finish. Event windows can include dispatch and wait time. Their overlap
+  alone does not prove concurrent kernel execution.
+- `bytes_delta` is relative to the state after application buffers are ready.
+  Steady rows share one post-loop snapshot. No logging, memory query or
+  control-socket barrier runs inside the timed loop. Verify every output
+  element after the first activation, steady loop and each burst using
+  distinct inputs across phases and communicators. Graphs are destroyed
+  before the per-communicator `destroy` measurements.
+
+## Context receive pool
+
+Use a cuMem-capable device with GPUDirect RDMA, host network progress and
+one process per GPU. Start in a fresh shell without the legacy overrides.
+Set `NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1` for **both** builds. The
+feature is opt-in. Only dedicated, local, device-backed SIMPLE network
+receives at connection index zero use execution-scoped slices. A registered
+user transfer bypasses staging. Native shared P2P banks, send credits,
+LL and LL128 retain their existing lifetimes.
+
+Use independent launches for each width. Physical pages grow on demand and
+stay resident until the last context user exits. A wide run followed by a
+narrow run in the same process will retain that high-water mark. Measure
+three distinct points in each fresh process.
+
+1. After all `init` rows, every communicator exists.
+2. After all `first` rows, each communicator has run alone.
+3. The first `first_batch` row includes any initial overlap and registration
+   costs. The `total` row reports memory after warmup and steady iterations.
+
+Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
+`NCCL_DEBUG_SUBSYS=INIT,ALLOC,NET`. Check the following evidence per rank.
+
+- `DEVICE_PLAN candidates` reports eligible receive edges. A plan reserves
+  capacity without acquiring the pages. `NET_POOL event=grow` reports mapped
+  capacity. Multiply the final count by the stride in bytes. A demand value
+  of one identifies growth during proxy execution.
+- `NET_POOL event=register` associates a page offset with a private network
+  registration. Repeated registrations can refer to the same physical page.
+  Compare acquisitions at close with the number of pages. Check zero active
+  leases at close, zero abandoned pages and zero residual preparation bytes.
+- Test ordinary graph registration and also repeat with
+  `NCCL_GRAPH_REGISTER=0 NCCL_LOCAL_REGISTER=0` to exercise graph replay
+  through the FIFO. A graph with only user bindings exercises the bypass.
+  Confirm that the acquisition count grows beyond the eager activation.
+- The older footprint CSV analyzer assumes one backing page per endpoint.
+  Use the pool records and the benchmark memory snapshots for dynamic entries.
+
+The CPU test checks exclusivity and delayed completions without a GPU.
+
+```sh
+c++ -std=c++14 -pthread -Isrc/fabric tests/device_context/test_buffer_pool.cc -o build/test_buffer_pool
+build/test_buffer_pool
+```

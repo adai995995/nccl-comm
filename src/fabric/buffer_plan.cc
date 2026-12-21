@@ -2,6 +2,7 @@
 #include "comm.h"
 #include "transport.h"
 #include "fabric/buffer_plan.h"
+#include "fabric/buffer_pool.h"
 
 // Compile each actual edge on the first scheduler traversal, before
 // finishPlan. Fixed slots use the table already indexed by channel, peer,
@@ -40,7 +41,11 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, ncclConnector*
     // registration alone is insufficient evidence of a bypass.
     if (net && op->protocol == NCCL_PROTO_SIMPLE && op->reg && (index == 1 || (ring && op->ringAlgo)))
       b.type = ncclBufferBinding::User;
-    else if (!net && c->transportComm != (send ? &p2pTransport.send : &p2pTransport.recv))
+    else if (net && !send && op->protocol == NCCL_PROTO_SIMPLE && !op->reg &&
+             (b.arena = ncclNetRecvArena(c)) != nullptr) {
+      b.type = ncclBufferBinding::Pooled;
+      b.bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
+    } else if (!net && c->transportComm != (send ? &p2pTransport.send : &p2pTransport.recv))
       b.type = ncclBufferBinding::Native;
     // Check the actual selected protocol against the published view.
     // An untracked bank is fine. A missing staging FIFO is not.
@@ -61,6 +66,11 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
   auto& bindings = plan->buffers.bindings;
   comm->context->resourceRegistry.resolveBindings(bindings.local, bindings.first);
   ncclBufferFifoCheck check = {};
+  // Preflight a single work's demand. Queued works reuse capacity. This
+  // is a floor only: actual overlap is determined by the progress owners.
+  ncclBufferArena* arena = nullptr;
+  uint64_t work = 0;
+  unsigned demand = 0, peak = 0;
   for (auto* block = bindings.first; block; block = block->next) {
     for (unsigned i = 0; i < block->used; ++i) {
       auto& b = block->entries[i];
@@ -71,9 +81,17 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
         if (b.send) ++bindings.tx;
         else ++bindings.rx;
       }
+      if (b.type == ncclBufferBinding::Pooled) {
+        if (arena && arena != b.arena) return false; // One SIMPLE receive size per Comm.
+        arena = b.arena;
+        if (work != b.work) { work = b.work; demand = 0; }
+        if (++demand > peak) peak = demand;
+        ++bindings.rx;
+      }
       bindings.count(b);
     }
   }
+  if (arena && ncclPoolPrepare(arena, peak) != ncclSuccess) return false;
   // Append-only blocks are scoped to ncclGroupEnd. Eager kernels already
   // use published device tables. Keep the summary but drop scratch.
   if (!plan->persistent) bindings.first = bindings.last = nullptr;
@@ -118,7 +136,7 @@ void ncclBufferPlanReport(const ncclComm* comm, const ncclKernelPlan* plan) {
     INFO(NCCL_ALLOC, "DEVICE_PLAN local=%llu resource=%llu seq=%llu graph=%d route=%s edges=%u "
          "ranges=%u candidates=%u user=%u unknown=%u native=%u tx=%u rx=%u work=%u nvls=%u collnet=%u p2p=%u",
          (unsigned long long)ids.local, (unsigned long long)ids.resource, (unsigned long long)ids.seq,
-         int(plan->persistent), route, b.edges, ids.ranges, 0u, ids.user, ids.unknown,
+         int(plan->persistent), route, b.edges, ids.ranges, ids.pooled, ids.user, ids.unknown,
          ids.native, ids.tx, ids.rx, ids.work, ids.nvls, ids.collnet, ids.p2p);
   }
   INFO(NCCL_ALLOC, "BufferPlan rank=%d graph=%d route=%s channels=%llx edges=%u fixed=%u reg=%x protocols=%x "

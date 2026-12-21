@@ -11,11 +11,13 @@
 template <class View>
 struct ncclVirtualBuffer {
   View* view;
+  struct ncclBufferArena* arena; // Context-owned. Proxy supplies the offset at execution.
+  char* arenaBase;
   size_t offset;
   size_t bytes;
 
   bool tryBind(View* candidate, size_t start, size_t length) {
-    if (view || !candidate || !candidate->base || !length || start % length ||
+    if (view || arena || !candidate || !candidate->base || !length || start % length ||
         length > candidate->bytes || start > candidate->bytes - length)
       return false;
     candidate->retain();
@@ -25,14 +27,23 @@ struct ncclVirtualBuffer {
     return true;
   }
 
+  bool bindArena(ncclBufferArena* pool, char* base, size_t length) {
+    if (view || arena || !pool || !base || !length) return false;
+    arena = pool;
+    arenaBase = base;
+    bytes = length;
+    return true;
+  }
+
   // Resolve only when publishing conn.buffs. No device-side indirection.
   char* resolve() const {
-    return view ? static_cast<char*>(view->base) + offset : nullptr;
+    return view ? static_cast<char*>(view->base) + offset : arenaBase;
   }
 
   // A descriptor can be published once during setup. A plan only checks
   // the binding. In particular it never mutates a captured descriptor.
   bool valid(size_t length) const {
+    if (arena) return arenaBase && length && bytes == length;
     return view && view->base && length && bytes == length && bytes <= view->bytes &&
            offset <= view->bytes - bytes && offset % bytes == 0;
   }
@@ -51,6 +62,8 @@ struct ncclVirtualBuffer {
   View* detach() {
     View* previous = view;
     view = nullptr;
+    arena = nullptr;
+    arenaBase = nullptr;
     offset = bytes = 0;
     return previous;
   }

@@ -10,7 +10,8 @@ struct ncclConnector;
 // identifies a backing store only within this CUDA context. Imported
 // pointers without a local owner must never acquire a made-up local ID.
 struct ncclBufferBinding {
-  enum Type : uint8_t { Unknown, Range, User = 3, Native };
+  enum Type : uint8_t { Unknown, Range, Pooled, User = 3, Native };
+  struct ncclBufferArena* arena; // Captures capacity class only, never a live lease.
   ncclConnector* connector; // Planning scratch only, erased by resolveBindings.
   const ncclBufferBinding* sameWork; // Scratch chain, never persisted.
   uint64_t work, connectionId, pageId;
@@ -31,7 +32,7 @@ struct ncclBufferBindingBlock {
 struct ncclBufferBindings {
   uint64_t local, resource, seq;
   ncclBufferBindingBlock *first, *last;
-  unsigned ranges, user, unknown, native, tx, rx;
+  unsigned ranges, pooled, user, unknown, native, tx, rx;
   unsigned work, nvls, collnet, p2p; // Scheduled channel-work items, not allocations.
   bool retained; // Only promoted blocks belong to the graph descriptor pool.
 
@@ -44,6 +45,7 @@ struct ncclBufferBindings {
   void count(const ncclBufferBinding& b) {
     switch (b.type) {
     case ncclBufferBinding::Range: ++ranges; break;
+    case ncclBufferBinding::Pooled: ++pooled; break;
     case ncclBufferBinding::User: ++user; break;
     case ncclBufferBinding::Native: ++native; break;
     case ncclBufferBinding::Unknown: ++unknown; break;
