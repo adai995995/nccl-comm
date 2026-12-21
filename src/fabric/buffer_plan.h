@@ -10,6 +10,8 @@ struct ncclKernelComm;
 struct ncclKernelPlan;
 struct ncclConnector;
 struct ncclProxyOp;
+struct ncclProxyConnection;
+void ncclNetRequestCapacity(ncclProxyConnection* conn, unsigned target);
 
 enum ncclBufferRoute : uint8_t {
   ncclBufferConnectors, ncclBufferSymmetric, ncclBufferGenk,

@@ -2,6 +2,7 @@
 #include "comm.h"
 #include "transport.h"
 #include "fabric/buffer_plan.h"
+#include "fabric/elastic_plan.h"
 
 // Compile each actual edge on the first scheduler traversal, before
 // finishPlan. Fixed slots use the table already indexed by channel, peer,
@@ -41,6 +42,17 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, ncclConnector*
     b.kind = ncclResourceRegistry::Unknown;
     b.alias = alias;
     const bool net = c->transportComm == (send ? &netTransport.send : &netTransport.recv);
+    // Match the actual proxy FIFO path. A proxy connection in another
+    // process is an opaque handle and must never be dereferenced here.
+    auto* group = comm->planner.elasticGroup;
+    if (group && ring && net && op->protocol == NCCL_PROTO_SIMPLE && !op->reg && c->proxyConn.sameProcess &&
+        c->proxyConn.proxyProgress && c->proxyConn.connection && c->proxyConn.connection->elastic &&
+        comm->planner.streams) {
+      auto* connection = c->proxyConn.connection;
+      group->observe(connection->fifoQueue, comm->planner.streams->stream, connection, [comm] {
+        return ncclMemoryStackAlloc<ncclElasticPlan::Entry>(&comm->memScoped);
+      });
+    }
     // NET SIMPLE direct registration bypasses the transport FIFO. IPC
     // registration alone is insufficient evidence of a bypass.
     if (net && op->protocol == NCCL_PROTO_SIMPLE && op->reg && (index == 1 || (ring && op->ringAlgo)))

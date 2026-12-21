@@ -526,6 +526,7 @@ struct ncclCudaStreamList {
 };
 
 struct ncclKernelPlanner {
+  struct ncclElasticPlan* elasticGroup; // Non-owning, valid only inside ncclLaunchPrepare.
   //////////////////////////////////////////////////////////////////////////////
   // State for accumulating tasks between ncclGroupStart/End()
   //////////////////////////////////////////////////////////////////////////////

@@ -77,7 +77,7 @@ struct ncclProxyOp {
   uint64_t opCount;
   int root;
   int next;
-  int nsteps;
+  uintptr_t elasticStreamId; // Equality hint for local proxy admission, never dereferenced.
   size_t chunkSize;
   size_t sliceSize;
   size_t loopSize;
@@ -94,6 +94,7 @@ struct ncclProxyOp {
   uint8_t protocol;
   uint8_t algorithm;
   uint8_t reg;
+  int nsteps; // Fill existing padding rather than grow the shared op pool.
   // collnet/p2p/coll buffer reg handles
   void* sendMhandle;
   void* recvMhandle;
@@ -178,6 +179,8 @@ struct ncclProxySubArgs {
 struct ncclProxyArgs {
   struct ncclProxySubArgs subs[NCCL_PROXY_MAX_SUBS];
   ncclNetRecvWaiter fifoWaiter;
+  struct ncclNetFifoPage* fifoSelected;
+  void* fifoMr;
   ncclBufferLease bufferLease; // One dedicated NET transfer per ticket.
   proxyProgressFunc_t progress;
   int nsubs;
@@ -212,6 +215,7 @@ struct ncclProxyArgs {
   struct ncclProxyArgs* nextPeer;
   struct ncclProxyArgs** proxyAppendPtr;
   uint64_t commHash;
+  uintptr_t elasticStreamId;
 
   union ncclProxyOpSpecifics specifics;
 };
@@ -348,6 +352,7 @@ struct ncclIpcHdr {
 
 struct ncclProxyState {
   struct ncclBufferPreparation* bufferPreparation; // Context outlives the proxy service.
+  struct ncclElasticWorker* elasticWorker; // Serialized IB/VMM preparation, owned by the service.
   struct ncclNetFifoPage* fifoPages; // Service thread owns page references.
   int refCount;
   struct ncclComm* comm;
@@ -419,6 +424,7 @@ struct proxyMemHandle {
 };
 
 struct ncclProxyConnection {
+  struct ncclElasticBinding* elastic; // Per-netComm permissions, local only.
   ncclNetRecvQueue* fifoQueue; // Only for pooled, dedicated NET connections.
   struct ncclBufferRecord* p2pBuffer;
   int send, transport, shared;

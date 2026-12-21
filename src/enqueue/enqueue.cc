@@ -312,6 +312,13 @@ ncclResult_t ncclAddProxyOpIfNeeded(struct ncclComm* comm, struct ncclKernelPlan
   NCCLCHECK(ncclProxySaveOp(comm, op, &needed, plan));
   if (needed) {
     struct ncclProxyOp* q = ncclMemoryPoolAlloc<struct ncclProxyOp>(&comm->memPool_ncclProxyOp, &comm->memPermanent);
+    // ncclLaunchPrepare uses this single stream after its fan-in.
+    // The capture stream ID on replay is only a capacity hint.
+    op->elasticStreamId = 0;
+    if (comm->devicePoolMask && comm->planner.streams) {
+      cudaStream_t stream = comm->planner.streams->stream;
+      op->elasticStreamId = reinterpret_cast<uintptr_t>(stream ? stream : cudaStreamLegacy);
+    }
     *q = *op; // C++ struct assignment
     ncclIntruQueueEnqueue(&comm->planner.wipPlan.channels[op->channelId].proxyOpQueue, q);
   }

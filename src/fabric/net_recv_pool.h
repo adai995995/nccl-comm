@@ -21,6 +21,7 @@ struct ncclNetRecvQueue {
   uint64_t epoch;
   uint64_t serial;
   ncclBufferLeaseSlot slot;
+  uintptr_t activeStream; // Local progress owner only. Valid while the ticket is live.
   bool poisoned;
 
   void append(ncclNetRecvWaiter* w) {

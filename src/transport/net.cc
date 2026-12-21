@@ -153,6 +153,8 @@ struct sendNetResources {
 // Connections may use distinct NICs and MRs. Only the backing bytes alias.
 // The service thread publishes immutable views and drops them after drain.
 struct ncclNetFifoPage {
+  struct ncclElasticArena* arena;
+  ncclNetFifoPage* nextSlice; // Append-only, traversed by the worker and after drain.
   ncclPreparedPage allocation;
   ncclNetFifoPage* next;
   char* base;
@@ -714,6 +716,12 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
   }
 
   auto* r = bindNetBank<sendNetResources>(comm, send);
+  if (send->proxyConn.sameProcess && send->proxyConn.connection && send->proxyConn.connection->elastic) {
+    for (int i = 0; i < NCCL_STEPS; ++i) {
+      recvMem->connFifo[i].mode = NCCL_MODE_OFFSET;
+      recvMem->connFifo[i].offset = ssize_t(i) * send->conn.stepSize;
+    }
+  }
   if (r && r->simple.view) {
     r->registry->bind(send, r->simple.view->allocation.id, NCCL_PROTO_SIMPLE, r->simple.offset, r->simple.bytes);
   }
@@ -799,6 +807,12 @@ static ncclResult_t recvConnect(struct ncclComm* comm, struct ncclConnect* conne
   }
 
   auto* r = bindNetBank<recvNetResources>(comm, recv);
+  if (recv->proxyConn.sameProcess && recv->proxyConn.connection && recv->proxyConn.connection->elastic) {
+    for (int i = 0; i < NCCL_STEPS; ++i) {
+      recvMem->connFifo[i].mode = NCCL_MODE_OFFSET;
+      recvMem->connFifo[i].offset = ssize_t(i) * recv->conn.stepSize;
+    }
+  }
   if (r && r->simple.view) {
     r->registry->bind(recv, r->simple.view->allocation.id, NCCL_PROTO_SIMPLE, r->simple.offset, r->simple.bytes);
   }
@@ -945,6 +959,8 @@ static void traceFifoPage(const char* event, ncclNetFifoPage* page, ncclProxyCon
 #define traceFifoPage(...) do {} while (0)
 #endif
 
+#include "net_elastic.h"
+
 template <typename Resources>
 static ncclResult_t bindFifoPage(ncclProxyState* state, ncclProxyConnection* conn, Resources* res) {
   const size_t bytes = state->buffSizes[NCCL_PROTO_SIMPLE];
@@ -960,9 +976,9 @@ static ncclResult_t bindFifoPage(ncclProxyState* state, ncclProxyConnection* con
     {conn->send ? ncclPrepareNetSend : ncclPrepareNet, bytes, 1, 0, page ? 1u : 0u, 1});
   if (reservation.uncovered) return ncclSuccess;
   if (reservation.grow) {
-    static std::atomic<uint64_t> nextEpoch{1};
     NCCLCHECK(ncclCalloc(&page, 1));
-    ncclResult_t result = ncclCudaCalloc(&page->base, bytes, state->memManager, ncclMemPersist);
+    ncclResult_t result = elasticInit(state, page, bytes) ? ncclSuccess :
+                          ncclCudaCalloc(&page->base, bytes, state->memManager, ncclMemPersist);
     if (result != ncclSuccess) {
       if (page->base) (void)ncclCudaFree(page->base, state->memManager);
       free(page);
@@ -973,7 +989,6 @@ static ncclResult_t bindFifoPage(ncclProxyState* state, ncclProxyConnection* con
     page->producer = res->tpLocalRank;
     page->poolLane = res->poolLane;
     page->send = conn->send;
-    page->queue.epoch = nextEpoch.fetch_add(1, std::memory_order_relaxed);
     size_t mapped = netBufferBytes(page->base, bytes, state->bufferManager != nullptr);
     logNetOwner("alloc", state, conn, page->channel, page->channel, page->base, bytes, mapped);
     if (state->bufferManager) {
@@ -983,11 +998,13 @@ static ncclResult_t bindFifoPage(ncclProxyState* state, ncclProxyConnection* con
       if (page->record) ncclBufferRange(page->record, NCCL_PROTO_SIMPLE, page->base, bytes);
     }
     reservation.attach(page->allocation);
+    page->queue.epoch = page->allocation.id;
     traceFifoPage("alloc", page, conn, res);
   }
   if (!res->simple.tryBind(page, 0, bytes)) {
     if (!page->allocation.published) {
-      NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
+      if (page->arena) NCCLCHECK(elasticDestroy(state, page));
+      else NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
       page->allocation.retire();
       free(page);
     }
@@ -1014,7 +1031,8 @@ static ncclResult_t dropFifoPage(ncclProxyState* state, ncclProxyConnection* con
     *link = page->next;
   }
   traceFifoPage("free", page, conn, res);
-  NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
+  if (page->arena) NCCLCHECK(elasticDestroy(state, page));
+  else NCCLCHECK(freeNetBuffer(state, conn, page->channel, page->channel, page->base, page->bytes, page->record));
   page->allocation.retire();
   free(page);
   return ncclSuccess;
@@ -1040,6 +1058,7 @@ static ncclResult_t finishNetMap(ncclProxyState* proxyState, ncclProxyConnection
     page->next = proxyState->fifoPages;
     proxyState->fifoPages = page;
   }
+  elasticBind(proxyState, connection, resources, netComm);
   return ncclSuccess;
 }
 
@@ -1380,7 +1399,7 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
 
   if (resources->shared == 0) {
     // This is a regular collective connector with its own MR and step
-    // counters. Keep normal FIFO offsets even when SIMPLE shares a page.
+    // counters. Elastic SIMPLE views use per-step offsets into a stable address range.
     if (resources->poolEligible && map->sameProcess && resources->sameDevice && resources->useGdr &&
         resources->netDeviceType == NCCL_NET_DEVICE_HOST && !resources->netDeviceHandle)
       NCCLCHECK(bindFifoPage(proxyState, connection, resources));
@@ -1690,6 +1709,7 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
 
 static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   struct sendNetResources* resources = (struct sendNetResources*)(connection->transportResources);
+  NCCLCHECK(elasticUnbind(connection));
   if (connection->state == connSharedInitialized) {
     // NVB Preconnect
     NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 0, 0, connection));
@@ -1762,6 +1782,7 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
 
 static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct ncclProxyState* proxyState) {
   struct recvNetResources* resources = (struct recvNetResources*)(connection->transportResources);
+  NCCLCHECK(elasticUnbind(connection));
   if (connection->state == connSharedInitialized) {
     // NVB Preconnect
     NCCLCHECK(sharedNetBuffersDestroy(proxyState, connection->tpLocalRank, 1, 0, connection));
@@ -1836,6 +1857,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
   auto& waiter = args->fifoWaiter;
   if (waiter.queue) {
     if (waiter.queue->poisoned || args->nsubs != 1) return ncclInternalError;
+    elasticSelect(args);
     if (waiter.queue->first != &waiter) {
       args->idle = 1;
       return ncclSuccess;
@@ -1851,7 +1873,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
       resources->step = sub->base + sub->nsteps;
       sub->posted = sub->transmitted = sub->done = 0;
       ncclProfilerRecordProxyOpEventState(s, args, ncclProfilerProxyOpInProgress_v4);
-      if (!sub->reg) sub->sendMhandle = resources->mhandles[args->protocol];
+      if (!sub->reg) sub->sendMhandle = args->fifoSelected ? args->fifoMr : resources->mhandles[args->protocol];
     }
     args->state = ncclProxyOpProgress;
   }
@@ -1876,16 +1898,21 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         if (sub->posted == 0 && resources->simple.view && p == NCCL_PROTO_SIMPLE && !sub->reg) {
           if (!waiter.queue || !waiter.queue->acquire(&waiter)) return ncclInternalError;
           if (proxyState->bufferManager &&
-              !ncclBufferTryAcquire(resources->simple.view->record, p, args->commHash, args->opCount, &args->bufferLease))
+              !ncclBufferTryAcquire(selectedFifo(args, resources->simple.view)->record, p, args->commHash,
+                                    args->opCount, &args->bufferLease))
             ncclBufferRecordError(proxyState->bufferManager);
-          traceFifoPage("acquire", resources->simple.view, sub->connection, resources, args);
+          elasticOwnership(args, true);
+          traceFifoPage("acquire", selectedFifo(args, resources->simple.view), sub->connection, resources, args);
         }
         ncclProfilerStartSendProxyStepEvent(s, args, postedStepId);
         int buffSlot = (sub->base + sub->posted) % NCCL_STEPS;
         // All protocols, even registered transfers, share this connector's
         // head. Never pre-grant credits to the next operation on a pooled FIFO.
         if (resources->shared || resources->simple.view) {
-          if (resources->shared && !sub->reg) {
+          if (sub->connection->elastic && p == NCCL_PROTO_SIMPLE) {
+            connFifo[buffSlot].offset = elasticOffset(args, resources->simple.view, buffSlot, stepSize);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+          } else if (resources->shared && !sub->reg) {
             int sharedBuffSlot = sub->posted % maxDepth;
             ssize_t offset;
             NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s, &offset, NULL));
@@ -1912,6 +1939,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
           // We have something to receive, let's check if it's completely ready.
           int size = connFifo[buffSlot].size;
           bool shared = (p == NCCL_PROTO_SIMPLE) && resources->shared;
+          if (args->fifoSelected) localBuff = args->fifoSelected->base;
           char* buff = shared ? localBuff + connFifo[buffSlot].offset : localBuff + buffSlot * stepSize;
           int ready = 1;
           if (p == NCCL_PROTO_LL128) {
@@ -2005,7 +2033,8 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
             if (waiter.queue) {
               if (args->bufferLease.record && !ncclBufferRelease(&args->bufferLease))
                 ncclBufferRecordError(proxyState->bufferManager);
-              traceFifoPage("release", resources->simple.view, sub->connection, resources, args);
+              elasticOwnership(args, false);
+              traceFifoPage("release", selectedFifo(args, resources->simple.view), sub->connection, resources, args);
               if (!waiter.queue->complete(&waiter)) return ncclInternalError;
             }
             args->done++;
@@ -2044,6 +2073,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
   auto& waiter = args->fifoWaiter;
   if (waiter.queue) {
     if (waiter.queue->poisoned || args->nsubs != 1) return ncclInternalError;
+    elasticSelect(args);
     if (waiter.queue->first != &waiter) {
       args->idle = 1;
       return ncclSuccess;
@@ -2089,7 +2119,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
       sub->regBufferReady = 0;
       for (int i = 0; i < groupSize; i++) sub[-i].groupSize = groupSize;
       ncclProfilerRecordProxyOpEventState(s, args, ncclProfilerProxyOpInProgress_v4);
-      if (!sub->reg) sub->recvMhandle = resources->mhandles[args->protocol];
+      if (!sub->reg) sub->recvMhandle = args->fifoSelected ? args->fifoMr : resources->mhandles[args->protocol];
     }
     args->state = ncclProxyOpProgress;
   }
@@ -2149,6 +2179,10 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
                 sub->ringAlgo->getNextRecvAddr(sub->posted, (uint8_t**)&ptrs[subCount], &sizes[subCount],
                                                &sub->recvMhandle);
               } else {
+                if (sub->connection->elastic) {
+                  connFifo[buffSlot].offset = elasticOffset(args, resources->simple.view, buffSlot, stepSize);
+                  if (args->fifoSelected) localBuff = args->fifoSelected->base;
+                }
                 ptrs[subCount] = localBuff + buffSlot * stepSize;
                 sizes[subCount] = stepSize * args->sliceSteps;
               }
@@ -2178,7 +2212,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         bool reserved = false;
         if (step == 0 && waiter.queue && !waiter.queue->acquire(&waiter)) return ncclInternalError;
         if (step == 0 && proxyState->bufferManager && isDedicatedRecv(args, subGroup, resources)) {
-          auto* record = waiter.queue ? resources->simple.view->record : resources->bufferRecord;
+          auto* record = waiter.queue ? selectedFifo(args, resources->simple.view)->record : resources->bufferRecord;
           reserved = ncclBufferTryAcquire(record, p, args->commHash, args->opCount, &args->bufferLease);
           if (!reserved) ncclBufferRecordError(proxyState->bufferManager);
         }
@@ -2195,8 +2229,10 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
         if (step == 0 && waiter.queue && !*requestPtr && !waiter.queue->cancelPost(&waiter))
           return ncclInternalError;
         if (*requestPtr) {
-          if (step == 0 && waiter.queue)
-            traceFifoPage("acquire", resources->simple.view, subGroup->connection, resources, args);
+          if (step == 0 && waiter.queue) {
+            elasticOwnership(args, true);
+            traceFifoPage("acquire", selectedFifo(args, resources->simple.view), subGroup->connection, resources, args);
+          }
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
           if (startNs) recordRecv(proxyState, args, resources, startNs, 'B');
 #endif
@@ -2279,6 +2315,7 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
                     if (sub->reg) {
                       sub->ringAlgo->getNextRecvAddr(step, (uint8_t**)&ptrs[subCount], NULL, &sub->recvMhandle);
                     } else {
+                      if (args->fifoSelected) localBuff = args->fifoSelected->base;
                       ptrs[subCount] = localBuff + buffSlot * stepSize;
                     }
                   }
@@ -2359,7 +2396,8 @@ static ncclResult_t recvProxyProgress(struct ncclProxyState* proxyState, struct 
               if (args->bufferLease.record && !ncclBufferRelease(&args->bufferLease))
                 ncclBufferRecordError(proxyState->bufferManager);
               if (waiter.queue) {
-                traceFifoPage("release", resources->simple.view, sub->connection, resources, args);
+                elasticOwnership(args, false);
+                traceFifoPage("release", selectedFifo(args, resources->simple.view), sub->connection, resources, args);
                 if (!waiter.queue->complete(&waiter)) return ncclInternalError;
               }
               args->done++;

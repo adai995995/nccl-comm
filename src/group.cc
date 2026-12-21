@@ -14,6 +14,7 @@
 #include "bootstrap.h"
 #include "fabric/device_fabric.h"
 #include "fabric/ownership.h"
+#include "fabric/elastic_plan.h"
 #include "ce_coll.h"
 #include "profiler.h"
 #include "nvtx.h"
@@ -468,6 +469,10 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
   struct ncclComm* cliqueHead = head;
   struct ncclComm* cliqueNextHead;
   bool useBarrier = ncclParamLaunchMode == ncclLaunchModeGroup;
+  ncclElasticPlan elastic;
+  const auto* next = head->groupNext[taskType];
+  const bool grouped = next && next != reinterpret_cast<ncclComm*>(NCCL_COMM_GROUP_INVALID) &&
+                       ncclParamDevicePool() == 1 && ncclParamElasticPool() == 1;
   // This outer loop iterates over cliques of comms which are siblings of the
   // same global entity. We calculate a clique as all comms which have the same
   // `intraComm0` value.
@@ -477,7 +482,16 @@ ncclResult_t doLaunches(struct ncclComm* head, int taskType) {
     do {
       (ncclCudaGraphValid(comm->planner.capturingGraph) ? capturingYes : capturingNo) = true;
       CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), result, failure);
-      NCCLCHECKGOTO(ncclLaunchPrepare(comm), result, failure);
+      // Collect native planner edges incrementally, without changing the
+      // order of clique barriers or acquiring two shared streams together.
+      // Captures keep their stable views; replay uses the proxy's real
+      // admission and completion signals.
+      const bool collect = grouped && !ncclCudaGraphValid(comm->planner.capturingGraph);
+      if (collect) comm->planner.elasticGroup = &elastic;
+      const ncclResult_t prepared = ncclLaunchPrepare(comm);
+      comm->planner.elasticGroup = nullptr;
+      NCCLCHECKGOTO(prepared, result, failure);
+      if (collect) elastic.prepare(ncclNetRequestCapacity);
       if (useBarrier) ncclCommIntraBarrierIn(comm, 1);
       comm = comm->groupNext[taskType];
     } while (comm != nullptr && comm != reinterpret_cast<struct ncclComm*>(NCCL_COMM_GROUP_INVALID) &&

@@ -39,6 +39,7 @@ bool ncclP2pCanRelease(struct ncclConnector* connector);
 bool ncclNetCanRelease(struct ncclConnector* connector, bool send);
 struct ncclComm;
 
+int64_t ncclParamElasticPool();
 int64_t ncclParamMultiSegmentRegister();
 extern int64_t ncclParamNvlsEnable();
 int ncclPatEnable(struct ncclComm* comm);

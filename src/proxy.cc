@@ -526,6 +526,8 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   if (!subIndex) {
     args->bufferLease.record = nullptr;
     args->fifoWaiter.queue = nullptr;
+    args->fifoSelected = nullptr;
+    args->fifoMr = nullptr;
   }
   sub->connection = op->connection;
   sub->channelId = op->channelId;
@@ -588,6 +590,7 @@ static ncclResult_t ncclProxyOpToArgs(struct ncclProxyOp* op, struct ncclProxyAr
   args->progress = op->connection->tcomm->proxyProgress;
   args->proxyAppendPtr = op->connection->proxyAppendPtr;
   args->commHash = op->commHash;
+  args->elasticStreamId = op->elasticStreamId;
   // Replay, eager, and nextPeer all pass here in submission order. Keep
   // per-connection append queues intact for independent drain and release.
   if (op->connection->fifoQueue && !op->reg && op->protocol == NCCL_PROTO_SIMPLE)
