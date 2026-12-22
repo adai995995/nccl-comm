@@ -229,7 +229,123 @@ static long long memoryDelta() {
   static const long long baseline = total - avail;
   return static_cast<long long>(total - avail) - baseline;
 }
+// --protocol-switch DIR RANK NRANKS LOCAL_RANKS WIDTH MASTER_IPV4 PORT GRAPH SMALL_KIB MID_KIB LARGE_KIB
+// The topology and tuning determine which protocols these sizes exercise.
+static int protocolSwitch(int argc, char** argv) {
+  ENSURE(argc == 12);
+  const std::string dir = argv[1];
+  rank = number(argv[2]);
+  world = number(argv[3]);
+  const int local = number(argv[4]), width = number(argv[5]);
+  const int port = number(argv[7]), graph = number(argv[8]);
+  const int small = number(argv[9]), mid = number(argv[10]), large = number(argv[11]);
+  ENSURE(local >= 1 && world >= 2 && world <= 64 && rank < world && world % local == 0);
+  ENSURE(width >= 1 && width <= 8 && port >= 1 && port <= 65535 && graph <= 1);
+  ENSURE(small && small < mid && mid < large && large <= 262144);
+  alarm(240);
+  Control ctl;
+  ctl.open(argv[6], port);
+  CHECK(cudaSetDevice(rank % local));
+  std::vector<Domain> domains(width);
+  std::vector<cudaGraphExec_t> saved(width, nullptr);
+  auto elements = [](int kib) { return size_t(kib) * 1024 / sizeof(float); };
+  count = elements(large);
+  mixedExtra = elements(small) + elements(mid);
+  host.resize(count + mixedExtra);
+  for (int i = 0; i < width; ++i) {
+    domains[i].setup(i, world);
+    domains[i].prepare(0);
+  }
+  FILE* f = fopen((dir + "/rank" + std::to_string(rank) + ".csv").c_str(), "wx");
+  ENSURE(f);
+  fprintf(f, "rank,stage,width,wall_us,submit_us,bytes_delta\n");
+  auto record = [&](const char* stage, int n, Sample s) {
+    ENSURE(fprintf(f, "%d,%s,%d,%.3f,%.3f,%lld\n", rank, stage, n, s.wall, s.submit, memoryDelta()) > 0);
+    ENSURE(fflush(f) == 0);
+  };
+  record("baseline", width, {});
+  for (auto& d : domains) d.init(ctl, dir);
+  record("init", width, {});
+
+  int phase = 0;
+  // Seed inputs differently for every wave, Comm, rank and element. No
+  // preparatory copies, verification, logging or TCP barriers in timed waves.
+  auto wave = [&](const char* label, int kib, bool replay = false, bool mixed = false, int first = 0) {
+    ++phase;
+    count = elements(kib);
+    mixedSizes.clear();
+    mixedExtra = 0;
+    if (mixed) {
+      ENSURE(kib == large && !replay);
+      mixedSizes = {elements(small), elements(mid)};
+      mixedExtra = elements(small) + elements(mid);
+    }
+    for (int i = first; i < width; ++i) {
+      auto& d = domains[i];
+      d.sendCount = count;
+      d.recvCount = count + mixedExtra;
+      d.exec = replay ? saved[i] : nullptr;
+      ENSURE(!replay || (kib == mid && d.exec));
+      d.prepare(phase);
+    }
+    ctl.barrier();
+    auto sample = measure(domains, first, width - first);
+    record(label, width - first, sample);
+    for (int i = first; i < width; ++i) domains[i].verify(phase);
+  };
+
+  wave("large_first", large);
+  wave("large_second", large);
+  wave("small_first", small);
+  wave("small_second", small);
+  if (graph) {
+    count = elements(mid);
+    ctl.barrier();
+    auto start = nowNs();
+    for (int i = 0; i < width; ++i) {
+      domains[i].capture(); // No eager medium-sized call before capture.
+      saved[i] = domains[i].exec;
+    }
+    record("mid_capture_instantiate", width, {(nowNs() - start) / 1000.0});
+  }
+  wave("mid_first", mid, graph);
+  wave("mid_second", mid, graph);
+  wave("small_again", small);
+  wave("mixed_eager", large, false, true);
+  wave("mid_again", mid, graph);
+  wave("mid_eager", mid);
+
+  ctl.barrier();
+  if (graph) {
+    for (int i = 0; i < width; ++i) {
+      CHECK(cudaGraphExecDestroy(saved[i]));
+      CHECK(cudaGraphDestroy(domains[i].graph));
+    }
+  }
+  CHECK(ncclCommDestroy(domains[0].comm));
+  record("destroy_first", width - 1, {});
+  if (width > 1) {
+    wave("survivor_small", small, false, false, 1);
+    wave("survivor_mid", mid, false, false, 1);
+    wave("survivor_large", large, false, false, 1);
+  }
+  ctl.barrier();
+  for (int i = 1; i < width; ++i) CHECK(ncclCommDestroy(domains[i].comm));
+  record("destroy_all", 0, {});
+  for (auto& d : domains) {
+    CHECK(cudaEventDestroy(d.start));
+    CHECK(cudaEventDestroy(d.end));
+    CHECK(cudaStreamDestroy(d.stream));
+    CHECK(cudaFree(d.src));
+    CHECK(cudaFree(d.dst));
+  }
+  ENSURE(fclose(f) == 0);
+  printf("PASS rank %d\n", rank);
+  return 0;
+}
+
 int main(int argc, char** argv) {
+  if (argc > 1 && strcmp(argv[1], "--protocol-switch") == 0) return protocolSwitch(argc - 1, argv + 1);
   ENSURE(argc >= 13 && argc <= 17);
   const std::string dir = argv[1], op = argv[7];
   rank = number(argv[2]);

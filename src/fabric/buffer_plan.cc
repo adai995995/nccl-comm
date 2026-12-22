@@ -37,6 +37,12 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, ncclConnector*
     b.protocol = op->protocol;
     b.kind = ncclResourceRegistry::Unknown;
     const bool net = c->transportComm == (send ? &netTransport.send : &netTransport.recv);
+    // LL128 has a stable address from setup. Back it before the first
+    // matching edge, including capture. Replay does not walk the plan.
+    if (net && !index && op->protocol == NCCL_PROTO_LL128 && ncclNetEnsureLl128(c, send) != ncclSuccess) {
+      WARN("Could not prepare LL128 FIFO channel %d peer %d send %d", b.channel, peer, send);
+      return false;
+    }
     // NET SIMPLE direct registration bypasses the transport FIFO. IPC
     // registration alone is insufficient evidence of a bypass.
     if (net && op->protocol == NCCL_PROTO_SIMPLE && op->reg && (index == 1 || (ring && op->ringAlgo)))

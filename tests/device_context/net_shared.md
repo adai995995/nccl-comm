@@ -235,3 +235,36 @@ build was 192 MiB per GPU. At full overlap this incremental saving vanished.
 The first wide batch could wait for new mappings and registrations. Four-stream
 P99 varied between 302 and 526 us with both pools enabled. Repeat the
 comparison for the target workload before making a latency guarantee.
+
+## Protocol switching with the device pool
+
+Build the same binary as above. On each rank supply a shared, empty private
+directory, the rank and world size, the local GPU count, the number of
+communicators, the IPv4 address and TCP port of rank zero, the capture flag
+(0 or 1), and three increasing sizes in KiB. For example, run on every rank
+with the same arguments except for RANK.
+
+```sh
+NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1 NCCL_ALGO=Ring \
+NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC,TUNING,COLL NCCL_NET_PROTOCOL_TRACE=1 \
+  build/net_shared --protocol-switch "$DIR" "$RANK" "$WORLD" "$LOCAL_GPUS" \
+  2 "$MASTER_ADDR" "$PORT" 1 4 1024 131072
+```
+
+Check the tuning log before labeling a size LL, LL128 or SIMPLE. Protocol
+selection depends on the machine and number of ranks. The probe starts with
+large and small messages, then runs the middle size twice, switches sizes,
+and checks a surviving communicator after the first is destroyed. With
+capture enabled the first middle-size call is captured before any eager
+call of that size. Capture and instantiation have their own row. Measure
+with tracing and debug logs off, reporting maximum rank wall time per wave.
+
+On supported local IB/GDR collective connections, the device pool reserves a
+stable LL128 address and maps, initializes and registers it once on first use.
+LL receive slices have independent flags and share physical pages when small
+enough. The final slice release frees its page. NCCL_NET_PROTOCOL_DEFER=0
+restores eager protocol banks without disabling the SIMPLE pools. Protocol
+trace records are emitted per connector on teardown and count proxy work,
+including replays. SIMPLE registration bypasses are reported separately.
+A workload using every protocol may pay a first-use cost and extra alignment
+overhead compared with packing LL and LL128 in a single bank.

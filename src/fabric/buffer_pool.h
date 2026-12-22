@@ -69,6 +69,7 @@ ncclResult_t ncclPoolPoll(ncclPoolClient*, ncclPoolLease*, void**);
 ncclResult_t ncclPoolPrepare(ncclBufferArena*, unsigned);
 ncclResult_t ncclPoolAcquire(ncclBufferArena*, ncclPoolSlot*, ncclPoolLease*);
 void ncclPoolDestroy(ncclContextPages*);
+ncclResult_t ncclNetEnsureLl128(ncclConnector*, bool send);
 ncclBufferArena* ncclNetRecvArena(ncclConnector*);
 ncclBufferArena* ncclNetSendArena(ncclConnector*);
 #endif
