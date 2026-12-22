@@ -62,6 +62,7 @@ struct ncclBufferArena {
   // mode zero is the original private registration path. Each other
   // arena has one writer and one CUDA context, regardless of Comm count.
   int mode;
+  bool send;
   CUcontext context = nullptr;
   std::thread worker;
   std::mutex mutex;
@@ -78,11 +79,12 @@ struct ncclBufferArena {
 static void prepareLoop(ncclBufferArena* a);
 
 ncclResult_t ncclPoolOpen(ncclContextPages* pages, ncclBufferPreparation* prep, size_t bytes, int mode,
-                          ncclBufferArena** arena, char** base) {
+                          ncclBufferArena** arena, char** base, bool send) {
   if (!pages || !prep || !bytes || !ncclCuMemEnable()) return ncclSuccess;
   std::lock_guard<std::mutex> guard(pages->mutex);
   auto* a = pages->arenas;
-  while (a && (a->bytes != bytes || a->mode != mode)) a = a->next;
+  // TX and RX need independent credit windows, capacity floors and MR domains.
+  while (a && (a->bytes != bytes || a->mode != mode || a->send != send)) a = a->next;
   if (!a) {
     int device, supported;
     CUdevice dev;
@@ -102,6 +104,7 @@ ncclResult_t ncclPoolOpen(ncclContextPages* pages, ncclBufferPreparation* prep, 
     cudaDeviceProp props;
     CUDACHECK(cudaGetDeviceProperties(&props, device));
     a->mode = mode;
+    a->send = send;
     if (mode) CUCHECK(cuCtxGetCurrent(&a->context));
     a->bytes = bytes;
     a->stride = DIVUP(bytes, granularity) * granularity;
@@ -128,7 +131,8 @@ ncclResult_t ncclPoolOpen(ncclContextPages* pages, ncclBufferPreparation* prep, 
 static ncclResult_t addSlab(ncclBufferArena* a, unsigned count, bool demand) {
   const unsigned n = a->count.load(std::memory_order_relaxed);
   if (!count || count > a->extent / a->stride - n) return ncclSystemError;
-  ncclBufferReservation reservation(*a->preparation, {ncclPrepareNet, a->stride, count, 0, 0, count});
+  const auto kind = a->send ? ncclPrepareNetSend : ncclPrepareNet;
+  ncclBufferReservation reservation(*a->preparation, {kind, a->stride, count, 0, 0, count});
   if (!reservation.grow) return ncclSystemError;
   std::unique_ptr<PoolSlab> p(new PoolSlab);
   p->count = count;
@@ -148,8 +152,8 @@ static ncclResult_t addSlab(ncclBufferArena* a, unsigned count, bool demand) {
   p->next = a->first.load(std::memory_order_relaxed);
   a->first.store(p.release(), std::memory_order_release);
   a->count.store(n + count, std::memory_order_release);
-  INFO(NCCL_ALLOC, "NET_POOL event=grow count=%u stride=%zu demand=%d batch=%u async=%d", n + count, a->stride,
-       int(demand), count, int(a->mode != 0));
+  INFO(NCCL_ALLOC, "NET_POOL event=grow count=%u stride=%zu demand=%d batch=%u async=%d dir=%s", n + count, a->stride,
+       int(demand), count, int(a->mode != 0), a->send ? "send" : "recv");
   return ncclSuccess;
 unmap:
   (void)CUPFN(cuMemUnmap)(addr, bytes);
@@ -230,7 +234,8 @@ static ncclResult_t registerSlab(ncclPoolClient* c, PoolSlab* p, void** out) {
                             p->count * a->stride, &handle));
     v = new PoolView{p, handle, list->load(std::memory_order_relaxed)};
     list->store(v, std::memory_order_release);
-    INFO(NCCL_ALLOC, "NET_POOL event=register dev=%d offset=%zu slots=%u global=1", c->domain->dev, offset, p->count);
+    INFO(NCCL_ALLOC, "NET_POOL event=register dev=%d offset=%zu slots=%u global=1 dir=%s", c->domain->dev, offset,
+         p->count, a->send ? "send" : "recv");
   }
   if (out) *out = v->handle;
   return ncclSuccess;
@@ -344,7 +349,7 @@ ncclResult_t ncclPoolLeave(ncclPoolClient* c) {
   auto* a = c->arena;
   std::unique_lock<std::mutex> lock(a->mutex);
   // Progress has stopped. Wait for this endpoint's last callback before
-  // closing its recvComm. An unposted result can be safely given back.
+  // closing the network connection. An unposted result can be safely given back.
   auto** member = &a->members;
   while (*member != c) member = &(*member)->member;
   *member = c->member;
@@ -396,13 +401,14 @@ void ncclPoolDestroy(ncclContextPages* pages) {
       delete p;
       p = next;
     }
-    INFO(NCCL_ALLOC, "NET_POOL event=destroy count=%u stride=%zu abandoned=%u", a->count.load(), a->stride, abandoned);
+    INFO(NCCL_ALLOC, "NET_POOL event=destroy count=%u stride=%zu abandoned=%u dir=%s", a->count.load(), a->stride,
+         abandoned, a->send ? "send" : "recv");
     if (CUPFN(cuMemAddressFree)(a->base, a->extent) != CUDA_SUCCESS) WARN("Pool VA release failed");
     delete a;
   }
 }
 #else
-ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**) {
+ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**, bool) {
   return ncclSuccess;
 }
 ncclResult_t ncclPoolJoin(ncclBufferArena*, int, ncclPoolRegistration, ncclPoolClient**) { return ncclInternalError; }

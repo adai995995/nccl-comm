@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // bench DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MASTER_IPV4 PORT [BURST [WIDTH [GRAPH [RAMP]]]]
-// OP is allreduce or pair. The shared directory must be new and private.
+// OP is allreduce, pair, allgather, reducescatter or mixed. The directory must be new and private.
+// KIB is the total gathered or scattered size. Mixed batches are for correctness only.
 // One process per GPU. Use a dedicated TCP control port and identical arguments on all ranks.
 #include <cuda_runtime.h>
 #include <nccl.h>
@@ -84,8 +85,9 @@ struct Control {
 struct Sample {
   double wall = 0, gpu = 0, submit = 0, span = 0, sum = 0;
 };
-static size_t count;
-static bool pairOp;
+static size_t count, mixedExtra;
+static bool pairOp, gatherOp, scatterOp;
+static std::vector<size_t> mixedSizes;
 static std::vector<float> host;
 struct Domain {
   int id, n, member;
@@ -93,6 +95,7 @@ struct Domain {
   cudaStream_t stream;
   cudaEvent_t start, end;
   float *src, *dst;
+  size_t sendCount, recvCount;
   cudaGraph_t graph = nullptr;
   cudaGraphExec_t exec = nullptr;
 
@@ -101,11 +104,14 @@ struct Domain {
     n = size;
     member = rank % n;
     ENSURE(!pairOp || n % 2 == 0);
+    ENSURE(!(gatherOp || scatterOp) || count % n == 0);
+    sendCount = gatherOp ? count / n : count;
+    recvCount = scatterOp ? count / n : count + mixedExtra;
     CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     CHECK(cudaEventCreate(&start));
     CHECK(cudaEventCreate(&end));
-    CHECK(cudaMalloc(reinterpret_cast<void**>(&src), count * sizeof(float)));
-    CHECK(cudaMalloc(reinterpret_cast<void**>(&dst), count * sizeof(float)));
+    CHECK(cudaMalloc(reinterpret_cast<void**>(&src), sendCount * sizeof(float)));
+    CHECK(cudaMalloc(reinterpret_cast<void**>(&dst), recvCount * sizeof(float)));
   }
   Sample init(Control& ctl, const std::string& dir) {
     auto path = dir + "/uid." + std::to_string(id);
@@ -143,22 +149,38 @@ struct Domain {
       CHECK(ncclSend(src, count, ncclFloat, peer(), comm, stream));
       CHECK(ncclRecv(dst, count, ncclFloat, peer(), comm, stream));
       CHECK(ncclGroupEnd());
+    } else if (gatherOp) {
+      CHECK(ncclAllGather(src, dst, sendCount, ncclFloat, comm, stream));
+    } else if (scatterOp) {
+      CHECK(ncclReduceScatter(src, dst, recvCount, ncclFloat, ncclSum, comm, stream));
     } else {
+      // Keep each shorter result intact for verification after the full-size call.
+      size_t offset = count;
+      for (size_t len : mixedSizes) {
+        CHECK(ncclAllReduce(src, dst + offset, len, ncclFloat, ncclSum, comm, stream));
+        offset += len;
+      }
       CHECK(ncclAllReduce(src, dst, count, ncclFloat, ncclSum, comm, stream));
     }
   }
   int seed(int phase, size_t i) const { return 1 + phase * 8192 + id * 257 + int(i % 251); }
   void prepare(int phase) {
-    for (size_t j = 0; j < count; ++j) host[j] = float(seed(phase, j) + member);
-    CHECK(cudaMemcpy(src, host.data(), count * sizeof(float), cudaMemcpyHostToDevice));
-    CHECK(cudaMemset(dst, 0, count * sizeof(float)));
+    for (size_t j = 0; j < sendCount; ++j) host[j] = float(seed(phase, j) + member);
+    CHECK(cudaMemcpy(src, host.data(), sendCount * sizeof(float), cudaMemcpyHostToDevice));
+    CHECK(cudaMemset(dst, 0, recvCount * sizeof(float)));
     CHECK(cudaDeviceSynchronize());
   }
   void verify(int phase) {
-    CHECK(cudaMemcpy(host.data(), dst, count * sizeof(float), cudaMemcpyDeviceToHost));
-    for (size_t j = 0; j < count; ++j) {
-      int v = seed(phase, j);
-      v = pairOp ? v + peer() : v * n + n * (n - 1) / 2;
+    CHECK(cudaMemcpy(host.data(), dst, recvCount * sizeof(float), cudaMemcpyDeviceToHost));
+    size_t start = 0, end = recvCount - mixedExtra, part = 0;
+    for (size_t j = 0; j < recvCount; ++j) {
+      if (j == end) {
+        start = end;
+        end += mixedSizes[part++];
+      }
+      int v = seed(phase, scatterOp ? member * recvCount + j : j - start);
+      if (gatherOp) v = seed(phase, j % sendCount) + int(j / sendCount);
+      else v = pairOp ? v + peer() : v * n + n * (n - 1) / 2;
       if (host[j] != float(v)) {
         fprintf(stderr,"BAD rank=%d comm=%d phase=%d i=%zu got=%g expected=%d\n", rank, id, phase, j, host[j], v);
         _exit(3);
@@ -222,9 +244,19 @@ int main(int argc, char** argv) {
   ENSURE(width >= 1 && width <= full + half && graph <= 1);
   ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0 && full && full <= 64);
   ENSURE(half <= 1 && (!half || (world >= 4 && world % 2 == 0)) && iters >= full + half);
-  ENSURE(kib && kib <= 262144 && (op == "pair" || op == "allreduce") && port && port <= 65535);
   pairOp = op == "pair";
+  gatherOp = op == "allgather";
+  scatterOp = op == "reducescatter";
+  ENSURE(kib && kib <= 262144 && port && port <= 65535);
+  ENSURE(pairOp || gatherOp || scatterOp || op == "allreduce" || op == "mixed");
   count = size_t(kib) * 1024 / sizeof(float);
+  if (op == "mixed") {
+    for (int size : {4, 1024, 128}) {
+      if (size >= kib) continue;
+      mixedSizes.push_back(size_t(size) * 1024 / sizeof(float));
+      mixedExtra += mixedSizes.back();
+    }
+  }
   const int n = full + half;
   alarm(240);
   Control ctl;
@@ -234,7 +266,7 @@ int main(int argc, char** argv) {
   const int dev = devices == 1 ? 0 : rank % local;
   CHECK(cudaSetDevice(dev));
   std::vector<Domain> domains(n);
-  host.resize(count);
+  host.resize(count + mixedExtra);
   for (int i = 0; i < n; ++i) {
     domains[i].setup(i, i < full ? world : world/2);
     domains[i].prepare(0);

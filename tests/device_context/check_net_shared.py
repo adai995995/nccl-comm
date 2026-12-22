@@ -41,17 +41,59 @@ def check(path, rank, expected):
     return counts
 
 
+def check_pools(path, reuse):
+    # The same slab can have one MR on each of several compatible NICs.
+    # Count physical capacity from grow/destroy events, never from MR counts.
+    counts = collections.Counter()
+    for line in path.read_text(errors="replace").splitlines():
+        if "NET_POOL event=" not in line:
+            continue
+        row = dict(re.findall(r"(\w+)=(\S+)", line))
+        if row["event"] == "register":
+            continue
+        direction = row["dir"]
+        if direction not in ("send", "recv"):
+            raise ValueError(f"{path}: invalid pool direction")
+        if row["event"] == "close":
+            if int(row["active"]):
+                raise ValueError(f"{path}: lease still active at close")
+            if int(row["acquisitions"]):
+                counts[direction + "_users"] += 1
+                counts[direction + "_leases"] += int(row["acquisitions"])
+        elif row["event"] == "grow":
+            counts[direction + "_allocated"] += int(row["batch"]) * int(row["stride"])
+        elif row["event"] == "destroy":
+            if int(row["abandoned"]):
+                raise ValueError(f"{path}: abandoned slot")
+            counts[direction + "_slots"] += int(row["count"])
+            counts[direction + "_released"] += int(row["count"]) * int(row["stride"])
+    for direction in ("send", "recv"):
+        slots = counts[direction + "_slots"]
+        users = counts[direction + "_users"]
+        if not slots or not users or counts[direction + "_allocated"] != counts[direction + "_released"]:
+            raise ValueError(f"{path}: missing {direction} activity or unbalanced pool capacity")
+        if reuse and users <= slots:
+            raise ValueError(f"{path}: {users} {direction} users for {slots} slots cannot prove reuse")
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("ranks", type=int)
-    parser.add_argument("expected", choices=("unused", "gdr", "host"))
+    parser.add_argument("expected", choices=("unused", "gdr", "host", "pools"))
+    parser.add_argument("--reuse", action="store_true", help="require cross-connector reuse on every rank")
     args = parser.parse_args()
+    if args.reuse and args.expected != "pools":
+        parser.error("--reuse requires pools")
     if args.ranks < 2:
         parser.error("expected at least two ranks")
     counts = collections.Counter()
     for rank in range(args.ranks):
-        counts.update(check(args.directory / f"out{rank}.log", rank, args.expected))
+        path = args.directory / f"out{rank}.log"
+        counts.update(check(path, rank, args.expected))
+        if args.expected == "pools":
+            counts.update(check_pools(path, args.reuse))
     if args.expected == "gdr" and not (counts["send"] and counts["recv"]):
         raise ValueError("expected both directions of GPU Direct RDMA")
     print(f"PASS {args.ranks} ranks, shared device allocations {dict(counts)}")

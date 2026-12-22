@@ -41,8 +41,8 @@ bool ncclBufferPlanBindEdge(ncclComm* comm, ncclKernelPlan* plan, ncclConnector*
     // registration alone is insufficient evidence of a bypass.
     if (net && op->protocol == NCCL_PROTO_SIMPLE && op->reg && (index == 1 || (ring && op->ringAlgo)))
       b.type = ncclBufferBinding::User;
-    else if (net && !send && op->protocol == NCCL_PROTO_SIMPLE && !op->reg &&
-             (b.arena = ncclNetRecvArena(c)) != nullptr) {
+    else if (net && op->protocol == NCCL_PROTO_SIMPLE && !op->reg &&
+             (b.arena = send ? ncclNetSendArena(c) : ncclNetRecvArena(c)) != nullptr) {
       b.type = ncclBufferBinding::Pooled;
       b.bytes = comm->buffSizes[NCCL_PROTO_SIMPLE];
     } else if (!net && c->transportComm != (send ? &p2pTransport.send : &p2pTransport.recv))
@@ -68,26 +68,24 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
   ncclBufferFifoCheck check = {};
   // Preflight a single work's demand. Queued works reuse capacity. This
   // is a floor only: actual overlap is determined by the progress owners.
-  // Different access modes can coexist in a plan. The common single
-  // arena needs no allocation and no persistent connector pointer.
+  // Keep one arena per direction on the stack. Only mixed access modes
+  // within a direction need extra scratch storage.
   struct Demand {
     ncclBufferArena* arena;
     uint64_t work;
     unsigned count, peak;
     Demand* next;
-  } first = {};
+  } first[2] = {};
   for (auto* block = bindings.first; block; block = block->next) {
     for (unsigned i = 0; i < block->used; ++i) {
       auto& b = block->entries[i];
-      if (b.kind == ncclResourceRegistry::NetPool || b.kind == ncclResourceRegistry::NetSendPool) {
+      const bool fixedNet = b.kind == ncclResourceRegistry::NetPool || b.kind == ncclResourceRegistry::NetSendPool;
+      if (fixedNet) {
         if (b.send != (b.kind == ncclResourceRegistry::NetSendPool) ||
             b.protocol != NCCL_PROTO_SIMPLE || b.bytes != size_t(comm->buffSizes[NCCL_PROTO_SIMPLE]) ||
             !check.accept(b)) return false;
-        if (b.send) ++bindings.tx;
-        else ++bindings.rx;
-      }
-      if (b.type == ncclBufferBinding::Pooled) {
-        auto* d = &first;
+      } else if (b.type == ncclBufferBinding::Pooled) {
+        auto* d = &first[b.send];
         while (d->arena && d->arena != b.arena) {
           if (!d->next) d->next = ncclMemoryStackAlloc<Demand>(&comm->memScoped);
           d = d->next;
@@ -95,13 +93,17 @@ bool ncclBufferPlanResolve(ncclComm* comm, ncclKernelPlan* plan) {
         d->arena = b.arena;
         if (d->work != b.work) { d->work = b.work; d->count = 0; }
         if (++d->count > d->peak) d->peak = d->count;
-        ++bindings.rx;
+      }
+      if (fixedNet || b.type == ncclBufferBinding::Pooled) {
+        if (b.send) ++bindings.tx;
+        else ++bindings.rx;
       }
       bindings.count(b);
     }
   }
-  for (auto* d = &first; d && d->arena; d = d->next)
-    if (ncclPoolPrepare(d->arena, d->peak) != ncclSuccess) return false;
+  for (auto& list : first)
+    for (auto* d = &list; d && d->arena; d = d->next)
+      if (ncclPoolPrepare(d->arena, d->peak) != ncclSuccess) return false;
   // Append-only blocks are scoped to ncclGroupEnd. Eager kernels already
   // use published device tables. Keep the summary but drop scratch.
   if (!plan->persistent) bindings.first = bindings.last = nullptr;

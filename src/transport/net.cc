@@ -85,6 +85,7 @@ struct connectMapMem {
 };
 
 struct connectMap {
+  bool pooledSend; // The proxy publishes each SIMPLE offset before granting credit.
   bool pooledRecv; // Stable address, execution-scoped SIMPLE receive offset.
   int sameProcess;
   int shared;
@@ -102,6 +103,11 @@ struct connectMap {
 };
 
 struct sendNetResources {
+  ncclPoolClient* poolClient;
+  ncclPoolLease lease; // One operation at a time on this dedicated proxy queue.
+  uint64_t acquisitions;
+  bool globalIb;
+  bool cacheEligible;
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
   NetFootprint* footprint;
 #endif
@@ -242,6 +248,7 @@ NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 
 struct setupReq {
   bool poolEligible;
+  bool cacheEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   int tracePeer;
 #endif
@@ -257,9 +264,16 @@ struct setupReq {
   int sameDevice;  // proxy and kernel are on the same CUDA device
 };
 
+NCCL_PARAM(NetSendPool, "NET_SEND_POOL", 1);
 NCCL_PARAM(NetOptionalRecvCompletion, "NET_OPTIONAL_RECV_COMPLETION", 1);
 
 // A shared registration does not share queue or credit state.
+ncclBufferArena* ncclNetSendArena(ncclConnector* c) {
+  auto* connection = c->proxyConn.connection;
+  if (!c->proxyConn.sameProcess || !connection || !connection->transportResources) return nullptr;
+  return static_cast<sendNetResources*>(connection->transportResources)->simple.arena;
+}
+
 ncclBufferArena* ncclNetRecvArena(ncclConnector* c) {
   auto* connection = c->proxyConn.connection;
   if (!c->proxyConn.sameProcess || !connection || !connection->transportResources) return nullptr;
@@ -405,8 +419,8 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   req.tracePeer = (comm->topParentRanks)[peerInfo->rank];
 #endif
-  req.poolEligible = useContextPage(comm, connIndex) && graph == &comm->graphs[NCCL_ALGO_RING] &&
-                     proxyRank == myInfo->rank;
+  req.poolEligible = useContextPage(comm, connIndex) && proxyRank == myInfo->rank;
+  req.cacheEligible = req.poolEligible && graph == &comm->graphs[NCCL_ALGO_RING];
 
   NCCLCHECK(ncclProxyConnect(comm, TRANSPORT_NET, 1, proxyRank, &send->proxyConn));
   req.tpLocalRank = comm->topParentLocalRanks[comm->localRank];
@@ -790,10 +804,10 @@ static ncclResult_t sendConnect(struct ncclComm* comm, struct ncclConnect* conne
   send->conn.tail = &recvMem->tail;
   send->conn.stepSize = comm->buffSizes[NCCL_PROTO_SIMPLE] / NCCL_STEPS;
   send->conn.connFifo = recvMem->connFifo;
-  // Only fuse P2P buffers, continue to allocate dedicated buffers for ring/tree
+  // A pooled collective retains a dedicated connector and FIFO control state.
   for (int i = 0; i < NCCL_STEPS; i++) {
     send->conn.connFifo[i].offset = -1;
-    recvMem->connFifo[i].mode = map->shared ? NCCL_MODE_OFFSET : NCCL_MODE_NORMAL;
+    recvMem->connFifo[i].mode = (map->shared || map->pooledSend) ? NCCL_MODE_OFFSET : NCCL_MODE_NORMAL;
   }
 
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) send->conn.buffs[p] = NCCL_NET_MAP_GET_POINTER(map, gpu, buffs[p]);
@@ -1247,6 +1261,7 @@ static ncclResult_t sendProxySetup(struct ncclProxyConnection* connection, struc
   connection->transportResources = resources;
 
   resources->poolEligible = req->poolEligible;
+  resources->cacheEligible = req->cacheEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   resources->tracePeer = req->tracePeer;
 #endif
@@ -1267,6 +1282,7 @@ static ncclResult_t sendProxySetup(struct ncclProxyConnection* connection, struc
   resources->maxRecvs = props.maxRecvs;
   resources->netDeviceVersion = props.netDeviceVersion;
   resources->netDeviceType = props.netDeviceType;
+  resources->globalIb = proxyState->ncclNet == &ncclNetIb && props.regIsGlobal;
 
   /* point-to-point size limits*/
   resources->maxP2pBytes = props.maxP2pBytes;
@@ -1428,6 +1444,59 @@ static ncclResult_t sendProxyConnect(struct ncclProxyConnection* connection, str
   return finishNetMap(proxyState, connection, resources, resources->netSendComm, ret);
 }
 
+static void* netEndpoint(sendNetResources* r) { return r->netSendComm; }
+static void* netEndpoint(recvNetResources* r) { return r->netRecvComm; }
+
+template <typename Resources>
+static ncclResult_t registerNetBuffer(ncclNet_t* net, Resources* r, char* ptr,
+                                        size_t bytes, int type, void** mr) {
+#if CUDA_VERSION >= 11070
+  if (type == NCCL_PTR_CUDA && r->useDmaBuf) {
+    int fd;
+    size_t span = bytes;
+    ALIGN_SIZE(span, ncclOsGetPageSize());
+    CUCHECK(cuMemGetHandleForAddressRange((void*)&fd, (CUdeviceptr)ptr, span, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
+                                          getHandleForAddressRangeFlags(r->useGdr)));
+    ncclResult_t result = net->regMrDmaBuf(netEndpoint(r), ptr, bytes, type, 0ULL, fd, mr);
+    (void)close(fd);
+    return result;
+  }
+#endif
+  return net->regMr(netEndpoint(r), ptr, bytes, type, mr);
+}
+
+template <typename Resources>
+static ncclResult_t registerIbSlab(void* endpoint, char* ptr, size_t bytes, void** mr) {
+  return registerNetBuffer(&ncclNetIb, static_cast<Resources*>(endpoint), ptr, bytes, NCCL_PTR_CUDA, mr);
+}
+
+template <typename Resources>
+static ncclResult_t deregisterIbSlab(void* endpoint, void* mr) {
+  return ncclNetIb.deregMr(netEndpoint(static_cast<Resources*>(endpoint)), mr);
+}
+
+// The address is stable across graph replays. Only the offset and the MR
+// change per execution. Registration never crosses a NIC or direction.
+template <typename Resources>
+static ncclResult_t openSimplePool(ncclProxyState* state, Resources* r, bool send) {
+  ncclBufferArena* arena = nullptr;
+  char* base = nullptr;
+  const size_t bytes = state->buffSizes[NCCL_PROTO_SIMPLE];
+  const int mode = r->globalIb ? 1 + 2 * int(r->useGdr) + int(r->useDmaBuf) : 0;
+  NCCLCHECK(ncclPoolOpen(ncclBufferPages(state->bufferManager), state->bufferPreparation,
+                         bytes, mode, &arena, &base, send));
+  if (!arena) return ncclSuccess;
+  if (!r->simple.bindArena(arena, base, bytes)) return ncclInternalError;
+  if (r->globalIb) {
+    ncclPoolRegistration reg = {r, registerIbSlab<Resources>, deregisterIbSlab<Resources>};
+    NCCLCHECK(ncclPoolJoin(arena, r->netDev, reg, &r->poolClient));
+  }
+  auto& bank = r->map.mems[NCCL_NET_MAP_SHARED_DEVMEM];
+  bank.cpuPtr = bank.gpuPtr = r->simple.resolve();
+  bank.size = bytes;
+  return ncclSuccess;
+}
+
 static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxyState* proxyState,
                                    sendNetResources* resources, void* respBuff, int respSize) {
   // Create structures
@@ -1438,12 +1507,17 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
   CUDACHECK(cudaGetDevice(&map->cudaDev));
 
   if (resources->shared == 0) {
-    // A context page has a private MR and uses the native fixed FIFO offset.
     if (resources->poolEligible && map->sameProcess && resources->sameDevice && resources->useGdr &&
-        resources->netDeviceType == NCCL_NET_DEVICE_HOST && !resources->netDeviceHandle)
-      NCCLCHECK(bindFifoPage(proxyState, connection, resources));
+        resources->netDeviceType == NCCL_NET_DEVICE_HOST && !resources->netDeviceHandle) {
+      if (resources->globalIb && ncclParamNetSendPool() == 1) {
+        NCCLCHECK(openSimplePool(proxyState, resources, true));
+        map->pooledSend = resources->poolClient != nullptr;
+      }
+      if (!map->pooledSend && resources->cacheEligible)
+        NCCLCHECK(bindFifoPage(proxyState, connection, resources));
+    }
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      const bool pooled = p == NCCL_PROTO_SIMPLE && resources->simple.view;
+      const bool pooled = p == NCCL_PROTO_SIMPLE && (map->pooledSend || resources->simple.view);
       NCCL_NET_MAP_ADD_POINTER(map, pooled, p != NCCL_PROTO_LL && resources->useGdr ? 1 : 0, proxyState->buffSizes[p],
                                buffs[p]);
       resources->buffSizes[p] = proxyState->buffSizes[p];
@@ -1509,37 +1583,19 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
   resources->sendMem = (struct ncclSendMem*)NCCL_NET_MAP_GET_POINTER(map, cpu, sendMem);
   resources->recvMem = (struct ncclRecvMem*)NCCL_NET_MAP_GET_POINTER(map, cpu, recvMem);
 
-  // Only the native multiplexed P2P transport requires proxy-issued credit.
-  (resources->gdcSync ? *resources->gdcSync : resources->sendMem->head) = map->shared ? -NCCL_STEPS : 0;
+  // Zero initial credit. A writer cannot use an unassigned or stale offset.
+  (resources->gdcSync ? *resources->gdcSync : resources->sendMem->head) =
+    (map->shared || map->pooledSend) ? -NCCL_STEPS : 0;
   if (resources->gdcSync) wc_store_fence(); // Flush out WC write
   for (int i = 0; i < NCCL_STEPS; i++) resources->recvMem->connFifo[i].size = -1;
 
   for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
     resources->buffers[p] = NCCL_NET_MAP_GET_POINTER(map, cpu, buffs[p]);
+    if (p == NCCL_PROTO_SIMPLE && map->pooledSend) continue;
     if (resources->buffers[p]) {
-#if CUDA_VERSION >= 11070
-      /* DMA-BUF support */
       int type = NCCL_NET_MAP_DEV_MEM(map, buffs[p]) ? NCCL_PTR_CUDA : NCCL_PTR_HOST;
-      if (type == NCCL_PTR_CUDA && resources->useDmaBuf) {
-        int dmabuf_fd;
-        size_t dmaBufSize = resources->buffSizes[p];
-        ALIGN_SIZE(dmaBufSize, ncclOsGetPageSize());
-        CUCHECK(cuMemGetHandleForAddressRange((void*)&dmabuf_fd, (CUdeviceptr)resources->buffers[p], dmaBufSize,
-                                              CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                              getHandleForAddressRangeFlags(resources->useGdr)));
-        ncclResult_t dmaBufRegRes =
-          proxyState->ncclNet->regMrDmaBuf(resources->netSendComm, resources->buffers[p], resources->buffSizes[p], type,
-                                           0ULL, dmabuf_fd, &resources->mhandles[p]);
-        (void)close(dmabuf_fd);
-        NCCLCHECK(dmaBufRegRes);
-      } else // FALL-THROUGH to nv_peermem GDR path
-#endif
-      {
-        NCCLCHECK(proxyState->ncclNet->regMr(resources->netSendComm, resources->buffers[p], resources->buffSizes[p],
-                                             NCCL_NET_MAP_DEV_MEM(map, buffs[p]) ? NCCL_PTR_CUDA : NCCL_PTR_HOST,
-                                             &resources->mhandles[p]));
-      }
-
+      NCCLCHECK(registerNetBuffer(proxyState->ncclNet, resources, resources->buffers[p], resources->buffSizes[p],
+                                  type, &resources->mhandles[p]));
       resources->registered[p] = true;
       // Copy the mhandle dptr, if implemented
       if (resources->netDeviceHandle && proxyState->ncclNet->getDeviceMr) {
@@ -1555,31 +1611,6 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
   return ncclSuccess;
 }
 
-static ncclResult_t registerRecvBuffer(ncclNet_t* net, recvNetResources* r, char* ptr,
-                                        size_t bytes, int type, void** mr) {
-#if CUDA_VERSION >= 11070
-  if (type == NCCL_PTR_CUDA && r->useDmaBuf) {
-    int fd;
-    size_t span = bytes;
-    ALIGN_SIZE(span, ncclOsGetPageSize());
-    CUCHECK(cuMemGetHandleForAddressRange((void*)&fd, (CUdeviceptr)ptr, span, CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD,
-                                          getHandleForAddressRangeFlags(r->useGdr)));
-    ncclResult_t result = net->regMrDmaBuf(r->netRecvComm, ptr, bytes, type, 0ULL, fd, mr);
-    (void)close(fd);
-    return result;
-  }
-#endif
-  return net->regMr(r->netRecvComm, ptr, bytes, type, mr);
-}
-
-static ncclResult_t registerIbSlab(void* endpoint, char* ptr, size_t bytes, void** mr) {
-  return registerRecvBuffer(&ncclNetIb, static_cast<recvNetResources*>(endpoint), ptr, bytes, NCCL_PTR_CUDA, mr);
-}
-
-static ncclResult_t deregisterIbSlab(void* endpoint, void* mr) {
-  return ncclNetIb.deregMr(static_cast<recvNetResources*>(endpoint)->netRecvComm, mr);
-}
-
 static ncclResult_t acquireRecvBuffer(ncclProxyState* state, recvNetResources* r, void** mr) {
   auto** link = &r->registrations;
   NCCLCHECK(ncclPoolAcquire(r->simple.arena, *link ? (*link)->slot : nullptr, &r->lease));
@@ -1591,7 +1622,7 @@ static ncclResult_t acquireRecvBuffer(ncclProxyState* state, recvNetResources* r
   } else {
     ncclResult_t result = ncclCalloc(&entry, 1);
     if (result == ncclSuccess)
-      result = registerRecvBuffer(state->ncclNet, r, r->simple.resolve() + slot->offset, r->simple.bytes,
+      result = registerNetBuffer(state->ncclNet, r, r->simple.resolve() + slot->offset, r->simple.bytes,
                                   NCCL_PTR_CUDA, &entry->handle);
     if (result != ncclSuccess) {
       free(entry);
@@ -1682,23 +1713,8 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
   if (resources->shared == 0) {
     if (resources->poolEligible && resources->useGdr && resources->sameDevice &&
         resources->netDeviceType == NCCL_NET_DEVICE_HOST && !resources->netDeviceHandle) {
-      ncclBufferArena* arena = nullptr;
-      char* base = nullptr;
-      const size_t bytes = proxyState->buffSizes[NCCL_PROTO_SIMPLE];
-      const int mode = resources->globalIb ? 1 + 2 * int(resources->useGdr) + int(resources->useDmaBuf) : 0;
-      NCCLCHECK(ncclPoolOpen(ncclBufferPages(proxyState->bufferManager), proxyState->bufferPreparation,
-                             bytes, mode, &arena, &base));
-      if (arena) {
-        if (!resources->simple.bindArena(arena, base, bytes)) return ncclInternalError;
-        if (resources->globalIb) {
-          ncclPoolRegistration reg = {resources, registerIbSlab, deregisterIbSlab};
-          NCCLCHECK(ncclPoolJoin(arena, resources->netDev, reg, &resources->poolClient));
-        }
-        auto& bank = map->mems[NCCL_NET_MAP_SHARED_DEVMEM];
-        bank.cpuPtr = bank.gpuPtr = resources->simple.resolve();
-        bank.size = bytes;
-        map->pooledRecv = true;
-      }
+      NCCLCHECK(openSimplePool(proxyState, resources, false));
+      map->pooledRecv = resources->simple.arena != nullptr;
     }
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
       const bool pooled = p == NCCL_PROTO_SIMPLE && map->pooledRecv;
@@ -1767,7 +1783,7 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
     if (p == NCCL_PROTO_SIMPLE && map->pooledRecv) continue;
     if (resources->buffers[p]) {
       int type = NCCL_NET_MAP_DEV_MEM(map, buffs[p]) ? NCCL_PTR_CUDA : NCCL_PTR_HOST;
-      NCCLCHECK(registerRecvBuffer(proxyState->ncclNet, resources, resources->buffers[p], resources->buffSizes[p],
+      NCCLCHECK(registerNetBuffer(proxyState->ncclNet, resources, resources->buffers[p], resources->buffSizes[p],
                                     type, &resources->mhandles[p]));
       resources->registered[p] = true;
       // Copy the mhandle dptr
@@ -1792,6 +1808,14 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
     return ncclSuccess;
   }
 
+  if (resources && resources->poolClient) {
+    // An aborted send cannot return a potentially live DMA source.
+    INFO(NCCL_ALLOC, "NET_POOL event=close channel=%d acquisitions=%llu active=%d dir=send", resources->channelId,
+         (unsigned long long)resources->acquisitions, int(resources->lease.slot != nullptr));
+    ncclResult_t result = ncclPoolLeave(resources->poolClient);
+    resources->poolClient = nullptr;
+    NCCLCHECK(result);
+  }
   if (connection->state == connConnected) {
     while (!ncclIntruQueueEmpty(&connection->proxyMemHandleQueue)) {
       struct proxyMemHandle* memHandle = ncclIntruQueueDequeue(&connection->proxyMemHandleQueue);
@@ -1842,7 +1866,8 @@ static ncclResult_t sendProxyFree(struct ncclProxyConnection* connection, struct
   }
 
   if (resources) {
-    if (resources->simple.view && connection->state != connConnected && resources->netSendComm) {
+    if ((resources->simple.view || resources->simple.arena) && connection->state != connConnected &&
+        resources->netSendComm) {
       for (int p = 0; p < NCCL_NUM_PROTOCOLS; ++p)
         if (resources->registered[p])
           NCCLCHECK(proxyState->ncclNet->deregMr(resources->netSendComm, resources->mhandles[p]));
@@ -1881,7 +1906,7 @@ static ncclResult_t recvProxyFree(struct ncclProxyConnection* connection, struct
     // An interrupted operation may still have device readers or writes
     // in flight. Its slot stays quarantined until context teardown.
     if (resources->simple.arena)
-      INFO(NCCL_ALLOC, "NET_POOL event=close channel=%d acquisitions=%llu active=%d", resources->channelId,
+      INFO(NCCL_ALLOC, "NET_POOL event=close channel=%d acquisitions=%llu active=%d dir=recv", resources->channelId,
            (unsigned long long)resources->acquisitions, int(resources->lease.slot != nullptr));
     while (resources->registrations) {
       auto* mr = resources->registrations;
@@ -1977,6 +2002,16 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
       volatile struct ncclConnFifo* connFifo = (volatile struct ncclConnFifo*)resources->recvMem->connFifo;
       int stepSize = resources->buffSizes[p] / NCCL_STEPS;
       char* localBuff = NCCL_NET_MAP_GET_POINTER(&resources->map, cpu, buffs[p]);
+      const bool leasedSend = resources->poolClient && p == NCCL_PROTO_SIMPLE && !sub->reg;
+      if (leasedSend && !resources->lease.slot) {
+        NCCLCHECK(ncclPoolPoll(resources->poolClient, &resources->lease, &sub->sendMhandle));
+        if (!resources->lease.slot) continue; // Let unrelated connections progress.
+        resources->acquisitions++;
+        // One lease covers the whole FIFO, including PAT lookahead and ring wrap.
+        for (int i = 0; i < NCCL_STEPS; ++i)
+          connFifo[i].offset = resources->lease.slot->offset + i * stepSize;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
       // Post buffers to the GPU
       if (sub->posted < sub->nsteps && sub->posted < sub->done + maxDepth) {
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
@@ -1992,8 +2027,10 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         }
         ncclProfilerStartSendProxyStepEvent(s, args, postedStepId);
         int buffSlot = (sub->base + sub->posted) % NCCL_STEPS;
-        if (resources->shared) {
-          if (!sub->reg) {
+        // The head is common to all protocols. Even LL/LL128 and registered
+        // sends must not grant credit past this operation into the next lease.
+        if (resources->shared || resources->poolClient) {
+          if (resources->shared && !sub->reg) {
             int sharedBuffSlot = sub->posted % maxDepth;
             ssize_t offset;
             NCCLCHECK(sharedBuffersGet(proxyState, sub->channelId, sharedBuffSlot * args->nsubs + s, &offset, NULL));
@@ -2019,7 +2056,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         if (connFifo[buffSlot].size != -1 && (*recvTail > tail || p == NCCL_PROTO_LL)) {
           // We have something to receive, let's check if it's completely ready.
           int size = connFifo[buffSlot].size;
-          bool shared = (p == NCCL_PROTO_SIMPLE) && resources->shared;
+          bool shared = (p == NCCL_PROTO_SIMPLE) && (resources->shared || leasedSend);
           char* buff = shared ? localBuff + connFifo[buffSlot].offset : localBuff + buffSlot * stepSize;
           int ready = 1;
           if (p == NCCL_PROTO_LL128) {
@@ -2103,13 +2140,15 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
           sub->done += args->sliceSteps;
           ncclProfilerStopProxyStepEvent(s, args, doneStepId);
 
-          if (resources->shared == 0) {
+          if (!resources->shared && !resources->poolClient) {
             volatile uint64_t* sendHead = resources->gdcSync ? resources->gdcSync : &resources->sendMem->head;
             *sendHead = sub->base + sub->done;
             if (resources->gdcSync) wc_store_fence(); // Flush out WC write
           }
           args->idle = 0;
           if (sub->done == sub->nsteps) {
+            // All sends completed in FIFO order. isend alone cannot retire a DMA source.
+            if (leasedSend && !resources->lease.retire()) return ncclInternalError;
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
             if (resources->footprint) resources->footprint->finish(args, sub);
 #endif

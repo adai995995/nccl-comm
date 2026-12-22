@@ -15,7 +15,7 @@ flowchart TD
   CA -->|private view A| P[CUDA context page pool]
   CB -->|private view B| P
   P --> H[P2P pages with separate control ranges]
-  P --> N[NET SIMPLE receive slabs]
+  P --> N[NET SIMPLE slabs per direction]
   N --> V[Registered views per compatible NIC]
 ```
 
@@ -31,9 +31,9 @@ flowchart TD
    exchanges the addresses for this communicator. No slot vote, service
    replacement or launch-time rebuild occurs. Topology caching and explicit
    split compilation remain independent of the transport.
-2. On connection setup the transport acquires storage and publishes a stable
-   pointer. The plan records the selected range when enabled. The pool lock
-   protects ownership changes outside the steady-state submission path.
+2. The transport publishes a fixed pointer or a stable arena base at setup.
+   The plan records the range or demand per direction. The proxy leases
+   a slot at execution, including on each graph replay.
 3. For the idle connection cache, NET close deregisters memory and closes the network
    connection. Only then can the page return to the idle list. A later
    connector may reuse the bytes with its own registration. Abort, failed
@@ -47,12 +47,15 @@ flowchart TD
 ## Scope and costs
 
 `NCCL_DEVICE_POOL=1` enables plan binding and eligible NET SIMPLE pages.
-The send cache covers eligible Ring connections. Dedicated index-zero SIMPLE
-receives can lease staging ranges during execution with runtime connection
-setup, cuMem, a host-driven GDR connection, a local proxy on the same GPU,
-one rank per process and no MNNVL. A direct user transfer skips these ranges.
-The pool keeps the high-water capacity until context teardown. A completed
-kernel alone does not transfer remote write permission.
+Dedicated index-zero connections can use execution-scoped FIFOs with runtime
+connection setup, cuMem, a host-driven GDR connection, a local proxy on the
+same GPU, one rank per process and no MNNVL. A registered user transfer
+skips staging. The pool keeps the high-water capacity until context teardown.
+
+Sending additionally requires the built-in IB provider with global registrations.
+Set `NCCL_NET_SEND_POOL=0` to retain the fixed send path and the receive pool.
+Ineligible send connections use the existing bank or the eligible idle Ring
+page cache. The native multiplexed network P2P path keeps its own scheduling.
 
 Control slabs and eligible cross-process cuMem P2P write headers use context
 storage independently of NET pooling. `NCCL_BUFFER_MANAGER=1` enables
@@ -60,13 +63,13 @@ additional tracking for diagnostic runs. The old Fabric slot controls,
 P2P credit kernels and ordered NET queue worker have been removed. The
 hardware NVLink fabric and the topology atlas are unrelated to those controls.
 
-## Asynchronous receive preparation
+## Asynchronous FIFO preparation
 
 The built-in IB provider advertises global registrations. For this provider
-a CUDA context owns one arena per FIFO size and GDR/export mode. A slab is a
+a CUDA context owns separate send and receive arenas per FIFO size and GDR/export mode. A slab is a
 single mapped physical allocation containing independent FIFO slots. A
 registration view covers the slab on one compatible IB device. Other plugins
-continue to register each slot per endpoint on their existing progress path.
+continue to register each receive slot per endpoint on their existing progress path.
 
 ```mermaid
 flowchart LR
@@ -74,9 +77,13 @@ flowchart LR
   W --> M[Allocate and map slab]
   M --> R[Register on compatible NIC]
   R --> V[Publish ready view]
-  Q[Receive proxy] --> S{Free registered slot?}
+  Q[Proxy progress] --> S{Free registered slot?}
   V --> S
-  S -->|yes| I[Post receive with offset and MR]
+  S -->|receive| I[Post receive with offset and MR]
+  S -->|send| T[Write offsets and grant send credit]
+  T --> G[GPU fills FIFO]
+  G --> D[Send and test all NIC requests]
+  D --> F
   S -->|no| W
   I --> A[NIC consumed and GPU acknowledged]
   A --> F[Release slot generation]
@@ -88,7 +95,7 @@ flowchart LR
   request identifies the device. Planning never takes a lease.
 - **Execution.** Try the last slot, then free slots in any registered view
   for that device. A miss queues at most one request per dedicated connector.
-  Progress polls it before the first receive post and can serve other work
+  Progress polls it before the first send credit or receive post and can serve other work
   meanwhile. The request stays in the progress phase so it cannot advance
   the connector step twice. Graph replay follows the same path.
 - **Capacity.** The worker rechecks availability before growing. Batch sizes
@@ -106,7 +113,40 @@ flowchart LR
   closing its network connection. The worker joins before context teardown
   unmaps any slab.
 
-See the [receive pool benchmark](../../tests/device_context/net_shared.md)
+## Send credit and completion
+
+A send lease covers one full SIMPLE FIFO. All offsets are relative to the
+stable base, including PAT's lookahead steps. The proxy writes the offsets
+and orders them before publishing credit. No additional remote permission
+message is sent. The peer still posts its receive through the normal NET
+protocol. The sender's credit governs local staging only.
+
+```mermaid
+sequenceDiagram
+  participant GPU as Sender GPU
+  participant P as Sender proxy
+  participant Pool as Context TX pool
+  participant IB as IB transport
+  P->>Pool: Try a registered slot
+  Pool-->>P: Offset, generation, MR
+  P->>GPU: Publish offsets then advance head
+  GPU->>P: Payload ready, size and tail
+  P->>IB: isend using the matching MR
+  IB-->>P: test completes for every slice
+  P->>Pool: Retire the same generation
+```
+
+The sender starts with zero credit. For a posted prefix of the operation,
+the proxy writes `head = base + posted - NCCL_STEPS`. The GPU's existing
+`head + NCCL_STEPS` check can only reach the end of that prefix. The proxy
+clears completed entries before it posts additional steps. It never returns
+an open window at completion. LL, LL128 and direct user sends on the same
+connector obey this limit too, even though they keep their own payload
+storage. Otherwise a protocol switch could allow a later SIMPLE sender
+to overwrite a reassigned slot. A resource miss can delay the first GPU
+write. The fast path needs no new stream event or host barrier.
+
+See the [network pool benchmark](../../tests/device_context/net_shared.md)
 for fixed-width measurements, graph replay and a live concurrency ramp.
 
 ## Validation

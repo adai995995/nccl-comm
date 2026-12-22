@@ -45,7 +45,7 @@ for ((i=0; i<LOCAL; ++i)); do
     "$OP" 8192 400 2048 "$MASTER_IPV4" "$PORT" 128 >"$RUN_DIR/out$r.log" 2>&1 &
   pids+=($!)
 done
-for p in "${pids[@]}"; do wait "$p" || exit 1; done
+for p in "${pids[`]}"; do wait "$p" || exit 1; done
 ```
 
 After all ranks exit, run the checker once. Each case requires a new directory.
@@ -72,7 +72,13 @@ net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MAST
 
 - `WORLD_COMMS` creates 1 to 64 independent full communicators. Set `HALF=1`
   to add two disjoint half-size groups with each rank in one of them.
-  `OP` accepts `allreduce` or `pair`. Pair mode requires even group sizes.
+  `OP` accepts `allreduce`, `pair`, `mixed`, `allgather` and `reducescatter`.
+  Pair mode requires even group sizes. For AllGather and ReduceScatter, KIB
+  specifies the total gathered output or scattered input. The float count
+  must be divisible by each group size. `mixed` sends 4 KiB, 1 MiB and
+  128 KiB AllReduces (skipping sizes at least KIB), then a KIB-sized
+  AllReduce. Each result has its own output range. This is a correctness
+  check. Its batch timings are unsuitable for single-operation comparisons.
 - `WIDTH` selects how many communicators are submitted before waiting on any
   stream. All groups remain alive. For example, compare fresh launches with
   `WORLD_COMMS=4 HALF=0` using widths 1, 2 and 4 at fixed message size.
@@ -135,15 +141,17 @@ waves. Set BURST to zero to skip the bandwidth phase.
   distinct inputs across phases and communicators. Graphs are destroyed
   before the per-communicator `destroy` measurements.
 
-## Context receive pool
+## Context send and receive pools
 
 Use a cuMem-capable device with GPUDirect RDMA, host network progress and
 one process per GPU. Start in a fresh shell without the legacy overrides.
 Set `NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1` for **both** builds. The
 feature is opt-in. Only dedicated, local, device-backed SIMPLE network
-receives at connection index zero use execution-scoped slices. A registered
-user transfer bypasses staging. Native shared P2P banks, send credits,
-LL and LL128 retain their existing lifetimes.
+connections at index zero are eligible. Sending requires the built-in IB
+provider with global registration. Repeat with `NCCL_NET_SEND_POOL=0` to
+isolate the effect of send pooling. A registered user transfer bypasses
+staging. LL and LL128 payloads remain private. All protocols use bounded
+send credits on eligible connectors.
 
 Use independent launches for each width. Physical pages grow on demand and
 stay resident until the last context user exits. A wide run followed by a
@@ -158,8 +166,8 @@ three distinct points in each fresh process.
 Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
 `NCCL_DEBUG_SUBSYS=INIT,ALLOC,NET`. Check the following evidence per rank.
 
-- `DEVICE_PLAN candidates` reports eligible receive edges. A plan reserves
-  capacity without acquiring the pages. `NET_POOL event=grow` reports mapped
+- `DEVICE_PLAN candidates` reports eligible edges. A plan reserves
+  capacity per direction without acquiring the pages. `NET_POOL event=grow` reports mapped
   capacity. Multiply the final count by the stride in bytes. A demand value
   of one identifies growth during proxy execution.
 - For the built-in IB global path, `async=1` indicates worker preparation.
@@ -178,9 +186,52 @@ Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
 - The older footprint CSV analyzer assumes one backing page per endpoint.
   Use the pool records and the benchmark memory snapshots for dynamic entries.
 
+For a multi-communicator collective run with one process per GPU, use the
+pool checker below on the diagnostic logs. `--reuse` additionally requires
+more active connectors than physical slots in each direction over the run.
+Try four communicators with width one. Omit `--reuse` for width four. Use
+separate runs for `OP=mixed` with `NCCL_ALGO=Ring` and automatic protocols,
+then `OP=allgather` and `OP=reducescatter` with `NCCL_ALGO=PAT` on supported
+systems. Check routing in `NCCL_DEBUG_SUBSYS=INIT,ALLOC,NET,TUNING,COLL`.
+
+```sh
+python3 tests/device_context/check_net_shared.py "$RUN_DIR" 16 pools --reuse
+python3 tests/device_context/check_buffer_prepare.py "$RUN_DIR"/out*.log
+```
+
 The CPU test checks batch limits, exclusivity and delayed completions without a GPU.
 
 ```sh
 c++ -std=c++14 -pthread -Isrc/fabric tests/device_context/test_buffer_pool.cc -o build/test_buffer_pool
 build/test_buffer_pool
 ```
+
+## Example send pool measurements
+
+Two nodes, eight GPUs each, one process per GPU, four independent 16-rank
+communicators and an 8 MiB FP32 AllReduce per stream. The three numbers
+in each cell are stock NCCL (ad2d192c), receive pool (d719b8ad) and both
+pools, respectively. Routing was automatic. Both custom versions used
+NCCL_DEVICE_POOL=1. This is a workload measurement, not a capacity limit.
+
+| Submission | MiB/GPU | First batch ms | P50 us | P99 us | GB/s per GPU |
+|---|---:|---:|---:|---:|---:|
+| Alternating | 3240 / 2502 / 2310 | 0.397 / 0.394 / 0.359 | 159.08 / 163.44 / 163.71 | 203.50 / 182.75 / 185.45 | 44.94 / 44.11 / 44.49 |
+| Two streams | 3240 / 2566 / 2438 | 0.488 / 2.169 / 4.434 | 202.45 / 205.73 / 204.69 | 219.11 / 219.74 / 220.95 | 70.64 / 70.84 / 72.52 |
+| Four streams | 3240 / 2694 / 2694 | 0.647 / 3.647 / 7.228 | 286.81 / 272.67 / 273.42 | 316.53 / 296.60 / 314.50 | 99.39 / 99.73 / 97.51 |
+| Two graph replays | 3248 / 2574 / 2451 | 0.557 / 2.248 / 4.240 | 325.13 / 348.31 / 315.30 | 408.44 / 405.76 / 389.65 | 60.85 / 53.41 / 60.05 |
+
+Each value is a median over three fresh launches per build in rotating order.
+All domains ran once individually before the first batch. The steady phase
+used 400 warmup batches and 2,048 timed batches (1,024 for graph replay).
+Times refer to the slowest rank for the whole batch. Bandwidth is aggregate
+payload throughput from 128 back-to-back batches. Memory is the per-rank
+mean steady delta from the preallocated test baseline, including runtime
+overheads. These timings used uninstrumented builds.
+
+In a separate alternating run every GPU used 16 send slots of 4 MiB for
+64 live send connectors. The additional saving compared to the receive-only
+build was 192 MiB per GPU. At full overlap this incremental saving vanished.
+The first wide batch could wait for new mappings and registrations. Four-stream
+P99 varied between 302 and 526 us with both pools enabled. Repeat the
+comparison for the target workload before making a latency guarantee.

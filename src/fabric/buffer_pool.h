@@ -56,7 +56,8 @@ struct ncclPoolLease {
 
 #ifndef NCCL_POOL_HOST_TEST
 #include "nccl.h"
-ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**);
+ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**,
+                          bool send = false);
 struct ncclPoolRegistration {
   void* endpoint;
   ncclResult_t (*create)(void*, char*, size_t, void**);
@@ -69,4 +70,5 @@ ncclResult_t ncclPoolPrepare(ncclBufferArena*, unsigned);
 ncclResult_t ncclPoolAcquire(ncclBufferArena*, ncclPoolSlot*, ncclPoolLease*);
 void ncclPoolDestroy(ncclContextPages*);
 ncclBufferArena* ncclNetRecvArena(ncclConnector*);
+ncclBufferArena* ncclNetSendArena(ncclConnector*);
 #endif
