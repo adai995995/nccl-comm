@@ -20,10 +20,16 @@ struct ncclP2pRecvLayout {
 
   bool prepare(const int* sizes, int omitted, size_t prefix) {
     if (base || !sizes || omitted < -1 || omitted >= Protocols) return false;
+    return prepareMask(sizes, omitted == -1 ? 0u : (1u << omitted), prefix);
+  }
+
+  bool prepareMask(const int* sizes, unsigned omitted, size_t prefix) {
+    if (base || !sizes || (omitted >> Protocols)) return false;
     used = prefix;
     for (int p = 0; p < Protocols; ++p) {
-      if (p != omitted && sizes[p] < 0) return false;
-      const size_t bytes = p == omitted ? 0 : static_cast<size_t>(sizes[p]);
+      const bool skip = (omitted & (1u << p)) != 0;
+      if (!skip && sizes[p] < 0) return false;
+      const size_t bytes = skip ? 0 : static_cast<size_t>(sizes[p]);
       if (bytes > SIZE_MAX - used) return false;
       ranges[p] = {used, bytes};
       used += bytes;
@@ -39,6 +45,24 @@ struct ncclP2pRecvLayout {
 
   char* address(int protocol) const {
     return base && ranges[protocol].bytes ? base + ranges[protocol].offset : nullptr;
+  }
+};
+
+// A single page per endpoint and upgrade. All channels of a protocol
+// are consecutive. Each endpoint derives the same layout independently.
+template<int Protocols>
+struct ncclP2pPageLayout {
+  size_t offset[Protocols], bytes;
+
+  bool prepare(const int* sizes, const uint8_t* counts, unsigned limit) {
+    bytes = 0;
+    for (int p = 0; p < Protocols; ++p) {
+      offset[p] = bytes;
+      if (!counts[p]) continue;
+      if (counts[p] > limit || sizes[p] <= 0 || size_t(sizes[p]) > (SIZE_MAX - bytes) / counts[p]) return false;
+      bytes += size_t(sizes[p]) * counts[p];
+    }
+    return bytes != 0;
   }
 };
 

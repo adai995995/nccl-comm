@@ -45,7 +45,7 @@ for ((i=0; i<LOCAL; ++i)); do
     "$OP" 8192 400 2048 "$MASTER_IPV4" "$PORT" 128 >"$RUN_DIR/out$r.log" 2>&1 &
   pids+=($!)
 done
-for p in "${pids[`]}"; do wait "$p" || exit 1; done
+for p in "${pids[@]}"; do wait "$p" || exit 1; done
 ```
 
 After all ranks exit, run the checker once. Each case requires a new directory.
@@ -72,10 +72,12 @@ net_shared DIR RANK NRANKS LOCAL_RANKS WORLD_COMMS HALF OP KIB WARMUP ITERS MAST
 
 - `WORLD_COMMS` creates 1 to 64 independent full communicators. Set `HALF=1`
   to add two disjoint half-size groups with each rank in one of them.
-  `OP` accepts `allreduce`, `pair`, `mixed`, `allgather` and `reducescatter`.
-  Pair mode requires even group sizes. For AllGather and ReduceScatter, KIB
-  specifies the total gathered output or scattered input. The float count
-  must be divisible by each group size. `mixed` sends 4 KiB, 1 MiB and
+  `OP` accepts `allreduce`, `pair`, `mixed`, `allgather`, `reducescatter`,
+  `broadcast`, `reduce`, `gather`, `scatter` and `alltoall`. Pair mode
+  requires even group sizes. For the gather and scatter families and
+  AlltoAll, KIB specifies the full tensor size, and the float count must
+  be divisible by each group size. Rooted operations vary the root by
+  domain. Only the root checks output for Gather and Reduce. `mixed` sends 4 KiB, 1 MiB and
   128 KiB AllReduces (skipping sizes at least KIB), then a KIB-sized
   AllReduce. Each result has its own output range. This is a correctness
   check. Its batch timings are unsuitable for single-operation comparisons.
@@ -141,72 +143,154 @@ waves. Set BURST to zero to skip the bandwidth phase.
   distinct inputs across phases and communicators. Graphs are destroyed
   before the per-communicator `destroy` measurements.
 
-## Context send and receive pools
+## Unified context pool
 
-Use a cuMem-capable device with GPUDirect RDMA, host network progress and
-one process per GPU. Start in a fresh shell without the legacy overrides.
-Set `NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1` for **both** builds. The
-feature is opt-in. Only dedicated, local, device-backed SIMPLE network
-connections at index zero are eligible. Sending requires the built-in IB
-provider with global registration. Repeat with `NCCL_NET_SEND_POOL=0` to
-isolate the effect of send pooling. A registered user transfer bypasses
-staging. LL and LL128 payloads remain private. All protocols use bounded
-send credits on eligible connectors.
+Use an unmodified upstream library for the baseline. Use the same build
+toolchain, devices, benchmark executable, inputs and environment for both
+libraries. Set `NCCL_DEVICE_POOL=1` on the experimental build. Keep runtime
+connection setup enabled. Test the default transport selection first.
 
-Use independent launches for each width. Physical pages grow on demand and
-stay resident until the last context user exits. A wide run followed by a
-narrow run in the same process will retain that high-water mark. Measure
-three distinct points in each fresh process.
-
-1. After all `init` rows, every communicator exists.
-2. After all `first` rows, each communicator has run alone.
-3. The first `first_batch` row includes any initial overlap and registration
-   costs. The `total` row reports memory after warmup and steady iterations.
-
-Use a separate diagnostic launch with `NCCL_DEBUG=INFO` and
-`NCCL_DEBUG_SUBSYS=INIT,ALLOC,NET`. Check the following evidence per rank.
-
-- `DEVICE_PLAN candidates` reports eligible edges. A plan reserves
-  capacity per direction without acquiring the pages. `NET_POOL event=grow` reports mapped
-  capacity. Multiply the final count by the stride in bytes. A demand value
-  of one identifies growth during proxy execution.
-- For the built-in IB global path, `async=1` indicates worker preparation.
-  The sum of `batch` values should equal the final count within an arena.
-  `NET_POOL event=register` with `global=1` covers `slots` adjacent FIFOs
-  starting at the given offset. In a single arena on one NIC expect at most
-  one registration per slab while any compatible endpoint remains alive.
-  Other providers use private registrations. A repeated registration on a
-  different NIC does not imply an additional physical allocation.
-  Compare acquisitions at close with the number of slots. Check zero active
-  leases at close, zero abandoned pages and zero residual preparation bytes.
-- Test ordinary graph registration and also repeat with
-  `NCCL_GRAPH_REGISTER=0 NCCL_LOCAL_REGISTER=0` to exercise graph replay
-  through the FIFO. A graph with only user bindings exercises the bypass.
-  Confirm that the acquisition count grows beyond the eager activation.
-- The older footprint CSV analyzer assumes one backing page per endpoint.
-  Use the pool records and the benchmark memory snapshots for dynamic entries.
-
-For a multi-communicator collective run with one process per GPU, use the
-pool checker below on the diagnostic logs. `--reuse` additionally requires
-more active connectors than physical slots in each direction over the run.
-Try four communicators with width one. Omit `--reuse` for width four. Use
-separate runs for `OP=mixed` with `NCCL_ALGO=Ring` and automatic protocols,
-then `OP=allgather` and `OP=reducescatter` with `NCCL_ALGO=PAT` on supported
-systems. Check routing in `NCCL_DEBUG_SUBSYS=INIT,ALLOC,NET,TUNING,COLL`.
+Use a separate diagnostic process for each configuration. Select one GPU
+per process and save both stdout and stderr in the same per-rank file.
+Do not redirect NCCL logs away from the program's steady markers.
 
 ```sh
-python3 tests/device_context/check_net_shared.py "$RUN_DIR" 16 pools --reuse
+export NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,ALLOC,TUNING,COLL
+export NCCL_DEVICE_POOL_TRACE=1 NCCL_BUFFER_MANAGER=1 NCCL_NET_PROTOCOL_TRACE=1
+```
+
+For isolated NET testing use working IB devices, cuMem, GPUDirect RDMA,
+dedicated index-zero collective connectors and a local host proxy. On
+hardware supporting a local IB loopback test, the settings below force NET
+on one host. Verify the selected provider and routes. This run does not
+measure inter-node performance.
+
+```sh
+export NCCL_NET=IB NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1
+export NCCL_PXN_DISABLE=1 NCCL_NVLS_ENABLE=0 NCCL_NET_GDR_LEVEL=SYS
+export NCCL_ALGO=Ring NCCL_PROTO=Simple
+```
+
+Launch AllReduce with four live communicators, initially at width one.
+Run independent processes for widths two and four. Test graph registration
+at its default setting and with `NCCL_GRAPH_REGISTER=0`. The registered
+user-buffer path can bypass staging on every replay. A ramp run increases
+then decreases width. Check the high-water mark while all communicators are
+still alive. The first wide wave includes any initial capacity miss.
+
+```sh
+python3 tests/device_context/check_pool_trace.py --require comm --steady "$RUN_DIR"/out*.log
+python3 tests/device_context/check_net_shared.py "$RUN_DIR" "$((NODES*LOCAL))" pools --reuse
 python3 tests/device_context/check_buffer_prepare.py "$RUN_DIR"/out*.log
+python3 tests/device_context/check_buffer_manager.py "$RUN_DIR/out0.log"
 ```
 
-The CPU test checks batch limits, exclusivity and delayed completions without a GPU.
+Use `--require comm` or `--reuse` only when actual cross-communicator
+handoffs are expected. `--steady` requires physical leases and zero new
+slabs or MR views in the marked interval. Run without that option to
+quantify late growth, graph bypass or a new demand peak. Never infer a
+post-completion handoff from CUDA timestamps alone.
+
+## Protocol and transport changes
+
+Use the same per-rank launcher with either argument list below. For the first
+test allow automatic protocol selection. Check `NET_PROTOCOL`, `P2P_DATA`
+and tuning records to see which sizes exercised different protocols.
+The test varies the input seed between waves, submits different sizes both
+separately and inside a group, captures the medium transfer before its
+first eager execution, replays after other operations and verifies the
+surviving communicator after teardown.
 
 ```sh
-c++ -std=c++14 -pthread -Isrc/fabric tests/device_context/test_buffer_pool.cc -o build/test_buffer_pool
-build/test_buffer_pool
+unset NCCL_PROTO
+build/net_shared --protocol-switch "$RUN_DIR" "$RANK" "$NRANKS" "$LOCAL" 3 \
+  "$MASTER_IPV4" "$PORT" 1 4 4096 131072
+# After all ranks exit on a run using at least two pooled NET protocols
+python3 tests/device_context/check_pool_trace.py --require protocol "$RUN_DIR"/out*.log
 ```
 
-## Example send pool measurements
+For direct P2P repeat the switch test with P2P enabled, with and without
+`NCCL_P2P_READ_ENABLE=1`. Inspect deferred masks and pointer additions
+in the log. Pure direct P2P does not issue dynamic operation leases.
+
+The transport test uses two local reduction groups in succession and a
+full-world gather communicator kept alive across both. Set the last
+argument to the size of one local reduction group. Use a new launch
+environment without the NET forcing settings. On NVLS-capable hosts with
+a supported topology, try the following.
+
+```sh
+export NCCL_NVLS_ENABLE=1 NCCL_GRAPH_REGISTER=0 NCCL_PROTO=Simple
+export NCCL_ALGO='allreduce:nvls;allgather:ring'
+export NCCL_P2P_USE_CUDA_MEMCPY=1
+build/net_shared --transport-switch "$RUN_DIR" "$RANK" "$NRANKS" "$LOCAL" \
+  "$MASTER_IPV4" "$PORT" 1 32768 "$LOCAL"
+# After all ranks exit
+python3 tests/device_context/check_pool_trace.py --require transport "$RUN_DIR"/out*.log
+```
+
+A single-host run can cover NVLS and P2P copy staging. A network edge
+requires suitable routing. Check `uses` and `transitions` for each rank.
+An NVLS transition requires an actual unbind. A dedicated CE staging
+area is independent of its destination FIFO. Holding two live multicast
+views continues to require two disjoint ranges.
+
+To check overlap of communicator lifetimes, repeat with Ring on both
+collectives and use a topology with both IB and copy-engine edges.
+The `--require live_comm` check looks for the same quantum being
+returned and obtained by A, B and then A again. The `live_transport`
+variant additionally requires the returning A to use a different transport
+from B. Each communicator in the test has a fresh unique ID. A simple
+transfer from a destroyed communicator does not pass this check.
+
+## Reading the audit
+
+- `grow` creates a physical slab. `create_ns` measures handle creation
+  and `map_ns` includes access configuration. Count each slab once.
+- `view` and `unview` identify a registration domain. `reg_ns` includes
+  DMA-BUF export where used. Several views can cover the same allocation.
+- `take`, `use` and `return` identify a physical range by slab ID,
+  offset and generation. `wait_ns` is queued proxy wait until polling
+  obtains a lease. Driver work and waiting can overlap. Do not sum these
+  values as operator latency.
+- The checker validates the range bounds, live overlap, publication and
+  release, MR direction and final destruction in one context lifetime.
+  Reuse counters count new leases intersecting previously returned bytes,
+  not extra bytes saved. Peak logical lease bytes exclude unused rounding.
+  Measure whole-device changes with the benchmark CSV in separate runs.
+  Legacy footprint rows describe fixed pages only.
+
+## Physical range pooling measurements
+
+One eight-GPU H20D host, one process per GPU. Each cell compares upstream
+NCCL v2.32.6-1 (ad2d192c) with the context pool enabled. The test uses four
+live independent communicators and FP32 AllReduce, with 400 warmup waves,
+2,048 separately timed waves and a burst of 128. Entries are medians of
+three fresh launches. Memory is the median device delta after the steady
+loop. Times measure a whole wave on the slowest rank. The last column is
+aggregate bus bandwidth per GPU, including the AllReduce bus factor.
+
+| Selection and submission | MiB/GPU | First wave ms | P50 us | P99 us | GB/s |
+|---|---:|---:|---:|---:|---:|
+| Automatic, 4 MiB alternating | 2344 / 1416 | 0.21 / 0.18 | 72.13 / 69.23 | 80.56 / 77.55 | 141.19 / 140.75 |
+| Automatic, 16 MiB alternating | 2344 / 1416 | 0.25 / 0.21 | 137.70 / 137.29 | 156.26 / 152.55 | 239.17 / 238.92 |
+| Automatic, 16 MiB four streams | 2344 / 1416 | 0.47 / 0.63 | 352.08 / 353.26 | 368.98 / 363.67 | 371.66 / 374.51 |
+| IB only, automatic tuning, 4 MiB alternating | 824 / 422 | 0.52 / 0.63 | 633.32 / 788.42 | 689.94 / 839.90 | 12.27 / 9.63 |
+| IB Ring SIMPLE, 16 MiB four streams | 824 / 512 | 2.76 / 6.59 | 2849.58 / 2851.68 | 3138.26 / 3159.86 | 41.78 / 42.47 |
+
+The first wave follows one activation per communicator. Initial expansion
+can delay the first overlap. The automatic 4 MiB case selected 16 NVLS
+SIMPLE channels. The observed memory difference was already present after
+initialization. Four multicast data bindings still pinned 256 MiB each.
+Forcing IB within the host while leaving tuning automatic selected four
+Ring LL128 channels. This exercises a different data path and includes
+local flag invalidation and acknowledgment. Do not extrapolate these
+numbers to a multi-node job. A separate forced copy-engine test with two
+simultaneous graph streams and 32 queued replays timed out on both builds.
+Eight queued replays and eager launches completed on both builds.
+
+## Historical measurements before physical range pooling
 
 Two nodes, eight GPUs each, one process per GPU, four independent 16-rank
 communicators and an 8 MiB FP32 AllReduce per stream. The three numbers
@@ -235,36 +319,3 @@ build was 192 MiB per GPU. At full overlap this incremental saving vanished.
 The first wide batch could wait for new mappings and registrations. Four-stream
 P99 varied between 302 and 526 us with both pools enabled. Repeat the
 comparison for the target workload before making a latency guarantee.
-
-## Protocol switching with the device pool
-
-Build the same binary as above. On each rank supply a shared, empty private
-directory, the rank and world size, the local GPU count, the number of
-communicators, the IPv4 address and TCP port of rank zero, the capture flag
-(0 or 1), and three increasing sizes in KiB. For example, run on every rank
-with the same arguments except for RANK.
-
-```sh
-NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1 NCCL_ALGO=Ring \
-NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC,TUNING,COLL NCCL_NET_PROTOCOL_TRACE=1 \
-  build/net_shared --protocol-switch "$DIR" "$RANK" "$WORLD" "$LOCAL_GPUS" \
-  2 "$MASTER_ADDR" "$PORT" 1 4 1024 131072
-```
-
-Check the tuning log before labeling a size LL, LL128 or SIMPLE. Protocol
-selection depends on the machine and number of ranks. The probe starts with
-large and small messages, then runs the middle size twice, switches sizes,
-and checks a surviving communicator after the first is destroyed. With
-capture enabled the first middle-size call is captured before any eager
-call of that size. Capture and instantiation have their own row. Measure
-with tracing and debug logs off, reporting maximum rank wall time per wave.
-
-On supported local IB/GDR collective connections, the device pool reserves a
-stable LL128 address and maps, initializes and registers it once on first use.
-LL receive slices have independent flags and share physical pages when small
-enough. The final slice release frees its page. NCCL_NET_PROTOCOL_DEFER=0
-restores eager protocol banks without disabling the SIMPLE pools. Protocol
-trace records are emitted per connector on teardown and count proxy work,
-including replays. SIMPLE registration bypasses are reported separately.
-A workload using every protocol may pay a first-use cost and extra alignment
-overhead compared with packing LL and LL128 in a single bank.

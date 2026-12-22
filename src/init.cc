@@ -72,7 +72,7 @@ NCCL_PARAM(CheckPointers, "CHECK_POINTERS", 0);
 NCCL_PARAM(CommBlocking, "COMM_BLOCKING", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(DevicePool, "DEVICE_POOL", 0);
 NCCL_PARAM(RuntimeConnect, "RUNTIME_CONNECT", 1);
-NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", 0);
+NCCL_PARAM(P2pSimpleDefer, "P2P_SIMPLE_DEFER", -2);
 NCCL_PARAM(WinEnable, "WIN_ENABLE", 1);
 NCCL_PARAM(CollnetEnable, "COLLNET_ENABLE", NCCL_CONFIG_UNDEF_INT);
 NCCL_PARAM(NvlsChannels, "NVLS_NCHANNELS", NCCL_CONFIG_UNDEF_INT);
@@ -314,10 +314,12 @@ static ncclResult_t commFree(ncclComm_t comm) {
     const auto s = ncclBufferSummary(comm->context->bufferManager);
     INFO(NCCL_ALLOC, "BUFFER_USAGE device=%d owned=%" PRIu64 " netRecv=%" PRIu64 " netSend=%" PRIu64
          " sharedRecv=%" PRIu64 " sharedSend=%" PRIu64 " p2pRecv=%" PRIu64 " p2pSend=%" PRIu64
-         " headers=%" PRIu64 " simple=%" PRIu64 " ll=%" PRIu64 " ll128=%" PRIu64 " control=%" PRIu64,
+         " headers=%" PRIu64 " physical=%" PRIu64 " simple=%" PRIu64 " ll=%" PRIu64
+         " ll128=%" PRIu64 " control=%" PRIu64,
          comm->cudaDev, s.residentBytes, s.byKind[ncclBufferNetRecv], s.byKind[ncclBufferNetSend],
          s.byKind[ncclBufferNetSharedRecv], s.byKind[ncclBufferNetSharedSend], s.byKind[ncclBufferP2pRecv],
-         s.byKind[ncclBufferP2pSend], s.byKind[ncclBufferP2pHeader], s.ranges[NCCL_PROTO_SIMPLE],
+         s.byKind[ncclBufferP2pSend], s.byKind[ncclBufferP2pHeader], s.byKind[ncclBufferPhysical],
+         s.ranges[NCCL_PROTO_SIMPLE],
          s.ranges[NCCL_PROTO_LL], s.ranges[NCCL_PROTO_LL128], s.ranges[ncclBufferControl]);
   }
 
@@ -412,6 +414,7 @@ static ncclResult_t commFree(ncclComm_t comm) {
   ncclMemoryStackDestruct(&comm->memPermanent);
 
   abort = COMPILER_ATOMIC_LOAD(comm->abortFlag, std::memory_order_acquire);
+  if (abort) comm->contextBuffersDrained = false;
   if (ncclAtomicRefCountDecrement(comm->abortFlagRefCount) == 0) {
     free(comm->abortFlag);
     NCCLCHECK(ncclCudaHostFree((void*)comm->abortFlagDev));
@@ -968,7 +971,12 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   info->rawPidHash = getPidHash();
   info->hostHash = info->rawHostHash + commHash;
   info->pidHash = info->rawPidHash + commHash;
-  info->p2pSimpleDefer = ncclParamP2pSimpleDefer() == 1 && ncclParamRuntimeConnect();
+  // Preserve the explicit legacy SIMPLE-only option. With the context pool
+  // enabled, use the actual protocol mask of the tuned collective.
+  const auto defer = ncclParamP2pSimpleDefer();
+  info->p2pMayDefer = !ncclParamRuntimeConnect() ? 0 :
+      defer == 1 ? 1u << NCCL_PROTO_SIMPLE :
+      defer == -2 && ncclParamDevicePool() == 1 ? (1u << NCCL_NUM_PROTOCOLS) - 1 : 0;
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
   info->fabricHandleSupport = facts->fabricHandleSupport;
@@ -1956,9 +1964,9 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   }
 
   comm->runtimeConn = comm->cuMemSupport && ncclParamRuntimeConnect();
-  comm->p2pSimpleDefer = comm->runtimeConn;
-  for (int r = 0; r < nranks && comm->p2pSimpleDefer; ++r)
-    comm->p2pSimpleDefer = comm->peerInfo[r].p2pSimpleDefer;
+  comm->p2pMayDefer = comm->runtimeConn ? (1u << NCCL_NUM_PROTOCOLS) - 1 : 0;
+  for (int r = 0; r < nranks && comm->p2pMayDefer; ++r)
+    comm->p2pMayDefer &= comm->peerInfo[r].p2pMayDefer;
   if (comm->runtimeConn) {
     for (int c = 0; c < comm->nChannels; c++) {
       NCCLCHECKGOTO(setupChannel(comm, c, rank, nranks, rings + c * nranks), ret, fail);
@@ -3404,6 +3412,7 @@ static ncclResult_t commDestroySync(struct ncclAsyncJob* job_) {
         if (drainStatus == ncclSuccess) drainStatus = barrierRet;
       }
       free(hostRanks);
+      comm->contextBuffersDrained = drainStatus == ncclSuccess;
       comm->context->resourceRegistry.take(comm->registryEntry.row.localId);
       ret = drainStatus;
     }

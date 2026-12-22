@@ -17,6 +17,10 @@ def check(path, mixed):
     totals = Counter()
     with path.open(errors="replace") as source:
         for line, text in enumerate(source, 1):
+            if mixed and "DEVICE_POOL event=use " in text and re.search(r" path=(tx|rx) ", text):
+                # Only a real NET operation makes this a mixed context.
+                require(len(live) == 1, line)
+                next(iter(live.values()))[1]["network_uses"] += 1
             match = re.search(r"\bBUFFER_PREPARE(_END)? (.*)", text)
             if not match:
                 continue
@@ -29,14 +33,14 @@ def check(path, mixed):
                 require(pages and not int(f["pending"]) and not int(f["resident"]), line)
                 require(all(event in ("hit", "cancel", "free") for _, _, event in pages.values()), line)
                 if mixed:
-                    require(counts["p2p"] and (counts["net"] or counts["net_send"]), line)
+                    require(counts["p2p"] and (counts["net"] or counts["net_send"] or counts["network_uses"]), line)
                 counts["contexts"] += 1
                 counts["peak_sum"] += int(f["peak"])
                 totals.update(counts)
                 del live[key]
                 continue
             kind, event, size, ticket = f["kind"], f["event"], int(f["bytes"]), int(f["id"])
-            require(kind in ("p2p", "net", "net_send"), line)
+            require(kind in ("p2p", "net", "net_send", "physical"), line)
             if event == "prepare":
                 require(ticket not in pages, line)
                 need, bound, ordered, grow = (int(f[k]) for k in ("need", "bound", "ordered", "grow"))

@@ -647,11 +647,11 @@ struct ncclComm {
   struct ncclTopoGraph graphs[NCCL_NUM_ALGORITHMS];
   int maxTreePattern;
   bool initAlgoChannels[NCCL_NUM_ALGORITHMS];
-  // A connected ring/tree can still need a SIMPLE data area on its first use.
-  bool p2pSimpleDefer;
-  bool p2pSetupDefer;
-  unsigned p2pNeedSimple;
-  unsigned p2pDeferredAlgos;
+  // The tuner selects protocols, each physical edge remembers its actual views.
+  uint8_t p2pMayDefer; // Intersection of all ranks' supported policies.
+  uint8_t p2pSetupDefer;
+  uint8_t p2pRequired[NCCL_NUM_ALGORITHMS];
+  uint8_t p2pMissing[NCCL_NUM_ALGORITHMS];
   bool runtimeConn; // if dynamic connection is supported
   bool directMode; // if any process manages more than one local rank
   int cuMemSupport;
@@ -793,6 +793,7 @@ struct ncclComm {
   int nvlsSupport; // NVLS multicast capability, including device runtime use. NCCL_NVLS_ENABLE can override.
   int nvlsRegSupport; // host NVLS user-buffer registration supported
   /* sharable NVLS resource. */
+  bool contextBuffersDrained; // Stream, graph and local-rank teardown fence succeeded.
   struct ncclNvlsSharedRes* nvlsResources;
 
   // pools backed by comm->memPermanent

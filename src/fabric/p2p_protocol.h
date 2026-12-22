@@ -4,20 +4,16 @@
 
 #include "comm.h"
 
-// Accumulate after tuning, including when the algorithm was already connected.
-// A group containing both LL and SIMPLE must prepare the union before launch.
-// This is per-algorithm scheduling state. Each physical connector independently
-// remembers whether its FIFO is present, including across communicator reuse.
+// Aggregate actual protocols across a group after tuning. A caller that
+// lowers into tasks *after* preconnect must conservatively request all.
 static inline void ncclP2pRequireProtocol(ncclComm* comm, int algo, int proto, bool* connect, bool* need) {
-  if (!comm->p2pSimpleDefer || (algo != NCCL_ALGO_RING && algo != NCCL_ALGO_TREE)) return;
-  if (proto == NCCL_PROTO_LL || proto == NCCL_PROTO_LL128) return;
-  const unsigned bit = 1u << algo;
-  comm->p2pNeedSimple |= bit;
-  if (comm->p2pDeferredAlgos & bit) {
+  if (!comm->p2pMayDefer || (algo != NCCL_ALGO_RING && algo != NCCL_ALGO_TREE)) return;
+  const unsigned mask = unsigned(proto) < NCCL_NUM_PROTOCOLS ? 1u << proto : (1u << NCCL_NUM_PROTOCOLS) - 1;
+  comm->p2pRequired[algo] |= mask;
+  if (mask & comm->p2pMissing[algo]) {
     connect[algo] = true;
     *need = true;
   }
 }
-
 
 #endif

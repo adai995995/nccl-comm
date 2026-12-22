@@ -37,7 +37,33 @@ int main() {
   checkEndpoints(4096, 2);   // SIMPLE on the sender.
   checkEndpoints(0, -1);     // Packed control header, private data.
   checkEndpoints(0, 2);      // Packed header and separately prepared SIMPLE.
+  // Mixed groups publish the union, including a first use under capture.
+  const int fifo[] = {256, 2048, 1024};
+  for (unsigned mask = 0; mask < 7; ++mask) {
+    Layout layout = {};
+    char storage[4096];
+    assert(layout.prepareMask(fifo, mask, 0));
+    assert(layout.bind(storage, sizeof(storage)));
+    size_t bytes = 0;
+    for (int p = 0; p < 3; ++p) {
+      if (mask & (1u << p)) {
+        assert(layout.address(p) == nullptr);
+      } else {
+        assert(layout.address(p) == storage + bytes);
+        bytes += fifo[p];
+      }
+    }
+    assert(bytes == layout.used);
+  }
+  ncclP2pPageLayout<3> packed = {};
+  uint8_t channels[] = {3, 0, 1};
+  assert(packed.prepare(fifo, channels, 8));
+  assert(packed.offset[0] == 0 && packed.offset[1] == 768 && packed.offset[2] == 768 && packed.bytes == 1792);
+  assert(!packed.prepare(fifo, channels, 2));
+  channels[0] = channels[2] = 0;
+  assert(!packed.prepare(fifo, channels, 8));
   Layout invalid = {};
+  assert(!invalid.prepareMask(fifo, 8, 0));
   const int sizes[] = {2, 4, 8};
   assert(!invalid.prepare(sizes, -1, SIZE_MAX - 1));
   assert(!invalid.prepare(sizes, 3, 0));

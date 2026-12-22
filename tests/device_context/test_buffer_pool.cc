@@ -31,8 +31,22 @@ static void growth() {
   }
 }
 
+static void capacity() {
+  ncclPoolDemand d = {};
+  // Two directions of one work. A later work is sequential, and its
+  // larger, isolated FIFO must not change the first work's packing.
+  assert(d.add(0, 4) && d.add(0, 4) && d.add(0, 4));
+  assert(d.peak == 12 && d.largest == 4);
+  assert(d.add(9, 7) && d.peak == 12 && d.largest == 4);
+  assert(d.add(9, 5) && d.peak == 12 && d.largest == 7);
+  assert(d.add(10, 1) && !d.add(10, SIZE_MAX) && !d.add(10, 0));
+  assert(d.current == 1 && d.peak == 12);
+  assert(d.add(11, 16) && d.peak == 16 && d.largest == 16);
+}
+
 int main() {
   growth();
+  capacity();
   ncclBufferArena pool;
   char base[32];
   ncclVirtualBuffer<FixedView> v = {};

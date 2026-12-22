@@ -69,6 +69,8 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
   }
 
   int abort = 0;
+  unsigned pooledRecv = 0;
+  unsigned pooledSend = 0;
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
   ncclLlFifoTrace fifoTrace;
 #endif
@@ -315,6 +317,35 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
 
     if (SEND) waitSend(divUp(nelem, DataEltPerSlice) * WireWordPerSlice * sizeof(uint64_t));
     barrier();
+    if (RECV && pooledRecv) {
+      static_assert(MaxRecv < 31, "LL receive mask");
+      bool valid = pooledRecv != ncclLlHandoff::cancelled;
+      NVCC_PRAGMA_UNROLL(MaxRecv ? MaxRecv : 1)
+      for (int i = 0; i < MaxRecv; ++i)
+        if ((pooledRecv & (1u << i)) &&
+            !ncclReceiveLlGrant<NCCL_PROTO_LL128>(recvConn, tid, nthreads, group, i, recvStep[i], stepSize,
+                                                     recvBuff[i], abort)) valid = false;
+      pooledRecv = valid ? 0 : ncclLlHandoff::cancelled;
+      if (!valid) nelem = 0;
+    }
+    if (SEND && pooledSend) {
+      // Do not resolve an old offset if waitSend exited through abort.
+      static_assert(MaxSend < 31, "LL send mask");
+      bool valid = pooledSend != ncclLlHandoff::cancelled;
+      NVCC_PRAGMA_UNROLL(MaxSend ? MaxSend : 1)
+      for (int i = 0; i < MaxSend; ++i) {
+        if (!(pooledSend & (1u << i))) continue;
+        uintptr_t address = 0;
+        if (wid == i && !ncclShmem.aborted) {
+          volatile ncclConnFifo* fifo = sendConn->connFifo;
+          address = reinterpret_cast<uintptr_t>(sendConn->buffs[NCCL_PROTO_LL128]) + fifo[0].offset;
+        }
+        sendBuff[i] = reinterpret_cast<uint64_t*>(__shfl_sync(0xffffffff, address, i));
+        if (!sendBuff[i]) valid = false;
+      }
+      pooledSend = valid ? 0 : ncclLlHandoff::cancelled;
+      if (!valid) nelem = 0;
+    }
     nelem -= DataEltPerSlice * warp;
     srcPtr += DataEltPerSlice * warp;
     dstPtr += DataEltPerSlice * warp;
@@ -344,6 +375,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
 
   __device__ __forceinline__ void loadRecvConn(struct ncclConnInfo* conn, int i) {
     recvBuff[i] = (uint64_t*)conn->fixedBuffer<NCCL_PROTO_LL128>();
+    if (conn->flags & NCCL_NET_LL_POOL) pooledRecv |= 1u << i;
     recvStep[i] = conn->step;
     if (wid == i) recvConn = conn;
   }
@@ -356,6 +388,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL128, P2p, isNetOffload>
 
   __device__ __forceinline__ void loadSendConn(struct ncclConnInfo* conn, int i) {
     sendBuff[i] = (uint64_t*)conn->fixedBuffer<NCCL_PROTO_LL128>();
+    if (conn->flags & NCCL_NET_LL_POOL) pooledSend |= 1u << i;
     sendStep[i] = conn->step;
     if (wid == i) sendConn = conn;
   }

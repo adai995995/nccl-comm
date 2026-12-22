@@ -6,6 +6,28 @@
 
 struct ncclConnector;
 
+// The plan walker emits the edges of a work together. This is a preparation
+// hint only. Concurrent plans and graph replays acquire actual leases later.
+struct ncclPoolDemand {
+  uint64_t work;
+  size_t current, width;
+  size_t peak, largest; // Keep the size and width of the same work together.
+  bool add(uint64_t next, size_t bytes) {
+    if (work != next) {
+      current = width = 0;
+      work = next;
+    }
+    if (!bytes || bytes > SIZE_MAX - current) return false;
+    current += bytes;
+    if (bytes > width) width = bytes;
+    if (current > peak || (current == peak && width > largest)) {
+      peak = current;
+      largest = width;
+    }
+    return true;
+  }
+};
+
 // One scheduled access, not a new allocation or a grant. A local page ID
 // identifies a backing store only within this CUDA context. Imported
 // pointers without a local owner must never acquire a made-up local ID.

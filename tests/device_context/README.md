@@ -295,26 +295,13 @@ proxy, NIC, channel and capacity boundaries. They describe the observed run
 only. Changing the lifetime or aliasing any buffers requires separate checks
 for flow control, ordering and forward progress.
 
-### NET SIMPLE FIFO isolation
+### Context pool ownership
 
-With `NCCL_DEVICE_POOL=1` each eligible local-proxy GDR Ring connector
-owns a full-size SIMPLE FIFO while connected. Every connector retains
-private registration and progress state. The context can cache the physical
-page after the transport connection has closed and its memory registration
-has been removed. A new connection in the same CUDA context can reuse that
-page if direction and size match. It must register the page for its own
-transport. Idle time between operations does not release a live FIFO.
-The last communicator's teardown releases cached pages with the context.
-
-For a reuse check, keep one communicator alive, destroy a second one,
-then recreate the second with the same topology. Compare device memory
-after recreation and after the final teardown. In a separate diagnostic run, set
-`NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC` and look for `NET_PAGE` events
-`alloc`, `return` and `reuse` with the same ID, direction and size within one
-context. `return` leaves the page resident. Use `BUFFER_PREPARE_END` to
-check for zero resident prepared bytes after the final teardown.
-See the [two-node workload](integrated/README.md) for the survivor and
-recreation phases.
+For current pooled FIFOs use the [range audit](net_shared.md#unified-context-pool).
+It checks operation leases across independent communicators, protocols and
+transports. The older `NET_PAGE` lifecycle refers to a fixed-page cache
+after connection close. It cannot verify a handoff between live communicators.
+See the [design and eligibility table](../../docs/dev_guide/context_buffers.md).
 
 ### Buffer plans and shadow pool replay (Linux)
 
@@ -446,7 +433,9 @@ directed edge by communicator, rank pair, channel and connector index. Omit
 blocks separately. Matching intervals do not establish when the remote device
 has stopped accessing the buffer or permit sharing a slice across connections.
 
-`NCCL_P2P_SIMPLE_DEFER=1` opts into deferred storage. It defaults to zero.
+`NCCL_P2P_SIMPLE_DEFER=1` explicitly selects the older SIMPLE-only policy.
+For protocol-aware deferral enable `NCCL_DEVICE_POOL=1` and leave the
+override unset. The following details apply to the SIMPLE-only policy.
 Set it on every rank and use runtime connection setup. For direct same-host,
 interprocess cuMem P2P writes at connector index zero, a Ring or Tree setup
 that needs only LL or LL128 can leave the SIMPLE FIFO unallocated. A first
@@ -534,7 +523,7 @@ ranks. Use a separate INFO log per process.
 export NCCL_RUNTIME_CONNECT=1
 export NCCL_ALGO=Ring NCCL_P2P_READ_ENABLE=0 NCCL_CUMEM_ENABLE=1
 unset NCCL_PROTO
-export NCCL_DEVICE_POOL=1 NCCL_P2P_SIMPLE_DEFER=1 NCCL_BUFFER_MANAGER=0
+export NCCL_DEVICE_POOL=1 NCCL_P2P_SIMPLE_DEFER=1 NCCL_BUFFER_MANAGER=0 NCCL_DEVICE_POOL_TRACE=1
 export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC NCCL_DEBUG_FILE='prepare.%h.%p.log'
 ```
 
@@ -546,14 +535,13 @@ logs after context teardown.
 python3 tests/device_context/check_buffer_prepare.py prepare.*.log
 ```
 
-Use `--mixed` only when every context logged both a P2P commit and a NET
-send or receive commit. An initial SIMPLE operation can bypass deferral. Each file
-must contain one process's logs. The checker verifies that every allocation
-is committed and freed or canceled, and that final counts agree. Bytes
-are requested SIMPLE payload capacity. A missing range can still require
-a dedicated allocation. Count dedicated banks, other protocols and allocator
-rounding separately when reporting total GPU memory. Disable logging
-before comparing performance.
+Use `--mixed` only when each context logged both a P2P commit and a NET
+commit or actual NET lease. Keep one process and one active CUDA context per
+file for this mode. The checker verifies that every allocation is committed
+and freed or canceled, and that final counts agree. The physical kind records
+whole slab bytes including CUDA rounding. Deferred P2P records the requested
+layout bytes. These counters exclude unrelated native allocations. Disable
+logging before comparing performance.
 
 ### Communicators per CUDA context (4.4-B, part 1)
 
@@ -626,11 +614,20 @@ alive until the query completes. IDs have meaning only within it.
 
 Run the [two-node test](integrated/README.md) for eager and captured work,
 then the [multi-stream benchmark](elastic/README.md) for concurrent batches.
-Compare the same workload on upstream, the preceding build and this build.
+Use an unmodified build of the same upstream revision as the baseline.
 Use a separate diagnostic run to verify eligibility and page lifetimes.
 `NCCL_DEVICE_POOL=0` disables the optional NET staging and plan bindings.
 The context page directory and eligible P2P control-header packing remain
 active in both runs.
+
+The physical range test also stresses concurrent overlapping sizes,
+multiword allocation rollback, stale tickets and multicast pin release.
+
+```sh
+mkdir -p build/tests
+c++ -std=c++17 -O2 -pthread -Isrc/fabric tests/device_context/test_physical_buffer.cc -o build/tests/test_physical_buffer
+build/tests/test_physical_buffer
+```
 
 The following CPU tests cover page directory isolation, operation with
 tracking disabled, independent FIFO reservations and plan classification.

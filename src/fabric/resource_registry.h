@@ -23,7 +23,7 @@ struct ncclResourceRow {
 class ncclResourceRegistry {
 public:
   // Preserve the numeric NET identifiers in existing host traces.
-  enum Kind { Unknown = -1, P2p, NetPool = 2, NetSend, NetRecv, NetSendPool };
+  enum Kind { Unknown = -1, P2p, NetPool = 2, NetSend, NetRecv, NetSendPool, Physical };
   struct Edge {
     int peer, channel; // Peer rank in this communicator.
     bool send;

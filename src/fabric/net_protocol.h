@@ -1,28 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <stddef.h>
 #include <stdint.h>
 
-// A packed page is zeroed once. A retired slice is never offered again
-// while any other binding survives on the page (LL embeds flags in data).
-struct ncclLlLayout {
-  size_t stride;
-  unsigned capacity, next, live;
+// The receiver may inherit arbitrary data, including flags identical to a
+// new step. Invalidate only slots that this lease can touch. For physical
+// slot s a valid flag is always congruent to s+1 modulo the step count,
+// even across LL's 32-bit wrap. s itself is therefore never a valid flag.
+struct ncclLlHandoff {
+  static constexpr int address = 0, firstStep = 1;
+  static constexpr unsigned cancelled = 1u << 31; // No peer bit, no subsequent memory access.
+#ifdef __CUDACC__
+  __host__ __device__
+#endif
+  static constexpr unsigned slots(uint64_t first, uint64_t end, unsigned depth) {
+    return end > first ? (end - first < depth ? unsigned(end - first) : depth) : 0;
+  }
 
-  bool init(size_t size, size_t alignment, size_t page) {
-    if (!size || !alignment || size > page / 2 || size > SIZE_MAX - (alignment - 1)) return false;
-    stride = ((size + alignment - 1) / alignment) * alignment;
-    if (stride > page / 2 || page / stride > UINT32_MAX) return false;
-    capacity = unsigned(page / stride);
-    live = next = 0;
-    return true;
+#ifdef __CUDACC__
+  __host__ __device__
+#endif
+  static constexpr unsigned invalidFlag(uint64_t step, unsigned depth) {
+    return unsigned(step % depth);
   }
-  bool take(size_t* offset) {
-    if (next == capacity) return false;
-    *offset = stride * next++;
-    ++live;
-    return true;
-  }
-  bool drop() { return live && --live == 0; }
 };

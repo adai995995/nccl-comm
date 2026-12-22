@@ -26,6 +26,7 @@ def check_lifetime(text, require):
     require(snapshots, "missing usage snapshots")
     for s in snapshots:
         owned = sum(s[k] for k in ("netRecv", "netSend", "sharedRecv", "sharedSend", "p2pRecv", "p2pSend", "headers"))
+        owned += s.get("physical", 0)
         slices = sum(s[k] for k in ("simple", "ll", "ll128", "control"))
         require(s["device"] == end["device"] and slices <= owned == s["owned"] <= end["peakBytes"],
                 "invalid protocol or owner totals")

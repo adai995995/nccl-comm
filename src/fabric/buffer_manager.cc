@@ -42,7 +42,7 @@ struct ncclBufferRecord {
 // Only setup and teardown touch this list. Recycle records at high water so
 // a stale ticket always references valid metadata until context destruction.
 struct ncclBufferManager {
-  ncclBufferManager(int device, bool track) : track(track), device(device) {}
+  ncclBufferManager(int device, bool track) : track(track), device(device) { pages.manager = this; }
   ncclContextPages pages;
   const bool track;
   const int device;

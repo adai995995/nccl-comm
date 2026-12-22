@@ -80,7 +80,7 @@ struct ncclPeerInfo {
   bool topoCacheWarm; // True once this process retains any node/fragment snapshot.
   uint64_t rawHostHash;
   uint64_t rawPidHash;
-  bool p2pSimpleDefer;
+  uint8_t p2pMayDefer;
 };
 
 #define CONNECT_SIZE 256
@@ -96,6 +96,7 @@ struct ncclConnect {
 
 // UC (unicast) physical memory a consumer binds into its MC group slice.
 struct ncclNvlsUcSegment {
+  struct ncclPoolPin* pin; // Only the data partition may borrow context storage.
   CUmemGenericAllocationHandle handle;
   void* ptr;    // mapped UC VA (NULL until bound)
   size_t size;  // bind extent (UC-granularity-rounded)
@@ -103,6 +104,7 @@ struct ncclNvlsUcSegment {
 
 struct ncclNvlsSharedRes {
   int refCount;
+  int quarantine; // Any undrained split owner prevents reuse of the UC allocation.
   bool inited;
   CUmemAccessDesc accessDesc;
   int dev;
@@ -172,17 +174,16 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
 ncclResult_t ncclTransportCheckP2pType(struct ncclComm* comm, bool* isAllDirectP2p, bool* directMode,
                                        bool* isAllCudaP2p);
 bool ncclP2pUsesMemcpy();
-bool ncclP2pMissingSimple(const ncclConnector* connector);
-// One compact sequence per peer during a deferred SIMPLE upgrade.
-// Slice order is independent of pool and connector reference counts.
-struct ncclP2pSimpleImport {
-  struct ncclP2pSimplePage* page;
-  size_t nextOffset;
+// One compact protocol-major page per peer and upgrade round.
+struct ncclP2pDataImport {
+  struct ncclP2pDataPage* page;
+  unsigned next[NCCL_NUM_PROTOCOLS];
 };
-bool ncclP2pCheckFixedBuffer(const ncclConnector*, size_t bytes, bool* fixed);
-ncclResult_t ncclP2pPrepareSimple(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data);
-ncclResult_t ncclP2pPublishSimple(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
-                                  int peer, ncclP2pSimpleImport* imported, cudaStream_t stream);
+unsigned ncclP2pPending(const ncclComm*, const ncclConnector*);
+bool ncclP2pCheckFixedBuffer(const ncclConnector*, int protocol, size_t bytes, bool* fixed);
+ncclResult_t ncclP2pPrepareData(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data, cudaStream_t stream);
+ncclResult_t ncclP2pPublishData(ncclComm* comm, ncclConnector* connector, ncclConnect* data, int channel,
+                                int peer, ncclP2pDataImport* imported, cudaStream_t stream);
 
 ncclResult_t ncclNvlsInit(struct ncclComm* comm);
 ncclResult_t ncclNvlsChannels(struct ncclComm* comm, int* nChannels, int* chunkSize, int* treeMaxChunkSize);

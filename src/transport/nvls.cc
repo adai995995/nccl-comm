@@ -17,6 +17,9 @@
 #include "register_inline.h"
 #include "dev_runtime.h"
 #include "fabric/channel_slab.h"
+#include "fabric/buffer_pool.h"
+#include "fabric/buffer_manager.h"
+#include <new>
 #include <stdint.h>
 
 #if CUDART_VERSION >= 12010
@@ -302,6 +305,7 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   ncclResult_t ret = ncclSuccess;
   size_t ucsize = size;
   size_t ucgran;
+  ncclPoolPin* pin = nullptr;
   void* ucptr = NULL;
   CUmemGenericAllocationHandle ucHandle = 0;
 
@@ -312,6 +316,32 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   ucprop.requestedHandleTypes = ncclCuMemHandleType;
   CUCHECKGOTO(cuMemGetAllocationGranularity(&ucgran, &ucprop, CU_MEM_ALLOC_GRANULARITY_RECOMMENDED), ret, fail);
   ALIGN_SIZE(ucsize, ucgran);
+  // Data can share the context allocator. Credit, user registration and
+  // device API windows are not scratch memory. Preserve their native layout.
+  if (partition == &comm->nvlsResources->dataPartition && ncclParamDevicePool() == 1 &&
+      comm->context && !comm->MNNVL && ucsize % partition->minGranularity == 0) {
+    pin = new (std::nothrow) ncclPoolPin{};
+    if (!pin) return ncclSystemError;
+    const size_t align = std::max(ucgran, partition->minGranularity);
+    ret = ncclPoolPinRange(ncclBufferPages(comm->context->bufferManager), &comm->context->bufferPreparation,
+                           ucsize, align, comm->commHash, pin);
+    if (ret != ncclSuccess || !pin->ptr) {
+      delete pin;
+      pin = nullptr;
+      if (ret != ncclSuccess) goto fail;
+    }
+  }
+  if (pin) {
+    ucHandle = pin->handle;
+    ucptr = pin->ptr;
+    ret = ncclCudaMemsetSync(ucptr, 0, ucsize, stream);
+    if (ret != ncclSuccess) {
+      // Stream completion is uncertain. Quarantine the range until teardown.
+      delete pin;
+      goto fail;
+    }
+    goto bind;
+  }
   // Map a VA for UC memory with MC alignment and size
   CUCHECKGOTO(cuMemAddressReserve((CUdeviceptr*)&ucptr, ucsize, ucgran, 0U, 0), ret, fail);
 
@@ -324,23 +354,31 @@ static ncclResult_t nvlsAllocBindUc(struct ncclComm* comm, const struct ncclMcPa
   NCCLCHECKGOTO(ncclMemTrack(comm->memManager, ucptr, ucsize, ucHandle, ncclCuMemHandleType, ncclMemPersist), ret,
                 fail3);
 
+bind:
   // intra-node barrier to mitigate the possible hang in cuMulticastBindMem during abort
   NCCLCHECKGOTO(bootstrapIntraNodeBarrier(comm->bootstrap, comm->localRankToRank, comm->localRank, comm->localRanks,
                                           comm->localRankToRank[0]),
                 ret, fail3);
-  NCCLCHECKGOTO(ncclMcPartitionBindMem(partition, 0 /*offsetInPartition*/, ucHandle, 0 /*memOffset*/, ucsize), ret,
+  NCCLCHECKGOTO(ncclMcPartitionBindMem(partition, 0, ucHandle, pin ? pin->offset : 0, ucsize), ret,
                 fail3);
 
   INFO(NCCL_NVLS, "NVLS rank %d (dev %d) bound UC ptr %p ucsize %zu into MC slice offset %zu (inputsize %zu)",
        comm->rank, comm->cudaDev, ucptr, ucsize, partition->offset, size);
 
   // Publish the UC owner only on success (callers test outUc->ptr).
+  outUc->pin = pin;
   outUc->handle = ucHandle;
   outUc->ptr = ucptr;
   outUc->size = ucsize;
 exit:
   return ret;
 fail3:
+  if (pin) {
+    // No successful multicast binding was published.
+    pin->release();
+    delete pin;
+    goto fail;
+  }
   CUCHECK(cuMemUnmap((CUdeviceptr)ucptr, ucsize));
 fail2:
   CUCHECK(cuMemRelease(ucHandle));
@@ -729,6 +767,7 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
   ncclResult_t ret = ncclSuccess;
   if (resources == NULL) return ncclSuccess;
 
+  if (!comm->contextBuffersDrained) COMPILER_ATOMIC_STORE(&resources->quarantine, 1, std::memory_order_release);
   if (ncclAtomicRefCountDecrement(&resources->refCount) == 0) {
     if (!comm->MNNVL && resources->nvlsShmemHandle) NCCLCHECKIGNORE(ncclShmClose(resources->nvlsShmemHandle), ret);
 
@@ -738,9 +777,20 @@ ncclResult_t ncclNvlsFree(struct ncclComm* comm) {
       NCCLCHECKIGNORE(nvlsFreeUc(comm, &resources->creditUc), ret);
     }
     if (resources->dataUc.ptr) {
-      NCCLCHECKIGNORE(ncclMcPartitionUnbind(&resources->dataPartition, 0 /*offsetInPartition*/, resources->dataUc.size),
-                      ret);
-      NCCLCHECKIGNORE(nvlsFreeUc(comm, &resources->dataUc), ret);
+      auto& data = resources->dataUc;
+      ncclResult_t unbound = ncclMcPartitionUnbind(&resources->dataPartition, 0, data.size);
+      if (unbound != ncclSuccess) ret = unbound;
+      if (data.pin) {
+        // The last NVLS owner has drained. Never recycle a range while
+        // another GPU could still write through a live multicast mapping.
+        if (unbound == ncclSuccess && !COMPILER_ATOMIC_LOAD(&resources->quarantine, std::memory_order_acquire)) {
+          if (!data.pin->release()) ret = ncclInternalError;
+        }
+        delete data.pin;
+        data = {};
+      } else {
+        NCCLCHECKIGNORE(nvlsFreeUc(comm, &data), ret);
+      }
     }
     if (resources->ubEnabled) ncclMcArenaDestroy(&resources->ubArena);
     NCCLCHECKIGNORE(ncclMcGroupDestroy(&resources->mcGroup), ret);

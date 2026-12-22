@@ -28,7 +28,7 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
   struct ncclPeerInfo* peerInfo = comm->peerInfo + peer;
   struct ncclConnector* connector = (type == 1) ? comm->channels[channelId].peers[peer]->send + connIndex :
                                                   comm->channels[channelId].peers[peer]->recv + connIndex;
-  if (connector->connected && connIndex == 0 && ncclP2pMissingSimple(connector)) {
+  if (connector->connected && connIndex == 0 && ncclP2pPending(comm, connector)) {
     *transportType = TRANSPORT_P2P;
     return ncclSuccess;
   }
@@ -50,8 +50,8 @@ static ncclResult_t selectTransport(struct ncclComm* comm, struct ncclTopoGraph*
 }
 
 // Recheck the same condition on a later pass through the connection loop.
-static inline bool needsSimpleUpgrade(const ncclComm* comm, const ncclConnector* conn, int connIndex) {
-  return connIndex == 0 && !comm->p2pSetupDefer && ncclP2pMissingSimple(conn);
+static inline bool needsDataUpgrade(const ncclComm* comm, const ncclConnector* conn, int connIndex) {
+  return connIndex == 0 && ncclP2pPending(comm, conn);
 }
 
 ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int nrecv, int* peerRecv, int nsend,
@@ -64,7 +64,7 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclRecordConnectorUse(comm, channelId, peer, false, connIndex);
     const auto* connector = channel->peers[peer]->recv + connIndex;
-    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex)) continue;
+    if (connector->connected && !needsDataUpgrade(comm, connector, connIndex)) continue;
     comm->connectRecv[peer] |= mask;
   }
   for (int i = 0; i < nsend; i++) {
@@ -72,7 +72,7 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclRecordConnectorUse(comm, channelId, peer, true, connIndex);
     const auto* connector = channel->peers[peer]->send + connIndex;
-    if (connector->connected && !needsSimpleUpgrade(comm, connector, connIndex)) continue;
+    if (connector->connected && !needsDataUpgrade(comm, connector, connIndex)) continue;
     comm->connectSend[peer] |= mask;
   }
   return ncclSuccess;
@@ -185,8 +185,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
       else memset(data[p], 0, 2 * MAXCHANNELS * sizeof(struct ncclConnect));
     }
     recvData[p] = data[p];
-    if (connIndex == 0 && recvMask && !comm->p2pSetupDefer)
-      NCCLCHECKGOTO(ncclP2pPrepareSimple(comm, recvPeer, recvMask, recvData[p]), ret, fail);
+    if (connIndex == 0 && recvMask)
+      NCCLCHECKGOTO(ncclP2pPrepareData(comm, recvPeer, recvMask, recvData[p], hostStream), ret, fail);
     int sendChannels = 0, recvChannels = 0;
     int type;
     TIME_START(0);
@@ -256,7 +256,7 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
           uint64_t sendMask = comm->connectSend[sendPeer];
 
           int p = j - (done + 1);
-          ncclP2pSimpleImport imported = {};
+          ncclP2pDataImport imported = {};
           int sendDataOffset = 0;
           int recvDataOffset = 0;
           for (int c = 0; c < MAXCHANNELS; c++) {
@@ -275,8 +275,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (needsSimpleUpgrade(comm, conn, connIndex)) {
-                NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, sendData[p] + sendDataOffset, c, sendPeer,
+              } else if (needsDataUpgrade(comm, conn, connIndex)) {
+                NCCLCHECKGOTO(ncclP2pPublishData(comm, conn, sendData[p] + sendDataOffset, c, sendPeer,
                                                      &imported, hostStream), ret, fail);
               }
               sendDataOffset++;
@@ -299,8 +299,8 @@ ncclResult_t ncclTransportP2pSetup(struct ncclComm* comm, struct ncclTopoGraph* 
                 } else if (ret == ncclInProgress) {
                   allChannelsConnected = false;
                 }
-              } else if (needsSimpleUpgrade(comm, conn, connIndex)) {
-                NCCLCHECKGOTO(ncclP2pPublishSimple(comm, conn, recvData[p] + recvDataOffset, c, recvPeer,
+              } else if (needsDataUpgrade(comm, conn, connIndex)) {
+                NCCLCHECKGOTO(ncclP2pPublishData(comm, conn, recvData[p] + recvDataOffset, c, recvPeer,
                                                      nullptr, hostStream), ret, fail);
               }
               recvDataOffset++;

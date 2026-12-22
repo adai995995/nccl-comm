@@ -67,6 +67,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
   }
 
   int abort = 0;
+  unsigned pooledRecv = 0;
 #ifdef NCCL_BUFFER_FOOTPRINT_TRACE
   ncclLlFifoTrace fifoTrace;
 #endif
@@ -259,6 +260,17 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
 #endif
     if (SEND) waitSend(divUp(nelem, EltPerLine) * sizeof(ncclLLFifoLine));
 
+    if (RECV && pooledRecv) {
+      static_assert(MaxRecv < 31, "LL receive mask");
+      bool valid = pooledRecv != ncclLlHandoff::cancelled;
+      NVCC_PRAGMA_UNROLL(MaxRecv ? MaxRecv : 1)
+      for (int i = 0; i < MaxRecv; ++i)
+        if ((pooledRecv & (1u << i)) &&
+            !ncclReceiveLlGrant<NCCL_PROTO_LL>(recvConn, tid, nthreads, group, i, recvStep[i], stepLines,
+                                                     recvBuff[i], abort)) valid = false;
+      pooledRecv = valid ? 0 : ncclLlHandoff::cancelled;
+      if (!valid) nelem = 0;
+    }
     nelem -= tid * EltPerLine;
     srcElts += tid * EltPerLine;
     dstElts += tid * EltPerLine;
@@ -324,6 +336,7 @@ class Primitives<T, RedOp, Fan, Direct, ProtoLL, P2p, isNetOffload>
 
   __device__ __forceinline__ void loadRecvConn(struct ncclConnInfo* conn, int i) {
     recvBuff[i] = (union ncclLLFifoLine*)conn->fixedBuffer<NCCL_PROTO_LL>();
+    if (conn->flags & NCCL_NET_LL_POOL) pooledRecv |= 1u << i;
     recvStep[i] = conn->step;
     if (wid == i) recvConn = conn;
   }

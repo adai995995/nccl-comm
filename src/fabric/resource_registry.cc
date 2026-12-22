@@ -28,7 +28,7 @@ void ncclResourceRegistry::disconnect(const void* connector) {
 void ncclResourceRegistry::addPage(uint64_t id, Kind kind, size_t requested) {
   if (!id || !requested) return;
   std::lock_guard<std::mutex> guard(mutex);
-  pages.emplace(id, Page{kind, requested, 0});
+  pages.emplace(id, Page{kind, requested, kind == Physical ? requested : 0});
 }
 
 uint64_t ncclResourceRegistry::addNetBank(bool send, size_t requested, size_t mapped) {

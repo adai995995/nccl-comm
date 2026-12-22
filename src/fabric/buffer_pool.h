@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include <atomic>
+#include "physical_buffer.h"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,29 +26,27 @@ struct ncclBufferPreparation;
 struct ncclContextPages;
 struct ncclConnector;
 
-// Stable for the lifetime of the context. Odd generations belong to exactly
-// one execution. A stale completion must not free a later execution's slice.
-struct ncclPoolSlot {
-  std::atomic<uint64_t> generation{0};
-  size_t offset = 0;
-
-  uint64_t claim() {
-    uint64_t g = generation.load(std::memory_order_relaxed);
-    if ((g & 1) || !generation.compare_exchange_strong(g, g + 1, std::memory_order_acquire,
-                                                       std::memory_order_relaxed)) return 0;
-    return g + 1;
-  }
-  bool release(uint64_t g) {
-    return (g & 1) && generation.compare_exchange_strong(g, g + 1, std::memory_order_release,
-                                                          std::memory_order_relaxed);
-  }
+// A request describes the current access. A cached view is not a lease.
+struct ncclPoolRequest {
+  size_t bytes;
+  uint64_t comm, work;
+  int protocol;
 };
 
-struct ncclPoolLease {
-  ncclPoolSlot* slot;
-  uint64_t generation;
-  bool retire() {
-    if (!slot || !slot->release(generation)) return false;
+// A fixed remote view pins a range until the mapping is revoked. The
+// allocator owns the CUDA handle. The transport owns the external view.
+struct ncclPoolPin {
+  ncclPoolLease lease;
+  void* ptr;
+  uint64_t handle;
+  size_t offset;
+
+  bool release() {
+    if (!lease.slot) return false;
+    auto* owner = lease.slot->owner;
+    const size_t bytes = lease.bytes;
+    if (!lease.retire()) return false;
+    owner->pinned.fetch_sub(bytes, std::memory_order_relaxed);
     *this = {};
     return true;
   }
@@ -56,20 +54,25 @@ struct ncclPoolLease {
 
 #ifndef NCCL_POOL_HOST_TEST
 #include "nccl.h"
-ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t, int, ncclBufferArena**, char**,
-                          bool send = false);
+// A private FIFO size is only needed for endpoint-private plugin MRs.
+// Shared arenas are keyed by CUDA context, not by algorithm or protocol.
+ncclResult_t ncclPoolOpen(ncclContextPages*, ncclBufferPreparation*, size_t privateBytes,
+                          ncclBufferArena**, char**);
 struct ncclPoolRegistration {
   void* endpoint;
   ncclResult_t (*create)(void*, char*, size_t, void**);
   ncclResult_t (*destroy)(void*, void*);
 };
-ncclResult_t ncclPoolJoin(ncclBufferArena*, int, ncclPoolRegistration, ncclPoolClient**);
+ncclResult_t ncclPoolJoin(ncclBufferArena*, int dev, int mode, bool send, ncclPoolRegistration, ncclPoolClient**);
+// Record only registration domains touched by an actual planned FIFO.
+void ncclPoolNeedView(ncclPoolClient*);
 ncclResult_t ncclPoolLeave(ncclPoolClient*);
-ncclResult_t ncclPoolPoll(ncclPoolClient*, ncclPoolLease*, void**);
-ncclResult_t ncclPoolPrepare(ncclBufferArena*, unsigned);
+ncclResult_t ncclPoolPoll(ncclPoolClient*, const ncclPoolRequest&, ncclPoolLease*, void**);
+ncclResult_t ncclPoolPrepare(ncclBufferArena*, size_t peakBytes, size_t largest);
 ncclResult_t ncclPoolAcquire(ncclBufferArena*, ncclPoolSlot*, ncclPoolLease*);
+ncclResult_t ncclPoolPinRange(ncclContextPages*, ncclBufferPreparation*, size_t bytes, size_t align,
+                             uint64_t comm, ncclPoolPin*);
 void ncclPoolDestroy(ncclContextPages*);
-ncclResult_t ncclNetEnsureLl128(ncclConnector*, bool send);
-ncclBufferArena* ncclNetRecvArena(ncclConnector*);
-ncclBufferArena* ncclNetSendArena(ncclConnector*);
+ncclBufferArena* ncclNetArena(ncclConnector*, bool send, int protocol);
+ncclBufferArena* ncclP2pCopyArena(ncclConnector*);
 #endif

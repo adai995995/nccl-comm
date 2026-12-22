@@ -723,7 +723,8 @@ static ncclResult_t postTuneAllGatherVEnsureRingConnected(struct ncclComm* comm)
   if (!comm->runtimeConn) return ncclSuccess;
   memset(algoNeedConnect, 0, sizeof(algoNeedConnect));
   bool upgrade = false;
-  ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, NCCL_PROTO_SIMPLE, algoNeedConnect, &upgrade);
+  // Broadcast tasks are tuned individually after this preconnect.
+  ncclP2pRequireProtocol(comm, NCCL_ALGO_RING, -1, algoNeedConnect, &upgrade);
   if (comm->initAlgoChannels[NCCL_ALGO_RING] && !upgrade) return ncclSuccess;
   comm->initAlgoChannels[NCCL_ALGO_RING] = true;
   algoNeedConnect[NCCL_ALGO_RING] = true;

@@ -12,6 +12,7 @@
 #include "enqueue.h"
 #include "fabric/channel_slab.h"
 #include "fabric/buffer_manager.h"
+#include "fabric/buffer_pool.h"
 #include <cinttypes>
 #include <mutex>
 #include <memory>
@@ -58,7 +59,8 @@ static ncclResult_t contextEnvInit(ncclCudaContext* cxt, uint64_t* kernelTime) {
   cxt->bufferPreparation.resources = &cxt->resourceRegistry;
   cxt->bufferPreparation.trace = [](const char* event, const ncclPreparedPage& p,
                                     const ncclBufferDemand* d, unsigned grow) {
-    const char* kind = p.kind == ncclPrepareNetSend ? "net_send" :
+    const char* kind = p.kind == ncclPreparePhysical ? "physical" :
+                       p.kind == ncclPrepareNetSend ? "net_send" :
                        p.kind == ncclPrepareNet ? "net" : "p2p";
     INFO(NCCL_ALLOC, "BUFFER_PREPARE context=%p id=%" PRIu64 " kind=%s event=%s bytes=%zu "
          "slice=%zu need=%u bound=%u ordered=%u growthLimit=%u grow=%u",
@@ -186,6 +188,7 @@ void ncclCudaContextDrop(struct ncclCudaContext* cxt) {
     else INFO(NCCL_INIT, "CommRegistry: empty at context teardown");
     // Destroy resources held in cxt
     ncclNetPoolDestroy(cxt->bufferManager);
+    ncclPoolDestroy(ncclBufferPages(cxt->bufferManager));
     ncclControlSlabPoolDestroy(cxt);
     if (!cxt->resourceRegistry.empty()) WARN("ResourceRegistry: remaining records at context teardown");
     else INFO(NCCL_INIT, "ResourceRegistry: empty at context teardown");

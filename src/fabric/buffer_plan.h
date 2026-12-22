@@ -21,7 +21,7 @@ enum ncclBufferRoute : uint8_t {
 // capture a pointer into host planning scratch. All masks can overlap.
 struct ncclBufferPlan {
   ncclKernelComm* table;
-  uint64_t fixedChannels[2]; // recv/send with a validated SIMPLE binding
+  uint64_t fixedChannels[2]; // recv/send with a validated fixed binding
   uint64_t nativeChannels;   // transport-specific storage or bypass
   uint64_t registeredChannels;
   uint32_t edges, fixed;

@@ -164,6 +164,52 @@ __device__ inline int checkAbort(int& abortCache, const int abortValue, int& spi
 }
 
 #include "prims_simple.h"
+#include "fabric/net_protocol.h"
+
+// A proxy grants an entire operation, not each line or step. Invalidate the
+// flags in the receiving CTA before allowing the first NIC post. A later
+// primitive in the same operation resolves the base without clearing it.
+template<int Proto, typename Word>
+__device__ __forceinline__ bool ncclReceiveLlGrant(ncclConnInfo* conn, int tid, int nthreads, int group, int peer,
+                                                   uint64_t step, int stride, Word*& base, int& abort) {
+  static_assert(NCCL_STEPS > 1 && !(NCCL_STEPS & (NCCL_STEPS - 1)), "LL step residue");
+  uintptr_t address = 0;
+  unsigned slots = 0;
+  if (tid % WARP_SIZE == peer) {
+    int spins = 0;
+    uint64_t end;
+    while ((end = ld_acquire_sys_global(conn->tail)) <= step)
+      if (checkAbort(abort, 1, spins)) break;
+    if (!abort && !ncclShmem.aborted) {
+      volatile ncclConnFifo* fifo = conn->connFifo;
+      address = reinterpret_cast<uintptr_t>(conn->buffs[Proto]) + fifo[ncclLlHandoff::address].offset;
+      if (uint64_t(fifo[ncclLlHandoff::firstStep].offset) == step)
+        slots = ncclLlHandoff::slots(step, end, NCCL_STEPS);
+    }
+  }
+  address = __shfl_sync(0xffffffff, address, peer);
+  slots = __shfl_sync(0xffffffff, slots, peer);
+  if (address) base = reinterpret_cast<Word*>(address);
+  for (unsigned k = 0; k < slots; ++k) {
+    const unsigned s = ncclLlHandoff::invalidFlag(step + k, NCCL_STEPS);
+    auto* ptr = base + s * stride;
+    if (Proto == NCCL_PROTO_LL) {
+      for (int i = tid; i < stride; i += nthreads)
+        reinterpret_cast<int4*>(ptr)[i] = make_int4(0, s, 0, s);
+    } else {
+      for (int i = tid; i < stride / NCCL_LL128_LINEELEMS; i += nthreads)
+        reinterpret_cast<uint64_t*>(ptr)[(i + 1) * NCCL_LL128_LINEELEMS - 1] = s;
+    }
+  }
+  // All threads participate even on abort. The system release orders
+  // invalidation before the CPU can post a write to this lease.
+  if (nthreads == WARP_SIZE) __syncwarp();
+  else barrier_sync(15 - group, nthreads);
+  if (tid == peer && slots && !ncclShmem.aborted)
+    st_release_sys_global(reinterpret_cast<uint64_t*>(&conn->connFifo[ncclLlHandoff::address].size), step);
+  return address != 0;
+}
+
 #include "prims_ll.h"
 #include "prims_ll128.h"
 #endif

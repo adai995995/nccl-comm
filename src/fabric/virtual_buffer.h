@@ -4,10 +4,10 @@
 
 #include <stddef.h>
 
-// Host-only, zero-initialized with the transport resources. A connector pins
-// one range until teardown, independent of the pool's own reference. View
-// supplies a process-local base, an extent in bytes and a retain operation.
-// The transport chooses the range and coordinates ownership with the peer.
+// Host-only descriptor, zero-initialized with the transport resources.
+// A fixed view retains its range until teardown. An arena view retains only
+// the stable base and logical length. The progress owner leases the actual
+// range at execution, including on captured graph replays.
 template <class View>
 struct ncclVirtualBuffer {
   View* view;

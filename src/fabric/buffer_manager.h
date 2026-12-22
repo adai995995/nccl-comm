@@ -6,11 +6,11 @@
 #include <mutex>
 #include "buffer_lease.h"
 
-// The transport owns the physical allocation, permissions and registration.
-// Only the allocating side registers an extent. Imported views never register.
+// Only the physical owner registers an extent. Imported views and cached
+// registrations never register a second copy of the backing storage.
 enum ncclBufferKind {
   ncclBufferNetRecv, ncclBufferNetSend, ncclBufferNetSharedRecv, ncclBufferNetSharedSend,
-  ncclBufferP2pRecv, ncclBufferP2pSend, ncclBufferP2pHeader, ncclBufferKindCount
+  ncclBufferP2pRecv, ncclBufferP2pSend, ncclBufferP2pHeader, ncclBufferPhysical, ncclBufferKindCount
 };
 enum { ncclBufferProtocolCount = 3, ncclBufferControl = ncclBufferProtocolCount };
 
@@ -39,10 +39,10 @@ struct ncclBufferInfo {
 // Page ownership follows the CUDA context. Progress, requests and private
 // registrations remain local to each connector.
 struct ncclContextPages {
+  ncclBufferManager* manager = nullptr;
   std::mutex mutex;
   struct p2pCuMemProxyInfo* p2pHeaders = nullptr;
   struct ncclBufferArena* arenas = nullptr;
-  struct ncclNetLlPage* llPages = nullptr;
   struct ncclNetFifoPage* netPages = nullptr;
 };
 ncclContextPages* ncclBufferPages(ncclBufferManager* manager);

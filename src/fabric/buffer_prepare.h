@@ -7,8 +7,8 @@
 #include <mutex>
 #include "resource_registry.h"
 
-// Connector setup only. Keep historic NET identifiers in diagnostic traces.
-enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareNet = 2, ncclPrepareNetSend, ncclPrepareKinds };
+// Physical backing reservations at setup or in the context worker. Keep historic NET trace IDs.
+enum ncclPrepareKind { ncclPrepareP2p, ncclPrepareNet = 2, ncclPrepareNetSend, ncclPreparePhysical, ncclPrepareKinds };
 
 struct ncclBufferDemand {
   ncclPrepareKind kind;
@@ -60,7 +60,8 @@ struct ncclBufferPreparation {
 struct ncclBufferReservation {
   unsigned grow = 0, uncovered = 0;
   ncclBufferReservation(ncclBufferPreparation& state, const ncclBufferDemand& d) {
-    if ((d.kind != ncclPrepareP2p && d.kind != ncclPrepareNet && d.kind != ncclPrepareNetSend) ||
+    if ((d.kind != ncclPrepareP2p && d.kind != ncclPrepareNet && d.kind != ncclPrepareNetSend &&
+         d.kind != ncclPreparePhysical) ||
         !d.slice || d.bound > d.count || d.ordered > d.count - d.bound ||
         (d.kind == ncclPrepareP2p ? d.ordered != 0 : d.bound != 0)) {
       uncovered = d.count;
@@ -110,7 +111,8 @@ inline void ncclPreparedPage::publish() {
     published = true;
   }
   if (owner->resources) {
-    auto scope = kind == ncclPrepareNetSend ? ncclResourceRegistry::NetSendPool :
+    auto scope = kind == ncclPreparePhysical ? ncclResourceRegistry::Physical :
+                 kind == ncclPrepareNetSend ? ncclResourceRegistry::NetSendPool :
                  kind == ncclPrepareNet ? ncclResourceRegistry::NetPool :
                  ncclResourceRegistry::P2p;
     owner->resources->addPage(id, scope, bytes);

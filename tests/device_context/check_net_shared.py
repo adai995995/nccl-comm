@@ -11,7 +11,8 @@ def check(path, rank, expected):
     lines = path.read_text(errors="replace").splitlines()
     if f"PASS rank {rank}" not in lines:
         raise ValueError(f"{path}: rank did not pass")
-    if not any(" Allocated shareable buffer " in s or " Cuda Calloc Size " in s or "NET_OWNER " in s for s in lines):
+    if not any(" Allocated shareable buffer " in s or " Cuda Calloc Size " in s or
+               "NET_OWNER " in s or "DEVICE_POOL event=grow" in s for s in lines):
         raise ValueError(f"{path}: no allocation diagnostics")
     # All domains in this test are created before the first transfer.
     last_init = max((i for i, s in enumerate(lines) if "Init COMPLETE" in s), default=-1)
@@ -42,10 +43,25 @@ def check(path, rank, expected):
 
 
 def check_pools(path, reuse):
-    # The same slab can have one MR on each of several compatible NICs.
+    text = path.read_text(errors="replace")
+    if "DEVICE_POOL event=grow" in text:
+        from check_pool_trace import audit
+        result = audit(path)
+        counts = collections.Counter(slabs=result["slabs"], views=result["view_keys"])
+        for key, n in result["uses"].items():
+            if key.startswith("tx/"):
+                counts["send_leases"] += n
+            if key.startswith("rx/"):
+                counts["recv_leases"] += n
+        if not (counts["send_leases"] and counts["recv_leases"]):
+            raise ValueError(f"{path}: expected both NET directions")
+        if reuse and not result["reuse"].get("comm"):
+            raise ValueError(f"{path}: no cross-communicator range reuse")
+        return counts
+    # Legacy direction-specific logs. The same slab can have one MR on each of several compatible NICs.
     # Count physical capacity from grow/destroy events, never from MR counts.
     counts = collections.Counter()
-    for line in path.read_text(errors="replace").splitlines():
+    for line in text.splitlines():
         if "NET_POOL event=" not in line:
             continue
         row = dict(re.findall(r"(\w+)=(\S+)", line))
