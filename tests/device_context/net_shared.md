@@ -192,6 +192,33 @@ slabs or MR views in the marked interval. Run without that option to
 quantify late growth, graph bypass or a new demand peak. Never infer a
 post-completion handoff from CUDA timestamps alone.
 
+## Deferred private buffers
+
+Use an empty shared job directory and the per-rank launcher above, replacing
+the benchmark invocation with the following commands. Run with one process
+per GPU and a normal P2P + NET/IB path. Leave the allocation policy at its
+defaults. Set LL128 to 1 only on systems supporting that protocol.
+
+```sh
+unset NCCL_DEVICE_POOL NCCL_P2P_SIMPLE_DEFER NCCL_NET_SEND_POOL NCCL_NET_PROTOCOL_DEFER
+unset NCCL_NET_SHARED_BUFFERS NCCL_P2P_DISABLE NCCL_SHM_DISABLE
+export NCCL_RUNTIME_CONNECT=1 NCCL_CUMEM_ENABLE=1 NCCL_PXN_DISABLE=1
+export NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,NET,P2P,ALLOC
+build/net_shared --private-switch "$RUN_DIR" "$RANK" "$NRANKS" "$LOCAL" \
+  "$MASTER_IPV4" "$PORT" "${LL128:-0}" >"$RUN_DIR/out$RANK.log" 2>&1
+```
+
+This is a correctness test. It fixes Ring and selects LL for AllReduce,
+SIMPLE for AllGather and optionally LL128 for ReduceScatter. Graph buffer
+registration is disabled to exercise staging. Both communicators start
+with LL. The first requests SIMPLE eagerly and the second during capture.
+Each wave changes the data and checks every element. The test replays the
+old LL graph after the protocol change and replays the SIMPLE graph after
+the first communicator is destroyed. Require a PASS from every rank.
+Inspect per-rank allocation logs at the PRIVATE markers to confirm the
+intended links deferred SIMPLE and prepared it once. Data checks alone
+cannot distinguish an eager fallback from a deferred allocation.
+
 ## Protocol and transport changes
 
 Use the same per-rank launcher with either argument list below. For the first

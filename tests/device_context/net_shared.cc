@@ -370,6 +370,84 @@ static int protocolSwitch(int argc, char** argv) {
   return 0;
 }
 
+// --private-switch DIR RANK NRANKS LOCAL_RANKS MASTER_IPV4 PORT [LL128]
+// Force the protocol by collective, so the same Ring connectors start on LL
+// and request SIMPLE later regardless of machine-specific tuning thresholds.
+static int privateSwitch(int argc, char** argv) {
+  ENSURE(argc == 7 || argc == 8);
+  rank = number(argv[2]);
+  world = number(argv[3]);
+  const int local = number(argv[4]), port = number(argv[6]);
+  const int ll128 = argc == 8 ? number(argv[7]) : 0;
+  ENSURE(world >= 2 && world <= 64 && rank < world && local && world % local == 0);
+  ENSURE(port && port <= 65535 && ll128 <= 1);
+  ENSURE(setenv("NCCL_ALGO", "Ring", 1) == 0);
+  ENSURE(setenv("NCCL_PROTO", ll128 ? "AllReduce:LL;AllGather:Simple;ReduceScatter:LL128"
+                                    : "AllReduce:LL;AllGather:Simple", 1) == 0);
+  ENSURE(setenv("NCCL_GRAPH_REGISTER", "0", 1) == 0);
+  alarm(240);
+  Control ctl;
+  ctl.open(argv[5], port);
+  CHECK(cudaSetDevice(rank % local));
+  std::vector<Domain> domains(2);
+  const size_t large = size_t(4 * 1024 * 1024 / world) * world;
+  host.resize(large);
+  count = large;
+  for (int i = 0; i < 2; ++i) {
+    domains[i].setup(i, world);
+    domains[i].init(ctl, argv[1]);
+  }
+
+  // Comm 0 replays the old LL graph after its eager SIMPLE upgrade.
+  // Comm 1 needs SIMPLE for the first time during graph capture.
+  cudaGraphExec_t saved[2] = {};
+  int phase = 0;
+  auto wave = [&](const char* stage, Operation op, int graphDomain, int first = 0) {
+    ++phase;
+    count = op == Operation::AllReduce ? 1024 : large;
+    for (int i = first; i < 2; ++i) {
+      Domain& d = domains[i];
+      d.kind = op;
+      d.sendCount = op == Operation::AllGather ? count / world : count;
+      d.recvCount = op == Operation::ReduceScatter ? count / world : count;
+      d.exec = i == graphDomain ? saved[i] : nullptr;
+      d.prepare(phase);
+    }
+    ctl.barrier();
+    fprintf(stderr, "PRIVATE stage=%s rank=%d\n", stage, rank);
+    if (graphDomain >= 0 && !saved[graphDomain]) {
+      domains[graphDomain].capture();
+      saved[graphDomain] = domains[graphDomain].exec;
+    }
+    measure(domains, first, 2 - first);
+    for (int i = first; i < 2; ++i) domains[i].verify(phase);
+  };
+  auto close = [&](int i) {
+    ctl.barrier();
+    Domain& d = domains[i];
+    CHECK(cudaGraphExecDestroy(saved[i]));
+    CHECK(cudaGraphDestroy(d.graph));
+    CHECK(ncclCommDestroy(d.comm));
+    CHECK(cudaEventDestroy(d.start));
+    CHECK(cudaEventDestroy(d.end));
+    CHECK(cudaStreamDestroy(d.stream));
+    CHECK(cudaFree(d.src));
+    CHECK(cudaFree(d.dst));
+  };
+  wave("ll_first", Operation::AllReduce, -1);
+  wave("ll_capture", Operation::AllReduce, 0);
+  wave("simple_first", Operation::AllGather, 1);
+  wave("simple_repeat", Operation::AllGather, 1);
+  if (ll128) wave("ll128", Operation::ReduceScatter, -1);
+  wave("ll_replay", Operation::AllReduce, 0);
+  wave("simple_eager", Operation::AllGather, -1);
+  close(0);
+  wave("simple_survivor", Operation::AllGather, 1, 1);
+  close(1);
+  printf("PASS rank %d\n", rank);
+  return 0;
+}
+
 // --transport-switch DIR RANK NRANKS LOCAL_RANKS MASTER_IPV4 PORT GRAPH KIB [REDUCE_GROUP]
 // Select different transports by function using NCCL_ALGO. A stable
 // communicator keeps the context alive while the first exporter goes away.
@@ -446,6 +524,7 @@ static int transportSwitch(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+  if (argc > 1 && strcmp(argv[1], "--private-switch") == 0) return privateSwitch(argc - 1, argv + 1);
   if (argc > 1 && strcmp(argv[1], "--transport-switch") == 0) return transportSwitch(argc - 1, argv + 1);
   if (argc > 1 && strcmp(argv[1], "--protocol-switch") == 0) return protocolSwitch(argc - 1, argv + 1);
   ENSURE(argc >= 13 && argc <= 17);

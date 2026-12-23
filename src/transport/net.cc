@@ -87,6 +87,7 @@ struct connectMapMem {
 
 struct connectMap {
   char* local[NCCL_NUM_PROTOCOLS]; // Stable same-process bases outside the legacy banks.
+  bool deferSimple; // No backing until the first SIMPLE preconnect on this local endpoint.
   bool pooledSend; // The proxy publishes each staging offset before granting credit.
   bool pooledRecv; // Stable address, execution-scoped receive offset.
   int sameProcess;
@@ -261,6 +262,7 @@ NCCL_PARAM(NetSharedBuffers, "NET_SHARED_BUFFERS", -2);
 NCCL_PARAM(NetSharedComms, "NET_SHARED_COMMS", 1);
 
 struct setupReq {
+  bool deferSimple;
   bool poolEligible;
   bool cacheEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
@@ -301,6 +303,12 @@ static bool useContextPage(ncclComm* comm, int connIndex) {
   return ncclParamDevicePool() == 1 && connIndex == 0 &&
          comm->intraRanks == 1 && !comm->MNNVL && comm->runtimeConn && comm->context &&
          ncclBufferPages(comm->context->bufferManager);
+}
+
+// The same negotiated Ring/Tree mask drives private P2P and NET preparation.
+static bool deferPrivateSimple(ncclComm* comm, int index) {
+  return index == 0 && (comm->p2pSetupDefer & (1u << NCCL_PROTO_SIMPLE)) &&
+         ncclParamDevicePool() == 0 && comm->context && !comm->MNNVL && comm->intraRanks == 1;
 }
 
 static void logNetLink(ncclComm* comm, ncclConnector* connector, int peer, const setupReq& req, bool send) {
@@ -436,6 +444,7 @@ static ncclResult_t sendSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   req.tracePeer = (comm->topParentRanks)[peerInfo->rank];
 #endif
+  req.deferSimple = deferPrivateSimple(comm, connIndex) && proxyRank == myInfo->rank;
   req.poolEligible = useContextPage(comm, connIndex) && proxyRank == myInfo->rank;
   req.cacheEligible = req.poolEligible && graph == &comm->graphs[NCCL_ALGO_RING];
 
@@ -491,6 +500,7 @@ static ncclResult_t recvSetup(struct ncclComm* comm, struct ncclTopoGraph* graph
 #endif
   recv->conn.shared = req.shared = graph || connIndex == 0 ? 0 :
                                    ncclParamNetSharedBuffers() != -2 ? ncclParamNetSharedBuffers() : 1;
+  req.deferSimple = deferPrivateSimple(comm, connIndex);
   req.poolEligible = useContextPage(comm, connIndex);
   req.channelId = channelId;
   req.connIndex = connIndex;
@@ -1111,7 +1121,7 @@ static ncclResult_t dropFifoPage(ncclProxyState* state, ncclProxyConnection* con
   if (state->memManager) (void)ncclMemUntrackPersist(state->memManager, page->base, page->bytes);
   if (page->record) ncclBufferUnregister(page->record);
   // Only the successful close path has drained the connection and revoked its MR.
-  if (!closed || conn->state != connConnected || !page->allocation.published ||
+  if (res->map.deferSimple || !closed || conn->state != connConnected || !page->allocation.published ||
       COMPILER_ATOMIC_LOAD(state->abortFlag, std::memory_order_acquire) ||
       COMPILER_ATOMIC_LOAD(&state->asyncResult, std::memory_order_acquire) != ncclSuccess)
     return freeFifoPage(page);
@@ -1282,6 +1292,7 @@ static ncclResult_t sendProxySetup(struct ncclProxyConnection* connection, struc
   connection->transportResources = resources;
 
   resources->protocol.trace = ncclParamNetProtocolTrace() != 0;
+  resources->map.deferSimple = req->deferSimple;
   resources->poolEligible = req->poolEligible;
   resources->cacheEligible = req->cacheEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
@@ -1338,6 +1349,7 @@ static ncclResult_t recvProxySetup(struct ncclProxyConnection* connection, struc
   resources->useGdr = req->useGdr;
   resources->needFlush = req->needFlush;
   resources->protocol.trace = ncclParamNetProtocolTrace() != 0;
+  resources->map.deferSimple = req->deferSimple;
   resources->poolEligible = req->poolEligible;
 #if defined(NCCL_NET_RECV_TRACE) && defined(NCCL_OS_LINUX)
   static std::atomic<uint64_t> nextId{1};
@@ -1489,6 +1501,64 @@ static ncclResult_t registerNetBuffer(ncclNet_t* net, Resources* r, char* ptr,
 }
 
 template <typename Resources>
+static void selectPrivateSimple(ncclProxyConnection* connection, Resources* r) {
+  auto& map = r->map;
+  map.deferSimple = map.deferSimple && map.sameProcess && r->sameDevice && r->useGdr &&
+                    r->netDeviceType == NCCL_NET_DEVICE_HOST && !r->netDeviceHandle;
+  if (map.deferSimple)
+    INFO(NCCL_ALLOC, "NET_SIMPLE event=defer send=%d channel=%d", connection->send, r->channelId);
+}
+
+// One local upgrade, before the first work using SIMPLE. There is no bootstrap
+// message: a peer may already have its FIFO (for example a PXN sender).
+template <typename Resources>
+static ncclResult_t preparePrivateSimple(ncclComm* comm, ncclConnector* c, ncclConnInfo* device,
+                                         ncclProxyConnection* conn, Resources* r) {
+  constexpr int p = NCCL_PROTO_SIMPLE;
+  auto* state = comm->proxyState;
+  if (!r || !r->map.deferSimple || !state || !comm->context ||
+      r->registry != &comm->context->resourceRegistry) return ncclInternalError;
+  auto& fifo = r->fifo[p];
+  if (!fifo.view) NCCLCHECK(bindFifoPage(state, conn, r));
+  if (!fifo.view) return ncclInternalError;
+
+  if (!r->buffers[p]) {
+    // Use the endpoint's ordinary proxy registration path. The service owns
+    // the MR in proxyMemHandleQueue and drains it before dropFifoPage. Never
+    // also set registered[p], which would deregister this MR a second time.
+    netRegInfo request = {reinterpret_cast<uintptr_t>(fifo.resolve()), fifo.bytes, 1};
+    void* handle = nullptr;
+    NCCLCHECK(ncclProxyCallBlocking(comm, &c->proxyConn, ncclProxyMsgRegister, &request, sizeof(request),
+                                    &handle, sizeof(handle)));
+    if (!handle) return ncclSystemError;
+    r->mhandles[p] = handle;
+    r->buffers[p] = fifo.resolve();
+    fifo.view->allocation.publish();
+  }
+  // Publish only the missing pointer, behind the initial map upload. Transport
+  // setup already joins the host stream to the device stream before launch.
+  auto graph = ncclCudaGraphNone(comm->config.graphUsageMode);
+  cudaStream_t stream;
+  NCCLCHECK(ncclStrongStreamAcquire(graph, &comm->exec->hostStream, false, &stream));
+  ncclResult_t ret = ncclCudaMemcpyAsync(&device->buffs[p], &r->buffers[p], 1, stream);
+  NCCLCHECK(ncclStrongStreamRelease(graph, &comm->exec->hostStream, false));
+  NCCLCHECK(ret);
+  c->conn.buffs[p] = r->buffers[p];
+  r->registry->bind(c, fifo.view->allocation.id, p, fifo.offset, fifo.bytes);
+  INFO(NCCL_ALLOC, "NET_SIMPLE event=bind send=%d channel=%d bytes=%zu", conn->send, r->channelId, fifo.bytes);
+  return ncclSuccess;
+}
+
+ncclResult_t ncclNetPrepareSimple(ncclComm* comm, ncclConnector* c, ncclConnInfo* device) {
+  auto* conn = c->proxyConn.connection;
+  if (!c->proxyConn.sameProcess || !conn ||
+      COMPILER_ATOMIC_LOAD(&conn->state, std::memory_order_acquire) != connConnected) return ncclInternalError;
+  return conn->send ?
+    preparePrivateSimple(comm, c, device, conn, static_cast<sendNetResources*>(conn->transportResources)) :
+    preparePrivateSimple(comm, c, device, conn, static_cast<recvNetResources*>(conn->transportResources));
+}
+
+template <typename Resources>
 static ncclResult_t registerIbSlab(void* endpoint, char* ptr, size_t bytes, void** mr) {
   return registerNetBuffer(&ncclNetIb, static_cast<Resources*>(endpoint), ptr, bytes, NCCL_PTR_CUDA, mr);
 }
@@ -1560,8 +1630,9 @@ static ncclResult_t prepareSendMap(ncclProxyConnection* connection, ncclProxySta
       if (!map->pooledSend && resources->cacheEligible)
         NCCLCHECK(bindFifoPage(proxyState, connection, resources));
     }
+    selectPrivateSimple(connection, resources);
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (map->local[p]) {
+      if (map->local[p] || (p == NCCL_PROTO_SIMPLE && map->deferSimple)) {
         resources->buffSizes[p] = proxyState->buffSizes[p];
         continue;
       }
@@ -1765,8 +1836,9 @@ static ncclResult_t prepareRecvMap(ncclProxyConnection* connection, ncclProxySta
       NCCLCHECK(openDevicePool(proxyState, resources, false));
       map->pooledRecv = resources->fifo[NCCL_PROTO_SIMPLE].arena != nullptr;
     }
+    selectPrivateSimple(connection, resources);
     for (int p = 0; p < NCCL_NUM_PROTOCOLS; p++) {
-      if (map->local[p]) {
+      if (map->local[p] || (p == NCCL_PROTO_SIMPLE && map->deferSimple)) {
         resources->buffSizes[p] = proxyState->buffSizes[p];
         continue;
       }
@@ -2078,7 +2150,7 @@ static ncclResult_t sendProxyProgress(struct ncclProxyState* proxyState, struct 
         if (!sub->posted && resources->footprint && resources->footprint->uses(p, sub))
           resources->footprint->begin(NetFootprint::now());
 #endif
-        if (sub->posted == 0 && resources->fifo[NCCL_PROTO_SIMPLE].view && p == NCCL_PROTO_SIMPLE && !sub->reg) {
+        if (sub->posted == 0 && p == NCCL_PROTO_SIMPLE && !sub->reg && resources->fifo[p].view) {
           auto* record = resources->fifo[NCCL_PROTO_SIMPLE].view->record;
           if (record && !ncclBufferTryAcquire(record, p, args->commHash, args->opCount, &args->bufferLease))
             ncclBufferRecordError(proxyState->bufferManager);

@@ -63,7 +63,10 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     int peer = peerRecv[i];
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclRecordConnectorUse(comm, channelId, peer, false, connIndex);
-    const auto* connector = channel->peers[peer]->recv + connIndex;
+    auto* connector = channel->peers[peer]->recv + connIndex;
+    if (connector->connected && connIndex == 0 && connector->transportComm == &netTransport.recv &&
+        !connector->conn.buffs[NCCL_PROTO_SIMPLE] && !(comm->p2pSetupDefer & (1u << NCCL_PROTO_SIMPLE)))
+      NCCLCHECK(ncclNetPrepareSimple(comm, connector, &channel->devPeersHostPtr[peer]->recv[0]));
     if (connector->connected && !needsDataUpgrade(comm, connector, connIndex)) continue;
     comm->connectRecv[peer] |= mask;
   }
@@ -71,7 +74,10 @@ ncclResult_t ncclTransportP2pConnect(struct ncclComm* comm, int channelId, int n
     int peer = peerSend[i];
     if (peer < 0 || peer >= comm->nRanks || peer == comm->rank) continue;
     ncclRecordConnectorUse(comm, channelId, peer, true, connIndex);
-    const auto* connector = channel->peers[peer]->send + connIndex;
+    auto* connector = channel->peers[peer]->send + connIndex;
+    if (connector->connected && connIndex == 0 && connector->transportComm == &netTransport.send &&
+        !connector->conn.buffs[NCCL_PROTO_SIMPLE] && !(comm->p2pSetupDefer & (1u << NCCL_PROTO_SIMPLE)))
+      NCCLCHECK(ncclNetPrepareSimple(comm, connector, &channel->devPeersHostPtr[peer]->send[0]));
     if (connector->connected && !needsDataUpgrade(comm, connector, connIndex)) continue;
     comm->connectSend[peer] |= mask;
   }

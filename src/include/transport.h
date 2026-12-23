@@ -179,6 +179,7 @@ struct ncclP2pDataImport {
   struct ncclP2pDataPage* page;
   unsigned next[NCCL_NUM_PROTOCOLS];
 };
+ncclResult_t ncclNetPrepareSimple(ncclComm* comm, ncclConnector* connector, ncclConnInfo* device);
 unsigned ncclP2pPending(const ncclComm*, const ncclConnector*);
 bool ncclP2pCheckFixedBuffer(const ncclConnector*, int protocol, size_t bytes, bool* fixed);
 ncclResult_t ncclP2pPrepareData(ncclComm* comm, int peer, uint64_t mask, ncclConnect* data, cudaStream_t stream);

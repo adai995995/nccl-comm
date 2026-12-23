@@ -976,7 +976,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   const auto defer = ncclParamP2pSimpleDefer();
   info->p2pMayDefer = !ncclParamRuntimeConnect() ? 0 :
       defer == 1 ? 1u << NCCL_PROTO_SIMPLE :
-      defer == -2 && ncclParamDevicePool() == 1 ? (1u << NCCL_NUM_PROTOCOLS) - 1 : 0;
+      defer == -2 ? (1u << NCCL_NUM_PROTOCOLS) - 1 : 0;
   info->cuMemSupport = ncclCuMemEnable();
   info->cuMemHostSupport = info->cuMemSupport && ncclCuMemHostEnable();
   info->fabricHandleSupport = facts->fabricHandleSupport;

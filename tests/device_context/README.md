@@ -434,8 +434,10 @@ blocks separately. Matching intervals do not establish when the remote device
 has stopped accessing the buffer or permit sharing a slice across connections.
 
 `NCCL_P2P_SIMPLE_DEFER=1` explicitly selects the older SIMPLE-only policy.
-For protocol-aware deferral enable `NCCL_DEVICE_POOL=1` and leave the
-override unset. The following details apply to the SIMPLE-only policy.
+Leave it unset for protocol-aware P2P deferral with the default private
+policy. With runtime connect enabled, eligible NET peers also defer SIMPLE
+until demand. See the [private buffer regression](net_shared.md#deferred-private-buffers).
+The following details apply to direct P2P with the SIMPLE-only override.
 Set it on every rank and use runtime connection setup. For direct same-host,
 interprocess cuMem P2P writes at connector index zero, a Ring or Tree setup
 that needs only LL or LL128 can leave the SIMPLE FIFO unallocated. A first
@@ -444,8 +446,8 @@ deferred connection gets its FIFO before the first operation that needs it.
 This can increase first-use latency. The receiver allocates one page per peer
 and setup batch, with disjoint channel slices. The sender imports the page
 once. Each connector keeps its slice until teardown and the last reference
-releases the page. No per-operation remapping is needed. P2P Read, copy
-engine and NET storage are unchanged. The registry and tracing are optional.
+releases the page. No per-operation remapping is needed. Read-mode SIMPLE
+and copy-engine storage keep their original layouts. Tracing is optional.
 
 Use a normal build without tracing for latency and memory comparisons. Launch
 one process per GPU with contiguous ranks on each host and a fresh shared

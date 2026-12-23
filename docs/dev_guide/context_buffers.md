@@ -1,12 +1,42 @@
 # Context-owned communication buffers
 
-`NCCL_DEVICE_POOL=1` opts in to context-owned storage. Ordinary communicators
+The default policy allocates eligible protocol buffers on demand and keeps
+each one private to its connector through teardown. Ordinary communicators
 keep independent execution streams, connectors, counters, head/tail credits,
 bootstrap and proxy queues. Explicit parent/child resource sharing keeps its
 existing semantics. Application ordering rules still apply. The pool exists
 within one process, library instance and CUDA context.
 
-## What changes
+## Default path
+
+The native tuner selects algorithms, channels and protocols. Ring and Tree
+preconnect use the union of the protocols requested in a group. A bit in the
+missing mask schedules another preconnect on first demand. Already installed
+pointers stay in place, including addresses referenced by a CUDA graph.
+
+| Endpoint | First setup | Later demand |
+|---|---|---|
+| Direct interprocess cuMem P2P, index zero | Allocate the required receiver protocols. Read mode keeps sender SIMPLE. | The receiver adds disjoint slices and the sender imports the missing payload. |
+| Dedicated NET GDR, index zero, local same-device host proxy | Keep LL and LL128. Omit SIMPLE when no scheduled operation needs it. | Bind one exclusive page and register it once through the local proxy. |
+| PXN send, shared point-to-point NET queues, NIC offload and unsupported layouts | Use the original transport layout. | Keep existing ownership rules. |
+
+For NET, the sender and receiver upgrade independently. The transport setup
+stream publishes only `buffs[SIMPLE]` after successful registration. No new
+bootstrap exchange is needed for a NET upgrade. The proxy owns the MR until
+connection teardown and deregisters it before freeing the page. The FIFO
+uses normal credits. Capture can pay the first-use cost, but replay uses
+the installed pointer without per-operation allocation or handoff.
+
+Use `NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=ALLOC` to compare `NET_SIMPLE event=defer`
+and `event=bind`. A connection may never need a deferred page. A later SIMPLE
+operation can incur allocation and registration latency. The reservation
+unit is a connector for the selected algorithm, so unused channels within
+that algorithm may still have backing.
+
+## Optional operation leases
+
+`NCCL_DEVICE_POOL=1` enables the experimental sharing path below. Its
+operation leases and credit handoffs are disabled by default.
 
 1. **Allocate on first demand.** The native tuner selects algorithm, protocol
    and channels. Connector setup may omit unused payloads. A later protocol
@@ -120,14 +150,16 @@ pointers, never a replacement connection or its counters.
 
 ## Controls and validation
 
-The default feature setting is off. On an eligible build enable
+To run the experimental pool on an eligible build, set
 `NCCL_DEVICE_POOL=1 NCCL_RUNTIME_CONNECT=1` consistently across ranks.
 `NCCL_NET_SEND_POOL=0` disables pooled sends.
 `NCCL_NET_PROTOCOL_DEFER=0` keeps the LL family on private storage.
-Leaving `NCCL_P2P_SIMPLE_DEFER` unset enables all eligible receiver protocols
-with the pool. Explicit 1 selects the older SIMPLE-only behavior and 0
-disables deferred direct P2P. The communicator intersects the supported
-masks in the existing peer exchange.
+Leaving `NCCL_P2P_SIMPLE_DEFER` unset defers all eligible P2P receiver
+protocols with or without the pool. Explicit 1 restricts deferral to SIMPLE.
+The private NET path uses the SIMPLE bit of the same negotiated mask.
+Explicit 0 or disabling runtime connection setup disables both private
+deferrals. The existing peer exchange intersects the supported masks.
+The NET pool switches affect only the experimental path.
 
 Use [the launch and audit instructions](../../tests/device_context/net_shared.md).
 Run uninstrumented timing against an unmodified upstream build of the same
